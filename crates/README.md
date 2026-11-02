@@ -96,27 +96,33 @@ The window asks wgpu for the low power adapter, which on a laptop with two
 GPUs is the integrated one, so VALORANT keeps the discrete one. It is only a
 request, so a machine with one GPU gets that one.
 
-It only asks DX12 at first, and for a real GPU, since asking every backend
-starts the Vulkan and OpenGL drivers as well, even when DX12 then does the
-drawing. When that fails the window opens again with every backend, then
-with plain OpenGL through glow, which old GPUs like a Sandy Bridge laptop's
-can still run, and only then in Windows' software renderer. That renderer
-keeps every core busy even with nothing to draw (about five of them here), so
-a window drawn in it drops itself to below normal priority, or the backend it
-started there would never get a turn on a single core. It also asks wgpu for
-small memory blocks and room for 16,384 textures rather than a million. On an
-integrated GPU that memory comes out of the machine's own RAM, and together
-these took the window from about 400 MB to 175 MB, of which only 6 MB is the
-app's own heap. `WGPU_BACKEND` still picks a backend by hand.
+It only asks DX12 at first, since asking every backend starts the Vulkan and
+OpenGL drivers as well. When that fails it tries every backend, then plain
+OpenGL through glow, which old GPUs like a Sandy Bridge laptop's can still
+run, and then Windows' software renderer.
 
-Nothing polls. egui repaints when the bridge, the hotkey, the tray or a
-running animation asks it to, so a window nobody touches draws nothing.
-Quality is auto, efficient or rich, on the settings screen. Efficient is the
-same board with no movement and no shader. Auto starts rich and drops to
-efficient, and says so, once three frames in a row take longer than 1/45 of a
-second to build. It ignores the first second and a half, when the font atlas,
-the shader and the swapchain miss every budget there is, and it tries rich
-again after 600 good frames.
+That renderer starts a thread for every core it can see, and they spend more
+time waiting on each other than drawing. A board update cost it about 35
+core-seconds across sixteen cores and 3.4 on one. A window about to draw in it
+therefore keeps itself to one core, drops to below normal priority and holds
+the efficient tier whatever the setting. Programs it starts, like Explorer or
+the clip tools' installer, get every core and normal priority back.
+
+Every window asks wgpu for small memory blocks and room for 16,384 textures,
+where the default is a million. On an integrated GPU that memory comes out of
+the machine's own RAM, and together these took a 2560 by 1528 window from
+about 400 MB to 175 MB. Maximized on a 4K screen it took about 290 MB, as its
+frame buffers grow with the window. `WGPU_BACKEND` still picks a backend by
+hand.
+
+egui repaints only when the bridge, the hotkey, the tray or a running
+animation asks it to, so a window nobody touches draws nothing. Quality is
+auto, efficient or rich, on the settings screen. Efficient is the same board
+with no movement and no shader, and its clocks count in minutes, so a still
+window draws once a minute. Auto starts rich and drops to efficient, and says
+so, once three frames in a row take longer than 1/45 of a second to build. It
+ignores the first second and a half, when the font atlas, the shader and the
+swapchain are still loading, and it tries rich again after 600 good frames.
 
 ## Tests
 

@@ -189,17 +189,14 @@ something proves awkward.
 
 ## The Python Backend Stays for Now
 
-`backend/` is about 10,000 lines, and its value is in the parts nobody sees:
-the 429 handling, the caches keyed on match ids, the queue preference order in
-`_fresh_mids`, the throttles that keep this read-only and unbannable.
-Rewriting that in one go is where a ban comes from. The window only reaches
-the backend through `overseer-core`, so native reads can replace the bridge
-one endpoint at a time. Each port is meant to land with a differential test
-that runs Rust and Python against the same live client and asserts identical
-output, with Python as the oracle. The order is cheapest and safest first:
-lockfile and entitlements, presences and game state, the board with ranks and
-levels, then history and career. When the last one lands, the bridge goes,
-and the window needs no Python after that.
+`backend/` is about 16,000 lines, and much of its value is in the 429
+handling, the caches keyed on match ids and the throttles that keep it inside
+Riot's limits. The window only reaches the backend through `overseer-core`, so
+native reads can replace the bridge one endpoint at a time. Each port is meant
+to come with a differential test that runs Rust and Python against the same
+live client and asserts identical output. The order is lockfile and
+entitlements, presences and game state, the board with ranks and levels, then
+history and career.
 
 Setup lists the app in Settings > Apps, and the Uninstall button there runs
 `scripts/uninstall.ps1`. It closes the app and removes the shortcuts, the

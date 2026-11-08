@@ -49,19 +49,16 @@ play with most. Reads sum up their habits from recent matches, and an account
 that looks like a smurf is flagged Worth a Look with the reasons beside it.
 Notes and tags you leave on a player come back the next time you meet them.
 
-Under their stats, Tendencies puts the player's recent games against other players
-on the same agent in the same rank band. It names their pace, like Aggressive,
-and up to two habits that stand out, each on a curve of those peers with a tip
-for playing against it. It also guesses what they'll buy on this kind of round
-from the rounds like it they've played, and All Figures opens every line it
-worked out. Games and Within in Settings pick how many recent games each row
-reads (5, 10 or 20) and how old they can be.
+Under their stats, Tendencies sets the player's recent games against other
+players on the same agent in the same rank band. It names their pace, like
+Aggressive, and up to two habits that stand out, each on a curve of those
+peers with a tip for playing against it. It also guesses what they will buy on
+this kind of round. Games and Within in Settings pick how many recent games
+each row reads (5, 10 or 20) and how old they can be.
 
-Under the board, the ladder lays the lobby's ranks out as a strip of plates
-that brighten toward the top of each rank. Your team sits below it and the
-other team above, each face framed in its team's colour, and faces that land
-close together overlap a little instead of hiding each other. Your session's
-RR keeps count of the night beneath it.
+Under the board, a ladder lays the lobby's ranks out with your team below it
+and the other team above. Your session's RR keeps count of the night beneath
+it.
 
 Your match history shows each game's score, your K/D/A, your ACS and the RR
 you won or lost. Open one for the full scoreboard, with ADR, headshot rate,

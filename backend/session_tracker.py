@@ -220,7 +220,9 @@ def _record(lm: Any, board: dict[str, Any]) -> None:
                     _STANDING[str(point["puuid"])] = (at, time.time())
         # Last, since it asks Riot again and can wait on the minute's budget,
         # and a scoreboard that won't save must not cost the session its game.
-        past_games.keep(lm.auth, str(point["matchId"]), seen=board.get("players"))
+        past_games.keep(
+            lm.auth, str(point["matchId"]), seen=board.get("players"), owner=lm.self_puuid
+        )
     except Exception:
         LOG.exception("recording match %s failed", board.get("matchId"))
 

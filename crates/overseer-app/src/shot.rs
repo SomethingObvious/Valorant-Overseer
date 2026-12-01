@@ -171,6 +171,10 @@ fn more_allies() -> Vec<Player> {
     ]
 }
 
+const ALL_FOUND: &str = "Found only 5 of 20 games in the last 30 days. That's all of them.";
+const STOPPED: &str =
+    "Stopped at 2 of 20 games. Riot's servers stopped answering, so VALORANT may be down.";
+
 fn more_enemies() -> Vec<Player> {
     vec![
         Player {
@@ -189,6 +193,8 @@ fn more_enemies() -> Vec<Player> {
             hs_pct: Some(31.7),
             form: form("WLWLW"),
             party: Some(duo()),
+            history_done: true,
+            history_note: Some(ALL_FOUND.to_owned()),
             ..Player::default()
         },
         Player {
@@ -224,28 +230,46 @@ fn more_enemies() -> Vec<Player> {
             level: Some(181),
             hs_pct: Some(25.4),
             form: form("WW"),
+            history_note: Some(STOPPED.to_owned()),
             peak_rank: Some("Diamond 2".to_owned()),
             peak_rank_tier: Some(19),
             peak_act: Some("V25 Act 2".to_owned()),
-            auto_tags: vec![
-                overseer_core::AutoTag {
-                    tag: Some("marshal".to_owned()),
-                    why: Some(
-                        "Carried the Marshal in 9 of 44 rounds over their last 2 games".to_owned(),
-                    ),
-                    kind: Some("Weapon".to_owned()),
-                    ..overseer_core::AutoTag::default()
-                },
-                overseer_core::AutoTag {
-                    tag: Some("saves".to_owned()),
-                    why: Some("Saved after all 3 lost pistol rounds".to_owned()),
-                    kind: Some("Economy".to_owned()),
-                    ..overseer_core::AutoTag::default()
-                },
-            ],
+            auto_tags: drift_tags(),
             ..Player::default()
         },
     ]
+}
+
+/// The Skye's tags, a likely buy and a weapon and an economy habit.
+fn drift_tags() -> Vec<overseer_core::AutoTag> {
+    vec![
+        likely(
+            "Save 75%",
+            "Forced 3 of 12 lost pistols · Bucky 2/3 when they did",
+        ),
+        overseer_core::AutoTag {
+            tag: Some("marshal".to_owned()),
+            why: Some("Carried the Marshal in 9 of 44 rounds over their last 2 games".to_owned()),
+            kind: Some("Weapon".to_owned()),
+            ..overseer_core::AutoTag::default()
+        },
+        overseer_core::AutoTag {
+            tag: Some("saves".to_owned()),
+            why: Some("Saved after all 3 lost pistol rounds".to_owned()),
+            kind: Some("Economy".to_owned()),
+            ..overseer_core::AutoTag::default()
+        },
+    ]
+}
+
+/// A likely buy chip, the way the backend sends one.
+fn likely(word: &str, why: &str) -> overseer_core::AutoTag {
+    overseer_core::AutoTag {
+        tag: Some(word.to_owned()),
+        why: Some(why.to_owned()),
+        kind: Some("Likely Buy".to_owned()),
+        ..overseer_core::AutoTag::default()
+    }
 }
 
 /// The party Riot says two enemy accounts queued in.
@@ -266,6 +290,31 @@ fn evidence(label: &str, value: &str, note: &str) -> overseer_core::Evidence {
 
 fn form(results: &str) -> Vec<String> {
     results.chars().map(|c| c.to_string()).collect()
+}
+
+type Shared = ([&'static str; 5], [u32; 3]);
+const WON_ON_ASCENT: Shared = (
+    ["with", "victory", "Ascent", "Unrated", "Sova"],
+    [17, 12, 9],
+);
+
+/// A game shared three days before whenever the test runs, so it always
+/// reads the same: side, result, map, mode and agent, then the score.
+fn met_before((words, score): Shared) -> overseer_core::Meeting {
+    let [side, result, map, mode, agent] = words.map(|w| Some(w.to_owned()));
+    overseer_core::Meeting {
+        at: Some(f64::from(
+            u32::try_from(crate::update::now() - 3 * 86_400).unwrap_or(0),
+        )),
+        side,
+        result,
+        map,
+        mode,
+        agent,
+        kills: Some(score[0]),
+        deaths: Some(score[1]),
+        assists: Some(score[2]),
+    }
 }
 
 fn smurf_ally() -> Player {
@@ -305,6 +354,7 @@ fn smurf_ally() -> Player {
             with_count: Some(3),
             wins_with: Some(2),
             losses_with: Some(1),
+            last: Some(met_before(WON_ON_ASCENT)),
             ..overseer_core::Encounter::default()
         }),
         party: Some(overseer_core::Party {
@@ -394,6 +444,10 @@ fn smurf_enemy() -> Player {
             evidence("Peak", "Immortal 1", "V25 Act 4"),
         ],
         auto_tags: vec![
+            likely(
+                "Ghost 56%",
+                "Ghost 7/10 on Clove · Classic 21/40 on every agent\nOtherwise Classic 30%",
+            ),
             overseer_core::AutoTag {
                 tag: Some("op".to_owned()),
                 why: Some(
@@ -538,10 +592,16 @@ const A_HISTORY: &str = r#"{
           {"puuid":"d","name":"NeonLock#VAL","sharedMatches":2,"winRate":50,"agents":["Clove"],"isParty":false}
         ],
         "topGuns": [
-          {"name":"Vandal","kills":92,"share":58},
-          {"name":"Operator","kills":31,"share":19},
-          {"name":"Sheriff","kills":18,"share":11},
-          {"name":"Ghost","kills":12,"share":8}
+          {"name":"Vandal","kills":92,"share":46,"hsPct":24},
+          {"name":"Headhunter","kills":31,"share":16,"hsPct":38},
+          {"name":"Tour De Force","kills":24,"share":12,"hsPct":11},
+          {"name":"Jett Abilities","kills":18,"share":9,"hsPct":31},
+          {"name":"Sheriff","kills":12,"share":6,"hsPct":29},
+          {"name":"Phantom","kills":9,"share":5,"hsPct":19},
+          {"name":"Ghost","kills":7,"share":4,"hsPct":22},
+          {"name":"Clove Abilities","kills":4,"share":2,"hsPct":null},
+          {"name":"Spectre","kills":2,"share":1,"hsPct":14},
+          {"name":"Melee","kills":1,"share":1,"hsPct":0}
         ],
         "forceHabit": {"forced":5,"chances":7,"pct":71},
         "bonusBuys": [{"name":"Spectre","rounds":4,"share":57}],
@@ -1455,4 +1515,58 @@ fn a_tag_in_the_overlay_explains_itself() {
             .any(|l| l.order == egui::Order::Tooltip)
     });
     assert!(tooltip, "resting on the tag opened nothing");
+}
+
+#[test]
+fn the_weapon_list_opens_to_ten() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut shot = Harness::builder()
+        .with_size(vec2(1200.0, 1400.0))
+        .build_ui_state(
+            |ui, state: &mut Scene| {
+                if state.ready {
+                    draw(ui, state);
+                }
+            },
+            Scene {
+                ready: false,
+                ..Scene::of(None)
+            },
+        );
+    design::install_fonts(&shot.ctx);
+    shot.ctx.set_style_of(egui::Theme::Dark, design::style());
+    shot.run();
+    *shot.state_mut() = Scene::of(Some("Day#9932")).lived(a_history());
+    shot.run();
+    settle(&mut shot);
+    shot.get_by_label("Top Weapons").click();
+    shot.run();
+    settle(&mut shot);
+    shot.snapshot("career-weapons");
+}
+
+#[test]
+fn a_short_games_count_says_why() {
+    let board = sample();
+    let mut shot = Harness::builder()
+        .with_size(vec2(crate::overlay::WIDTH, crate::overlay::CEILING))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            move |ui, ready: &mut bool| {
+                if *ready {
+                    crate::overlay::contents(ui, &mut |ui: &mut Ui| overlay_board(ui, &board));
+                }
+            },
+            false,
+        );
+    design::install_fonts(&shot.ctx);
+    shot.ctx.set_style_of(egui::Theme::Dark, design::style());
+    shot.run();
+    *shot.state_mut() = true;
+    shot.run();
+    shot.hover_at(egui::pos2(410.0, 377.0));
+    for _frame in 0..60 {
+        shot.step();
+    }
+    shot.snapshot("overlay-games");
 }

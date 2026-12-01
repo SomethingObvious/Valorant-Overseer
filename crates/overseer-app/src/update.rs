@@ -64,6 +64,12 @@ pub(crate) fn newer<'a>(settings: &'a UpdateSettings, current: &str) -> Option<&
     (settings.check_updates && parse(newest)? > parse(current)?).then_some(newest)
 }
 
+/// Whether the last answer said this build is the newest.
+pub(crate) fn current(settings: &UpdateSettings, current: &str) -> bool {
+    let newest = settings.newest_release.as_deref().and_then(parse);
+    settings.check_updates && newest.is_some_and(|newest| Some(newest) <= parse(current))
+}
+
 pub(crate) fn page(version: &str) -> Option<String> {
     let (major, minor, patch) = parse(version)?;
     Some(format!(
@@ -103,6 +109,9 @@ mod tests {
         assert_eq!(newer(&at("2.2.0"), "2.1.0"), Some("2.2.0"));
         assert_eq!(newer(&at("2.10.0"), "2.9.3"), Some("2.10.0"));
         assert_eq!(newer(&at("2.1.0"), "2.1.0"), None);
+        assert!(super::current(&at("2.1.0"), "2.1.0"));
+        assert!(!super::current(&at("2.2.0"), "2.1.0"));
+        assert!(!super::current(&UpdateSettings::default(), "2.1.0"));
         assert_eq!(newer(&at("2.0.9"), "2.1.0"), None);
         for odd in [
             "2.2",

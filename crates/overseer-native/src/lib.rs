@@ -22,7 +22,7 @@ mod window;
 pub use buttons::{Buttons, Held, Press, listen};
 pub use helper::serve;
 pub use machine::{
-    animations, any_gpu, graphics_card, launch, memory, one_core, step_back, text_scale,
+    animations, any_gpu, graphics_card, launch, local_day, memory, one_core, step_back, text_scale,
 };
 pub use pick::{pick_pictures, take_pictures};
 pub use remote::{Video, let_go};

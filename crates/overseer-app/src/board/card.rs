@@ -244,8 +244,7 @@ fn row(ui: &mut Ui, player: &Player, look: &Look<'_>) -> Rect {
         paint::card_behind(&inside, player, rect, (fill, m.crop()));
     }
     let zones = Zones::of(rect);
-    let hovers = rows::identity(&inside, player, (rect, zones.name), look, flagged);
-    rows::explain_at(&response, &hovers, player, look);
+    let mut hovers = rows::identity(&inside, player, (rect, zones.name), look, flagged);
     if flagged {
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(4.0, rect.height())),
@@ -256,14 +255,23 @@ fn row(ui: &mut Ui, player: &Player, look: &Look<'_>) -> Rect {
     if look.noted {
         paint::dog_ear(&painter, rect);
     }
-    if !rows::known(player) {
-        return rect;
+    if rows::known(player)
+        && let Some(spot) = card(&inside, player, rect, zones, look)
+        && let Some(note) = player.history_note.as_deref()
+    {
+        hovers.push((spot, rows::Hover::Games(note)));
     }
-    card(&inside, player, rect, zones, look);
+    rows::explain_at(&response, &hovers, player, look);
     rect
 }
 
-fn card(painter: &egui::Painter, player: &Player, rect: Rect, zones: Zones, look: &Look<'_>) {
+fn card(
+    painter: &egui::Painter,
+    player: &Player,
+    rect: Rect,
+    zones: Zones,
+    look: &Look<'_>,
+) -> Option<Rect> {
     let m = look.metrics;
     let upper = rect.height().mul_add(0.34, rect.top());
     let lower = rect.height().mul_add(0.72, rect.top());
@@ -283,16 +291,19 @@ fn card(painter: &egui::Painter, player: &Player, rect: Rect, zones: Zones, look
         );
     }
     let games = player.form.len();
-    if games > 0 {
-        let _games = caps_text(
-            painter,
-            pos2(zones.kd, lower + 1.0),
-            Align2::RIGHT_CENTER,
-            &format!("{games} {}", if games == 1 { "Game" } else { "Games" }),
-            paint::label(),
-            colour::TEXT_FAINT,
-        );
-    }
+    let spot = (games > 0)
+        .then(|| {
+            let said = caps_text(
+                painter,
+                pos2(zones.kd, lower + 1.0),
+                Align2::RIGHT_CENTER,
+                &format!("{games} {}", if games == 1 { "Game" } else { "Games" }),
+                paint::label(),
+                colour::TEXT_FAINT,
+            );
+            rows::games_mark(painter, player, said, said.height() * 0.6)
+        })
+        .flatten();
     let (left, right) = zones.more;
     paint::pips(
         painter,
@@ -332,6 +343,7 @@ fn card(painter: &egui::Painter, player: &Player, rect: Rect, zones: Zones, look
     ] {
         end = pair(painter, (end, lower), name, &text, tint) - space::LG;
     }
+    spot
 }
 
 fn rank(

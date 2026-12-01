@@ -9,9 +9,9 @@ pub mod lineups;
 pub mod profile;
 
 pub use board::{
-    AutoTag, Board, BriefLine, Encounter, Evidence, LockProgress, MapWinRate, Party, Player,
-    Reading, Saved, Score, Session, SessionPoint, Skin, StackGuess, Streak, TeamStats, Tendencies,
-    TendencyBuy, TendencyFinding, TendencyGun, TopAgent, WeaponSkin,
+    AutoTag, Board, BriefLine, Encounter, Evidence, LockProgress, MapWinRate, Meeting, Party,
+    Player, Reading, Saved, Score, Session, SessionPoint, Skin, StackGuess, Streak, TeamStats,
+    Tendencies, TendencyBuy, TendencyFinding, TendencyGun, TopAgent, WeaponSkin,
 };
 pub use bridge::{Bridge, Event, Status};
 pub use games::{Game, Line, Recent, Usual};

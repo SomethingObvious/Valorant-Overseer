@@ -189,9 +189,9 @@ pub mod colour {
     pub const TEXT_DIM: Color32 = Color32::from_rgb(0x9A, 0xA1, 0xAB);
     /// A label. 5.7:1 on a slab, past the 4.5:1 that small text needs.
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9C);
-    /// The words in an empty text box. A step under a label, but still 4.6:1
-    /// in the box's well, since a hint nobody can read is no hint.
-    pub const HINT: Color32 = Color32::from_rgb(0x73, 0x7A, 0x85);
+    /// The words in an empty text box. A step under a label, but still 4.5:1
+    /// on an inset slab, since a hint nobody can read is no hint.
+    pub const HINT: Color32 = Color32::from_rgb(0x80, 0x87, 0x92);
     /// The edge of something you can click or type in, 3:1 on an inset slab,
     /// so an empty box still shows where it is.
     pub const EDGE: Color32 = Color32::from_rgb(0x64, 0x6B, 0x75);

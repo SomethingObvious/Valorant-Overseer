@@ -125,6 +125,18 @@ fn updates(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
     if flipped {
         settings.updates.check_updates = !on;
     }
+    let lit = settings.updates.update_light;
+    let light = switch(
+        ui,
+        "Update Light",
+        "A small light at the right of the key line, green when you're up to date and yellow when an update is out",
+        lit,
+        false,
+        still,
+    );
+    if light {
+        settings.updates.update_light = !lit;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.add_space(space::XL);
         if controls::button(ui, "Open Release Page", controls::Tone::Plain, true).clicked() {
@@ -144,7 +156,7 @@ fn updates(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
         None => format!("You have {have}."),
     };
     note(ui, &said);
-    flipped
+    flipped || light
 }
 
 fn offline_chat(ui: &mut Ui, offline: &mut Offline, still: bool) {
@@ -256,9 +268,42 @@ fn data(ui: &mut Ui, root: &std::path::Path) {
          Match History has your past games and who you met in them. Close Overseer before \
          changing a file, or it may write over the change when it saves.",
     );
+    let armed_at = egui::Id::new("clear-met-armed");
+    let now = ui.input(|i| i.time);
+    let armed = ui
+        .data(|d| d.get_temp::<f64>(armed_at))
+        .is_some_and(|at| now - at < ARMED);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(space::XL);
+        let label = if armed {
+            "Click Again to Clear"
+        } else {
+            "Clear Who You've Met"
+        };
+        if controls::button(ui, label, controls::Tone::Danger, true).clicked() {
+            ui.data_mut(|d| {
+                if armed {
+                    d.remove::<f64>(armed_at);
+                    d.insert_temp(egui::Id::new(CLEAR_MET), true);
+                } else {
+                    d.insert_temp(armed_at, now);
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(ARMED));
+        }
+    });
+    note(
+        ui,
+        "Overseer keeps everyone you've played with or against, with how your games went and \
+         the last one you shared, up to 50 MB. Past that, whoever you saw longest ago goes first.",
+    );
 }
 
-const MARKS: [(&str, &str); 12] = [
+/// Set for a frame when the second click on Clear Who You've Met lands.
+pub(crate) const CLEAR_MET: &str = "clear-met";
+
+const MARKS: [(&str, &str); 13] = [
     (
         "Worth a Look",
         "An amber row and label. Rest on the label for the reasons.",
@@ -275,14 +320,18 @@ const MARKS: [(&str, &str); 12] = [
         "Faint Numbers",
         "Too few games behind them to trust, like a K/D off one or two.",
     ),
-    (
-        "Under the K/D",
-        "How many games it's from when that's only a few, or the win rate when the Win column has no room.",
-    ),
     ("Peak", "Their highest rank, and the act it was in."),
     (
         "Tags",
         "Rest on a tag, like FORCES, for what it's based on.",
+    ),
+    (
+        "Mark by Games",
+        "A tick means Overseer found every recent game of theirs. A cross means Riot stopped answering first. Rest on either for why.",
+    ),
+    (
+        "Blue Tag",
+        "The gun an enemy will likely hold this round, in agent select and the first two rounds of each half.",
     ),
     (
         "Number Colours",
@@ -448,15 +497,7 @@ fn tags(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
             .find(|(k, _)| *k == kind)
             .map_or(&[][..], |(_, words)| *words);
         let off = settings.tags.hides_kind(kind);
-        let shown = words
-            .iter()
-            .filter(|w| !settings.tags.hides_word(w))
-            .count();
-        let about = if off {
-            "Hidden".to_owned()
-        } else {
-            format!("{shown} of {} shown", words.len())
-        };
+        let about = kind_about(settings, words, off);
         let mut flipped = false;
         let mut moved = None;
         ui.horizontal(|ui| {
@@ -481,7 +522,10 @@ fn tags(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
             crate::settings::TagSettings::flip(&mut settings.tags.hidden_kinds, kind);
             changed = true;
         }
-        if off {
+        if words.is_empty() {
+            ui.add_space(space::MD);
+        }
+        if off || words.is_empty() {
             continue;
         }
         egui::Frame::NONE
@@ -512,6 +556,20 @@ fn tags(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
             });
     }
     changed
+}
+
+fn kind_about(settings: &Settings, words: &[&str], off: bool) -> String {
+    if off {
+        return "Hidden".to_owned();
+    }
+    if words.is_empty() {
+        return "Agent select and the first two rounds of each half".to_owned();
+    }
+    let shown = words
+        .iter()
+        .filter(|w| !settings.tags.hides_word(w))
+        .count();
+    format!("{shown} of {} shown", words.len())
 }
 
 const MOVER: f32 = 24.0;

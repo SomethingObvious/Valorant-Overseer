@@ -463,58 +463,136 @@ fn per_match_kd(ui: &mut Ui, profile: &Profile, side: Side) {
         .on_hover_text("Oldest first. The line marks a K/D of 1.");
 }
 
+/// Guns shown before the list is opened, and the most it opens to.
+const GUNS_SHUT: usize = 3;
+
 fn guns(ui: &mut Ui, profile: &Profile) {
     if profile.top_guns.is_empty() {
         return;
     }
-    panel::subheading(ui, "Guns", colour::TEXT_DIM);
-    for gun in profile.top_guns.iter().take(3) {
-        let Some(name) = gun.name.as_deref() else {
-            continue;
-        };
-        let (rect, _response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), space::ROW_TIGHT), Sense::hover());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let painter = ui.painter().clone();
-        let share = f32::from(u16::try_from(gun.share.unwrap_or(0).min(100)).unwrap_or(0));
-        let numeral = caps_text(
-            &painter,
-            pos2(rect.left() + space::LG + 44.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            &format!("{}%", share as u32),
-            Face::Heavy.at(size::TITLE + 2.0),
-            colour::TEXT_STRONG,
-        );
-        let start = numeral.right() + space::MD;
-        let room = rect.right() - space::LG - start;
-        let track = Rect::from_min_size(pos2(start, rect.center().y - 9.0), vec2(room, 18.0));
-        painter.add(board::paint::slant(track, false, true, colour::BG_RAISED));
-        let bar = Rect::from_min_size(track.min, vec2((room * share / 100.0).max(space::SM), 18.0));
-        painter.add(board::paint::slant(
-            bar,
-            false,
-            true,
-            overseer_ui::shape::blend(colour::LINE, colour::TEXT_DIM, 0.22),
-        ));
-        let _name = caps_text(
-            &painter,
-            pos2(start + space::SM, rect.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            Face::Display.at(size::LABEL + 1.0),
-            colour::TEXT,
-        );
-        let _kills = caps_text(
-            &painter,
-            pos2(rect.right() - space::LG, rect.center().y),
-            Align2::RIGHT_CENTER,
-            &format!("{} kills", gun.kills.unwrap_or(0)),
-            Face::Number.at(size::LABEL),
-            colour::TEXT_FAINT,
+    panel::subheading(ui, "Kills by Weapon", colour::TEXT_DIM);
+    let open = ui.id().with("all-weapons");
+    let open = ui
+        .data(|store| store.get_temp::<bool>(open))
+        .unwrap_or(false);
+    let shown = if open {
+        profile.top_guns.len()
+    } else {
+        GUNS_SHUT
+    };
+    let painter = ui.painter().clone();
+    let small = Face::Number.at(size::LABEL);
+    let widest = |text: &dyn Fn(&overseer_core::profile::Gun) -> String| {
+        profile
+            .top_guns
+            .iter()
+            .take(shown)
+            .map(|gun| overseer_ui::caps_width(&painter, &text(gun), small.clone()))
+            .fold(0.0_f32, f32::max)
+    };
+    // Both columns are as wide as their widest entry, so the figures line up
+    // down the list and the bars all end at one edge.
+    let kills_wide = widest(&gun_kills);
+    let hs_wide = widest(&gun_hs);
+    for gun in profile.top_guns.iter().take(shown) {
+        gun_row(ui, &painter, gun, (kills_wide, hs_wide));
+    }
+    if profile.top_guns.len() > GUNS_SHUT {
+        let _open = panel::toggle(
+            ui,
+            ui.id().with("all-weapons"),
+            "Top Weapons",
+            profile.top_guns.len(),
         );
     }
+}
+
+fn gun_row(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    gun: &overseer_core::profile::Gun,
+    (kills_wide, hs_wide): (f32, f32),
+) {
+    let Some(name) = gun.name.as_deref() else {
+        return;
+    };
+    let small = Face::Number.at(size::LABEL);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), space::ROW_TIGHT), Sense::hover());
+    let share = gun.share.unwrap_or(0).min(100);
+    let said = gun.hs_pct.map_or_else(
+        || format!("{name}: {share}% of their kills, no hits recorded"),
+        |hs| format!("{name}: {share}% of their kills, {hs}% of hits to the head"),
+    );
+    let _read = response.on_hover_text(format!(
+        "{said}. A victim's hits count for the weapon that killed them, and \
+         the rest for that round's main gun."
+    ));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let share = f32::from(u16::try_from(share).unwrap_or(0));
+    let numeral = caps_text(
+        painter,
+        pos2(rect.left() + space::LG + 44.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        &format!("{}%", share as u32),
+        Face::Heavy.at(size::TITLE + 2.0),
+        colour::TEXT_STRONG,
+    );
+    let kills_at = rect.right() - space::LG;
+    let hs_at = kills_at - kills_wide - space::LG;
+    let start = numeral.right() + space::MD;
+    let room = (hs_at - hs_wide - space::LG - start).max(space::XXL);
+    let track = Rect::from_min_size(pos2(start, rect.center().y - 9.0), vec2(room, 18.0));
+    painter.add(board::paint::slant(track, false, true, colour::BG_RAISED));
+    let bar = Rect::from_min_size(track.min, vec2((room * share / 100.0).max(space::SM), 18.0));
+    painter.add(board::paint::slant(
+        bar,
+        false,
+        true,
+        overseer_ui::shape::blend(colour::LINE, colour::TEXT_DIM, 0.22),
+    ));
+    let _name = caps_text(
+        painter,
+        pos2(start + space::SM, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        Face::Display.at(size::LABEL + 1.0),
+        colour::TEXT,
+    );
+    let _hs = caps_text(
+        painter,
+        pos2(hs_at, rect.center().y),
+        Align2::RIGHT_CENTER,
+        &gun_hs(gun),
+        small.clone(),
+        if gun.hs_pct.is_some() {
+            colour::TEXT
+        } else {
+            colour::TEXT_FAINT
+        },
+    );
+    let _kills = caps_text(
+        painter,
+        pos2(kills_at, rect.center().y),
+        Align2::RIGHT_CENTER,
+        &gun_kills(gun),
+        small,
+        colour::TEXT_FAINT,
+    );
+}
+
+fn gun_kills(gun: &overseer_core::profile::Gun) -> String {
+    match gun.kills.unwrap_or(0) {
+        1 => "1 kill".to_owned(),
+        kills => format!("{kills} kills"),
+    }
+}
+
+fn gun_hs(gun: &overseer_core::profile::Gun) -> String {
+    gun.hs_pct
+        .map_or_else(|| "HS -".to_owned(), |hs| format!("HS {hs}%"))
 }
 
 fn matches(ui: &mut Ui, profile: &Profile, side: Side) {

@@ -275,13 +275,30 @@ fn stand_in(painter: &egui::Painter, player: &Player, rect: Rect) {
     paint::figure(painter, player, rect, 1.0);
 }
 
-/// Dark type on a light plate, cream on a dark one. Both clear 4.5:1.
+/// Dark type or cream, whichever stands further from the plate.
 fn ink_on(fill: Color32) -> Color32 {
-    if egui::Rgba::from(fill).intensity() > 0.215 {
+    let plate = luminance(fill) + 0.05;
+    let dark = luminance(colour::VOID) + 0.05;
+    let light = luminance(colour::TEXT_STRONG) + 0.05;
+    if plate / dark > light / plate {
         colour::VOID
     } else {
         colour::TEXT_STRONG
     }
+}
+
+/// Relative luminance, the one WCAG measures contrast with.
+fn luminance(colour: Color32) -> f32 {
+    let linear = egui::Rgba::from(colour);
+    0.0722f32.mul_add(
+        linear.b(),
+        0.2126f32.mul_add(linear.r(), 0.7152 * linear.g()),
+    )
+}
+
+/// The plate a rank's name sits on, at the left of its band.
+fn plate(tier: u32) -> Color32 {
+    shape::blend(rank(Some(tier)), colour::BG, 0.52)
 }
 
 fn bands(painter: &egui::Painter, first: u32, last: u32, strip: Rect, step: f32) {
@@ -294,7 +311,7 @@ fn bands(painter: &egui::Painter, first: u32, last: u32, strip: Rect, step: f32)
         let left = left_of(from);
         let right = left_of(to + 1) - 4.0;
         let tint = rank(Some(from));
-        let low = shape::blend(tint, colour::BG, 0.42);
+        let low = plate(from);
         let high = shape::blend(tint, colour::TEXT_STRONG, 0.12);
         let mut mesh = Mesh::default();
         for (x, y, shade) in [
@@ -363,7 +380,16 @@ fn standing(board: &Board, placed: &[(&Player, f32)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::spread;
+    use super::{TOP, ink_on, luminance, plate, spread};
+
+    #[test]
+    fn every_rank_name_reads_on_its_band() {
+        for tier in (3..=TOP).step_by(3) {
+            let (a, b) = (luminance(ink_on(plate(tier))), luminance(plate(tier)));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 4.5, "tier {tier} at {ratio:.2}:1");
+        }
+    }
 
     #[test]
     fn marks_spread_without_leaving_the_strip() {

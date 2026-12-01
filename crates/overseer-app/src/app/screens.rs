@@ -115,6 +115,14 @@ impl Overseer {
         {
             self.tray = crate::tray::start(&self.root, super::waker(ui.ctx()));
         }
+        if ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::new(view::CLEAR_MET)))
+            .is_some()
+        {
+            let _asked = self.bridge.ask("clear_met", serde_json::Value::Null);
+            self.said = Some(("Cleared Who You've Met".to_owned(), ui.input(|i| i.time)));
+        }
         let catch = egui::Id::new(view::CATCH_KEY);
         if ui
             .ctx()

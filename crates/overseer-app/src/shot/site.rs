@@ -242,6 +242,10 @@ fn set(p: &mut Player, line: &Line) {
         count: u32::try_from(line.form.chars().take_while(|c| Some(*c) == first).count()).ok(),
     });
     p.auto_tags.clear();
+    p.history_done = line.name == "Aspasito#777";
+    p.history_note = p
+        .history_done
+        .then(|| "Found only 19 of 20 games in the last 30 days. That's all of them.".to_owned());
     p.smurf = false;
     p.smurf_reasons.clear();
     p.smurf_evidence.clear();
@@ -286,6 +290,10 @@ fn vexlyn(p: &mut Player) {
         against_count: Some(2),
         wins_against: Some(1),
         losses_against: Some(1),
+        last: Some(super::met_before((
+            ["against", "defeat", "Split", "Competitive", "Clove"],
+            [24, 15, 6],
+        ))),
         ..overseer_core::Encounter::default()
     });
     p.stack_guess = Some(overseer_core::StackGuess {
@@ -545,6 +553,7 @@ fn lobby() -> Board {
                 });
         }
     }
+    round_two(&mut board);
     let ours = board.self_team.clone();
     board.players.sort_by_key(|p| {
         (
@@ -568,6 +577,53 @@ fn lobby() -> Board {
     }
     board
 }
+
+/// Round two after the other team won the pistol, so each of their rows leads
+/// with the bonus round buy it shows for exactly then.
+fn round_two(board: &mut Board) {
+    board.score = Some(overseer_core::Score {
+        ally: Some(0),
+        enemy: Some(1),
+        round: Some(2),
+    });
+    for p in &mut board.players {
+        if let Some((_, word, why)) = BONUS
+            .iter()
+            .find(|(name, ..)| p.name.as_deref() == Some(name))
+        {
+            p.auto_tags.insert(0, super::likely(word, why));
+        }
+    }
+}
+
+/// The other team's likely buy in a bonus round on attack.
+const BONUS: [(&str, &str, &str); 5] = [
+    (
+        "Boastful#yuh",
+        "Spectre 71%",
+        "Spectre 5/7 on attack after a won pistol · Bulldog 3/4 on defense\nOtherwise Stinger 29%",
+    ),
+    (
+        SELECTED,
+        "Spectre 83%",
+        "Spectre 5/6 on attack after a won pistol · Spectre 4/5 on defense\nOtherwise Marshal 17%",
+    ),
+    (
+        "Derkovic#003",
+        "Bulldog 60%",
+        "Bulldog 3/5 on attack after a won pistol · Spectre 4/6 on defense\nOtherwise Spectre 40%",
+    ),
+    (
+        "Aspasito#777",
+        "Stinger 67%",
+        "Stinger 4/6 on attack after a won pistol · Stinger 3/4 on defense\nOtherwise Spectre 33%",
+    ),
+    (
+        "Lessless#2211",
+        "Spectre 75%",
+        "Spectre 6/8 on attack after a won pistol · Bulldog 2/3 on defense\nOtherwise Bulldog 25%",
+    ),
+];
 
 /// What the rest of the lobby does after a lost pistol round, and how often.
 const ECONOMY: [(&str, &str, &str); 7] = [
@@ -610,7 +666,7 @@ fn shots() -> Vec<(&'static str, Vec2, Shot)> {
     };
     vec![
         ("board", vec2(1600.0, 980.0), board()),
-        ("panel", vec2(1600.0, 1000.0), board()),
+        ("panel", vec2(1600.0, 1100.0), board()),
         (
             "pregame",
             vec2(1600.0, 955.0),

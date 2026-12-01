@@ -126,8 +126,6 @@ pub(crate) struct Placed {
 pub(crate) struct Grid {
     pub(crate) placed: Vec<Placed>,
     pub(crate) peak_under_rank: bool,
-    pub(crate) games_shown: bool,
-    pub(crate) win_under_kd: bool,
     pub(crate) dropped: Vec<&'static str>,
 }
 
@@ -156,23 +154,16 @@ impl Grid {
             .collect::<Vec<Placed>>();
         let peak_under_rank =
             !hidden.iter().any(|h| h == "peak") && !placed.iter().any(|p| p.column.head == "peak");
-        let games_shown = placed.iter().any(|p| p.column.head == "games");
-        let win_under_kd = !hidden.iter().any(|h| h == "win")
-            && !placed.iter().any(|p| p.column.head == "win")
-            && placed.iter().any(|p| p.column.head == "k/d");
         let dropped = COLUMNS
             .iter()
             .filter(|c| !hidden.iter().any(|h| h == c.head))
             .filter(|c| !placed.iter().any(|p| p.column.head == c.head))
             .filter(|c| !(c.head == "peak" && peak_under_rank))
-            .filter(|c| !(c.head == "win" && win_under_kd))
             .map(|c| c.label)
             .collect();
         Self {
             placed,
             peak_under_rank,
-            games_shown,
-            win_under_kd,
             dropped,
         }
     }

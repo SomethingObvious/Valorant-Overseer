@@ -1,6 +1,6 @@
 //! What this PC has, for deciding whether to go easy on it.
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{FILETIME, HANDLE, SYSTEMTIME};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
@@ -10,6 +10,7 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessAffinityMask, NORMAL_PRIORITY_CLASS,
     SetPriorityClass, SetProcessAffinityMask,
 };
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
@@ -19,6 +20,29 @@ use windows::core::w;
 /// is a chip in the processor, which VALORANT shares with this app, or a card
 /// too weak to tell apart from one.
 const CARD_LEAST: usize = 2 << 30;
+
+/// The year, month and day on this PC's clock and time zone for a moment in
+/// seconds since 1970, or nothing when Windows won't convert it.
+#[must_use]
+pub fn local_day(unix: i64) -> Option<(u16, u16, u16)> {
+    // Windows counts 100 ns ticks from 1601.
+    let ticks = u64::try_from(unix)
+        .ok()?
+        .checked_mul(10_000_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    let file = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & 0xFFFF_FFFF).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: each call reads and fills locals that live past it.
+    unsafe {
+        FileTimeToSystemTime(&raw const file, &raw mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &raw const utc, &raw mut local).ok()?;
+    }
+    Some((local.wYear, local.wMonth, local.wDay))
+}
 
 /// The memory in the PC, in bytes, or nothing when Windows won't say.
 #[must_use]

@@ -64,7 +64,11 @@ def _attach_encounters(board: dict[str, Any]) -> dict[str, Any]:
     for p in board.get("players") or []:
         if not isinstance(p, dict):
             continue
-        met = encounter_log.encounter_for(owner, p.get("puuid")) if owner else None
+        met = (
+            encounter_log.encounter_for(owner, p.get("puuid"), skip=board.get("matchId"))
+            if owner
+            else None
+        )
         if met:
             side = "withCount" if ours is not None and p.get("team") == ours else "againstCount"
             met[side] = max(0, met[side] - 1)
@@ -157,7 +161,16 @@ def _keep_you(board: dict[str, Any]) -> None:
         ),
         None,
     )
-    if me is None or me == _YOU_KEPT.get("player"):
+    if me is None:
+        return
+    # Your row in the menus is built from party presence, which carries no
+    # card, and Appear Offline hides even that. Keep the card from the last
+    # row that had one, on the board too.
+    before = (saved_you() or {}).get("player") or {}
+    for key in ("playerCard", "cardArt", "title"):
+        if not me.get(key) and before.get(key):
+            me[key] = before[key]
+    if me == before:
         return
     _YOU_KEPT.update(player=me, at=time.time())
     write_atomic(_YOU, dict(_YOU_KEPT), prefix=".you-", durable=False)
@@ -456,6 +469,10 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             presence.set_on(on=bool(params.get("on")))
             return {"ok": True}
 
+        if req_type == "clear_met":
+            encounter_log.clear()
+            return {"ok": True}
+
         if req_type == "offline":
             import offline_launch
 
@@ -511,17 +528,26 @@ def _start_ws_bridge() -> int:
     return ws_port
 
 
+def _rounds_on() -> bool:
+    # Deathmatch has no rounds, and its score moves with every kill.
+    return bool(((_LAST_GOOD["board"] or {}).get("score") or {}).get("round"))
+
+
 def _watch_state() -> None:
     lm = None
     last = None
     failing = None
     while True:
-        time.sleep(2.0)
+        time.sleep(1.0 if _in_match() else 2.0)
         if not _live_enabled():
             continue
         try:
             lm = lm or live_match.LiveMatch(LocalAuth())
-            state = lm.game_state(chat_presences(lm.auth))
+            presences = chat_presences(lm.auth)
+            state = lm.game_state(presences)
+            # A new round wakes the board at once rather than a whole match
+            # poll later, so its likely buys are up during the buy phase.
+            score = lm.match_score(presences) if state == "INGAME" and _rounds_on() else None
         except Exception as e:
             # The client closed or restarted, with a new lockfile to read.
             if repr(e) != failing:
@@ -531,10 +557,13 @@ def _watch_state() -> None:
             time.sleep(4.0)
             continue
         failing = None
-        seen = last if last is not None else (_LAST_GOOD["board"] or {}).get("state")
-        if seen is not None and state != seen:
+        now = (state, score)
+        if last is None:
+            board = _LAST_GOOD["board"] or {}
+            last = (board.get("state"), board.get("score") if score else None)
+        if last[0] is not None and now != last:
             refresh.soon()
-        last = state
+        last = now
 
 
 def _warm_lineups() -> None:
@@ -701,6 +730,15 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
         check(_kept is not None and _kept["player"] == {"puuid": "me", "kd": 1.2}, _kept)
         _keep_you({"selfPuuid": None, "players": [{"puuid": None}]})
         check(saved_you() == _kept, "a board without you keeps the last row")
+        _carded = {"puuid": "me", "playerCard": "card.png", "cardArt": "art.png"}
+        _keep_you({"selfPuuid": "me", "players": [_carded]})
+        _bare: dict[str, Any] = {"puuid": "me", "kd": 0.9}
+        _keep_you({"selfPuuid": "me", "players": [_bare]})
+        _YOU_KEPT.clear()
+        _kept = saved_you()
+        check(_bare["cardArt"] == "art.png", "the board gets your card back")
+        check(_kept is not None and _kept["player"]["playerCard"] == "card.png", _kept)
+        check(_kept is not None and _kept["player"]["kd"] == 0.9, "the rest is the new row")
     _YOU_KEPT.clear()
 
     print(

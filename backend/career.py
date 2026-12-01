@@ -18,6 +18,7 @@ def form_streak(form: list[Any]) -> dict[str, Any] | None:
     return {"type": first, "count": run}
 
 
+TOP_GUNS = 10
 STANDARD_QUEUES = frozenset({"competitive", "unrated", "swiftplay", "premier"})
 
 
@@ -113,11 +114,15 @@ def career_summary(matches: list[Any]) -> dict[str, Any]:
     )[:6]
 
     guns: dict[str, int] = {}
+    heads: dict[str, int] = {}
+    hits: dict[str, int] = {}
     for row in matches:
         for gun in (row or {}).get("gunKills") or []:
             name = str(gun.get("name") or "")
             if name:
                 guns[name] = guns.get(name, 0) + int(gun.get("kills") or 0)
+                heads[name] = heads.get(name, 0) + int(gun.get("heads") or 0)
+                hits[name] = hits.get(name, 0) + int(gun.get("hits") or 0)
     total_gun_kills = sum(guns.values())
 
     forced = lost_pistols = won_pistols = 0
@@ -135,8 +140,10 @@ def career_summary(matches: list[Any]) -> dict[str, Any]:
             "name": name,
             "kills": kills,
             "share": round(100 * kills / total_gun_kills) if total_gun_kills else 0,
+            "hsPct": round(100 * heads[name] / hits[name]) if hits[name] else None,
         }
-        for name, kills in sorted(guns.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        for name, kills in sorted(guns.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_GUNS]
+        if kills
     ]
 
     return {
@@ -220,7 +227,23 @@ def _self_check() -> None:
     duo = [{**row, "teammates": [mate]} for row in bought + bought[:1]]
     check(career_summary(duo)["coPlayers"][0]["winRate"] == 67, career_summary(duo)["coPlayers"])
 
-    print("career self-check OK (5v5 only, rating line, bonus buys, duo wins)")
+    shot = [
+        {
+            **bought[0],
+            "gunKills": [
+                {"name": "Vandal", "kills": 3, "heads": 6, "hits": 20},
+                {"name": "Headhunter", "kills": 1, "heads": 1, "hits": 1},
+                {"name": "Jett Abilities", "kills": 2, "heads": 0, "hits": 0},
+            ],
+        },
+        {**bought[1], "gunKills": [{"name": "Vandal", "kills": 1, "heads": 4, "hits": 20}]},
+    ]
+    top = {g["name"]: g for g in career_summary(shot)["topGuns"]}
+    check(list(top) == ["Vandal", "Jett Abilities", "Headhunter"], top)
+    check((top["Vandal"]["share"], top["Vandal"]["hsPct"]) == (57, 25), top)
+    check(top["Jett Abilities"]["hsPct"] is None, top)
+
+    print("career self-check OK (5v5 only, rating line, bonus buys, duo wins, guns)")
 
 
 if __name__ == "__main__":

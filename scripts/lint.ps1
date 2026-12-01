@@ -3,24 +3,11 @@
     [switch]$Staged
 )
 
-# The single lint entry point. The pre-commit and pre-push hooks call this and
-# nothing else, so there is exactly one definition of "this is ready".
+# The one lint entry point, run by the hooks. Every check is fatal, and it stays PowerShell 5.1 compatible.
 #
 #   scripts\lint.ps1            everything, read-only
 #   scripts\lint.ps1 -Fix       apply the safe automatic fixes first
-#   scripts\lint.ps1 -Staged    only files staged for commit (used by pre-commit)
-#
-# Every check is fatal. There is no warning tier, and a missing tool is a
-# failure rather than a silent skip. A check that quietly disappears is worse
-# than no check, because the green tick still appears.
-#
-# There is no hosted CI. Every check here needs Windows and some need the
-# repository's own .venv, so they run on the machine that made the change,
-# before it leaves.
-#
-# PowerShell 5.1 compatible: install.bat and start.bat launch `powershell`, not
-# `pwsh`, and a developer tool that needs a newer shell than the product does is
-# a tool people stop running.
+#   scripts\lint.ps1 -Staged    only files staged for commit
 
 $ErrorActionPreference = "Stop"
 
@@ -66,9 +53,7 @@ $TrackedFiles = @($TrackedFiles | Where-Object { $_ })
 function Get-FullPath([string]$Rel) { return (Join-Path $Root ($Rel -replace '/', '\')) }
 if (-not (Test-Path -LiteralPath (Get-FullPath "scripts/lint.ps1"))) { throw "Get-FullPath can't find scripts/lint.ps1." }
 
-# Reads a file's content as git will actually store it. In staged mode that is
-# the index blob, not the working tree, otherwise `git add` followed by an edit
-# on disk smuggles anything past every content check below.
+# The index blob in staged mode, so an edit after git add can't slip past.
 function Get-TrackedText([string]$Rel) {
     if ($Script:StagedOnly) {
         $prev = $ErrorActionPreference
@@ -116,17 +101,12 @@ function Test-NoSuppressions {
     return $false
 }
 
-# A lint config in a subdirectory is a suppression that Test-NoSuppressions
-# cannot see: it silently weakens the rules for that directory and never appears
-# in a diff anybody reads. The disk is checked as well as the index, because an
-# untracked pyproject.toml is read by ruff exactly the same way a tracked one is.
+# A lint config in a subdirectory is a suppression nobody sees, and untracked ones count.
 $ConfigNames = @("ruff.toml", ".ruff.toml", "pyproject.toml", "setup.cfg", "tox.ini",
     ".flake8", ".markdownlint-cli2.yaml",
     ".markdownlint.yaml", ".markdownlint.json", ".editorconfig",
     "mypy.ini", ".mypy.ini", ".gitleaks.toml", ".typos.toml", "_typos.toml",
     ".yamllint.yml", ".yamllint.yaml")
-# The few that sit with what they configure instead: the Rust ones at the
-# workspace root in crates, and the ones this script passes by path beside it.
 $ConfigHomes = @{
     "clippy.toml"                   = "crates"
     ".clippy.toml"                  = "crates"
@@ -172,13 +152,8 @@ function Test-NoMail {
             $n++
             if ($line -notmatch 'mailto:|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') { continue }
             if ($line -match 'users\.noreply\.github\.com') { continue }
-            # Riot's chat is XMPP, so its identifiers are shaped exactly like
-            # addresses, player@eu1.pvp.net, room@muc, and offline mode is
-            # built entirely out of them. No mail has ever left a JID.
+            # Riot's chat IDs are shaped like addresses.
             if ($line -match '@[A-Za-z0-9.-]*pvp\.net|@muc') { continue }
-            # icon@2x.png is a local part, an at sign, a domain and a
-            # three-letter tail. Nothing short of knowing what a filename looks
-            # like can tell it from an address.
             if ($line -match '@[A-Za-z0-9.-]*\.(png|jpe?g|svg|ico|webp|gif|mp4|json|toml|ya?ml|md|py|ps1|bat|txt|zip|exe)([^A-Za-z0-9]|$)') { continue }
             $hits += "${rel}:${n}: $($line.Trim())"
         }
@@ -210,7 +185,6 @@ function Test-NoForeignNames {
         }
     }
 
-    # A remote lives outside the tree, so it is read from git.
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try { $remotes = @(& git -C $Root remote -v 2>$null) } finally { $ErrorActionPreference = $prev }
@@ -230,23 +204,14 @@ function Test-NoForeignNames {
     return $false
 }
 
-# Every host this program may talk to, and why. Anything else is a new trust
-# relationship.
-#
-# There is deliberately no update server, telemetry endpoint or hosted
-# dashboard in it. This build does not update itself and does not report
-# anything about you anywhere. If a host appears below that you did not put
-# there, that is the finding. GitHub is the one host allowed in a single
-# file, $ReleaseCheck, and nowhere else.
+# Every host this program may talk to. There is deliberately no update server or telemetry.
 $AllowedHosts = @(
-    # Riot's own APIs. Talking to these is what the program is for.
     'pd\.', 'glz-?', 'shared\.', '.*\.a\.pvp\.net', '.*\.riotgames\.com',
     'riot-geo\.pas\.si\.riotgames\.com', 'clientconfig\.rpg\.riotgames\.com',
     'valorant-api\.com', 'media\.valorant-api\.com',
-    # The CPython installer, pinned by SHA-256 and Authenticode in
-    # runtime.json before it is ever run.
+    # Pinned by SHA-256 and Authenticode in runtime.json.
     'www\.python\.org',
-    # The offline-mode chat certificate, pinned by SHA-256 in offline_launch.
+    # Pinned by SHA-256 in offline_launch.
     'mln\.cx',
     'localhost', '127\.0\.0\.1'
 )
@@ -259,10 +224,7 @@ function Test-NoNewHosts {
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
-            # The host token, interpolation included, so that a URL built
-            # at runtime can be told apart from one baked into the code.
-            # `https://pd.{self.region}.a.pvp.net` names a Riot shard the
-            # caller chose. It is not a fixed destination.
+            # The host token, interpolation included, so a runtime shard isn't a fixed destination.
             foreach ($m in [regex]::Matches($line, 'https?://([^/\s"'')]+)')) {
                 $found = $m.Groups[1].Value
                 if ($found -match '[{}$]') { continue }
@@ -285,16 +247,7 @@ function Test-NoNewHosts {
     return $false
 }
 
-# Nothing may replace the code on this machine except the person at the
-# keyboard. No self-download, no unpacking an archive over the install. A
-# repository can be compromised, but a build that cannot update itself does
-# not care.
-#
-# The one exception is $ReleaseCheck, which asks GitHub which release is
-# newest, at most once a day, so the window can say a new one is out. It may
-# only ask: one HEAD request whose redirect is read and not followed. It may
-# not read a body, follow a redirect, write a file or start a program, and
-# $ReleaseCheckCannot is what holds it to that.
+# Nothing may replace the code on this machine except the person at the keyboard.
 $SelfUpdatePattern = 'Test-UpdateAvailable|Get-LatestRelease|api\.github\.com|' +
 'releases/latest|Expand-Archive|ExtractToDirectory|browser_download_url|' +
 'autoupdate|auto-update'
@@ -329,10 +282,7 @@ function Test-NoSelfUpdate {
     return $false
 }
 
-# VALORANT runs on Windows and nowhere else. Riot's anti-cheat is a kernel
-# driver, and there is no macOS build, no Linux build and no Proton. So a branch
-# guarded on the platform is not portability. It is a second code path that
-# nobody can reach, nobody tests and nobody deletes.
+# VALORANT only runs on Windows, so a platform branch is code nobody can reach.
 $PlatformPattern = 'os\.name|sys\.platform|\$IsLinux|\$IsMacOS|\$IsWindows' +
 '|["'']darwin["'']|["'']posix["'']|x-terminal-emulator'
 
@@ -353,12 +303,7 @@ function Test-WindowsOnly {
     return $false
 }
 
-# PowerShell files must be UTF-8 with a BOM and CRLF. Without the BOM, Windows
-# PowerShell reads them as ANSI and garbles anything outside ASCII. .bat must be
-# CRLF or cmd.exe mishandles it at a line boundary. Everything else must have no
-# BOM, because a BOM in front of a JSON document breaks json.load.
-# verify-release checks the same thing on the artifact, and this catches it
-# before the commit.
+# PowerShell is UTF-8 with a BOM and CRLF, .bat is CRLF, and everything else has no BOM.
 function Test-Encodings {
     $hits = @()
     foreach ($rel in $TrackedFiles) {
@@ -385,10 +330,7 @@ function Test-Encodings {
     return $false
 }
 
-# Lint and format are one step because they are one tool reading one config, and
-# a formatter that is merely available is a formatter half the tree has never
-# been through. `check --fix` runs before `format`, which is ruff's own order: a
-# fix can leave a line over the limit and the formatter is what puts it back.
+# check --fix before format, which is ruff's own order.
 function Invoke-Ruff {
     if (-not (Test-Tool "ruff")) { return $false }
     $target = @($TrackedFiles | Where-Object { $_ -match '\.py$' } | ForEach-Object { Get-FullPath $_ })
@@ -429,15 +371,12 @@ function Invoke-Markdownlint {
     try { return (Invoke-Native "markdownlint-cli2" @("--config", "scripts\.markdownlint-cli2.yaml")) } finally { Pop-Location }
 }
 
-# pyproject.toml says how far mypy is turned up and why. It reads that config
-# itself, so there is no file list to keep in step with this script.
 function Invoke-Mypy {
     if (-not (Test-Tool "mypy")) { return $false }
     Push-Location $Root
     try { return (Invoke-Native "mypy" @()) } finally { Pop-Location }
 }
 
-# Dead code, at 80% confidence. Below 80 it starts guessing.
 function Invoke-Vulture {
     if (-not (Test-Tool "vulture")) { return $false }
     Push-Location $Root
@@ -448,9 +387,7 @@ function Invoke-Vulture {
     finally { Pop-Location }
 }
 
-# The hook shims are the only shell in the tree, and they are what stands
-# between a bad commit and the repository. A shim is the file with a .ps1 of
-# the same name next to it. .githooks/policy is git config, not shell.
+# The hook shims are the only shell in the tree.
 function Invoke-Shellcheck {
     if (-not (Test-Tool "shellcheck")) { return $false }
     $target = @($TrackedFiles | Where-Object { $_ -match '^\.githooks/[a-z-]+$' } |
@@ -474,11 +411,7 @@ function Invoke-Typos {
     try { return (Invoke-Native "typos" @()) } finally { Pop-Location }
 }
 
-# Both halves. `gitleaks dir` sees a secret that is on disk but not committed
-# yet. `gitleaks git` sees one that was committed and then deleted, which is
-# still sitting in the pack file and is the half a working-tree scan can never
-# find. scan-secrets.ps1 stays alongside it for the patterns gitleaks has no
-# way to know about: this project's canary and a developer's home directory.
+# dir finds a secret on disk, git finds one committed and then deleted.
 function Invoke-Gitleaks {
     if (-not (Test-Tool "gitleaks")) { return $false }
     $cfg = Join-Path $PSScriptRoot ".gitleaks.toml"
@@ -494,8 +427,6 @@ function Invoke-PipAudit {
             "--progress-spinner", "off"))
 }
 
-# PSScriptAnalyzer ships a formatter as well as a linter, and an unformatted
-# script is the same review argument ruff format exists to end.
 function Test-PowerShellFormat {
     if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
         Write-Host "  x PSScriptAnalyzer is not installed. Run scripts\setup.ps1." -ForegroundColor Red
@@ -549,10 +480,7 @@ function Invoke-SelfChecks {
         $py = $cmd.Source
     }
     $ok = $true
-    # A self-check must not care whether VALORANT happens to be running.
-    # Without this, app.py's prints a connection-refused traceback while
-    # passing, and a check that prints a traceback when it passes is a
-    # check people stop reading.
+    # Self-checks must pass the same whether VALORANT is running or not.
     $prevSource = $env:DATA_SOURCE
     $env:DATA_SOURCE = "demo"
     try {
@@ -619,9 +547,7 @@ function Invoke-Verifier([string]$Script) {
 function Get-Cargo {
     $onPath = Get-Command cargo -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
-    # Not $home: that is a read-only automatic variable, and assigning to it
-    # fails the whole function with a message about the variable rather than
-    # about cargo.
+    # $home is read-only.
     $installed = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
     if (Test-Path $installed) { return $installed }
     return $null
@@ -641,9 +567,6 @@ function Invoke-CargoFormat {
     return (Invoke-Cargo @("fmt", "--all", "--", "--check"))
 }
 
-# Every lint level lives in Cargo.toml and clippy.toml, so this needs no flags
-# beyond the targets: tests and benches are code too, and the restriction lints
-# are exactly the ones a test is tempted to break.
 function Invoke-Clippy {
     return (Invoke-Cargo @("clippy", "--workspace", "--all-targets"))
 }
@@ -652,8 +575,7 @@ function Invoke-CargoTest {
     return (Invoke-Cargo @("test", "--workspace"))
 }
 
-# Rustdoc lints only fire under rustdoc, so the documentation has to be built
-# to reach them.
+# Rustdoc lints only fire under rustdoc.
 function Invoke-CargoDoc {
     return (Invoke-Cargo @("doc", "--workspace", "--no-deps", "--quiet"))
 }

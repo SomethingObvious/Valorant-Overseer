@@ -47,7 +47,6 @@ const SELECTED: &str = "Vexlyn#4AM";
 
 const YOU: &str = "Tenzei#0505";
 
-/// Swaps every Riot ID in `text` for its site name.
 fn renamed(text: &str) -> String {
     NAMES
         .iter()
@@ -55,7 +54,6 @@ fn renamed(text: &str) -> String {
 }
 
 struct Line {
-    /// Their Riot ID.
     name: &'static str,
     rank: (&'static str, u32),
     peak: (&'static str, u32, &'static str),

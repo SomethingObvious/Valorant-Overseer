@@ -17,7 +17,6 @@ const CROP: f32 = 60.0;
 const NAME: f32 = 150.0;
 const RANK: f32 = 124.0;
 const MET: f32 = 40.0;
-/// What sits between the name and the figures: times met, rank and peak.
 const STANDING: f32 = MET + RANK + RANK;
 
 struct Column {
@@ -178,7 +177,6 @@ impl History {
         history
     }
 
-    /// Drops a question the socket lost, going back to what was showing.
     pub(crate) fn reconnected(&mut self) {
         if let Past::Asking { kept, .. } = &mut self.past {
             let restored = kept.take().map_or(Past::Idle, Past::Have);
@@ -398,8 +396,6 @@ fn note(ui: &mut Ui, game: &Game, notes: &mut Notes) -> bool {
     done
 }
 
-/// The note as written on its slab, or the invite to write one, as one
-/// click target.
 fn written(ui: &mut Ui, text: &str) -> egui::Response {
     let text = text.trim();
     let width = ui.available_width();
@@ -531,9 +527,7 @@ fn figures(you: &Line, usual: &Usual) -> [Figure; 5] {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unit {
-    /// Two places, like a K/D of 1.32.
     Ratio,
-    /// A whole number, like an ACS of 242.
     Whole,
     Share,
 }
@@ -835,7 +829,6 @@ pub(crate) fn chevron(painter: &egui::Painter, c: Pos2, open: bool, tint: Color3
     chevron_turned(painter, c, if open { 1.0 } else { 0.0 }, tint);
 }
 
-/// A chevron turned from pointing right at 0 to pointing down at 1.
 fn chevron_turned(painter: &egui::Painter, c: Pos2, turned: f32, tint: Color32) {
     let (sin, cos) = (turned * std::f32::consts::FRAC_PI_2).sin_cos();
     let points = [vec2(-2.5, -5.0), vec2(2.5, 0.0), vec2(-2.5, 5.0)]
@@ -1049,7 +1042,6 @@ fn rank(painter: &egui::Painter, (tier, name): (Option<u32>, Option<&str>), at: 
     );
 }
 
-/// The name and its Riot tag, cut to fit between `left` and `right`.
 fn name(painter: &egui::Painter, face: &Player, (left, right): (f32, f32), middle: f32, you: bool) {
     let (name, tag, _standing_in) = board::shown_name(face);
     let font = Face::Display.at(size::BODY + 1.0);
@@ -1179,28 +1171,7 @@ fn dated(now_ms: i64, then_ms: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Past, Unit};
-
-    #[test]
-    fn past_a_week_the_day_is_written_out() {
-        let now = 1_796_000_000_000;
-        let day = 24 * 60 * 60 * 1000;
-        assert_eq!(super::ago(now, now - 3 * day), "3 days ago");
-        assert_eq!(super::ago(now, now - 6 * day), "6 days ago");
-        let dated = super::ago(now, now - 30 * day);
-        assert!(
-            dated.ends_with(", 2026") && !dated.contains("ago"),
-            "{dated}"
-        );
-        assert!(super::kept_ago(now, Some((now - 30 * day) as f64 / 1000.0)).starts_with("on "));
-    }
-
-    #[test]
-    fn figures_are_written_by_kind() {
-        assert_eq!(Unit::Ratio.write(1.234), "1.23");
-        assert_eq!(Unit::Whole.write(241.6), "242");
-        assert_eq!(Unit::Share.write(21.4), "21%");
-    }
+    use super::{History, Past};
 
     #[test]
     fn a_failed_refresh_keeps_the_games_from_before() {

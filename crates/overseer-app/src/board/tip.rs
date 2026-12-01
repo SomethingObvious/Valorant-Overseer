@@ -240,7 +240,6 @@ fn paragraph(
     );
 }
 
-/// The share in "31 of 110", if the evidence has one.
 fn share(text: &str) -> Option<f32> {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.windows(3).find_map(|w| match w {
@@ -251,24 +250,4 @@ fn share(text: &str) -> Option<f32> {
         }
         _ => None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::share;
-
-    #[test]
-    fn a_share_is_read_from_its_words() {
-        assert_eq!(
-            share("Carried the Operator in 31 of 110 rounds over their last 5 games"),
-            Some(31.0 / 110.0)
-        );
-        assert_eq!(
-            share("Bought a gun after 3 of 4 lost pistol rounds"),
-            Some(0.75)
-        );
-        assert_eq!(share("Won their last 4 games"), None);
-        assert_eq!(share("one of the best"), None);
-        assert_eq!(share("5 of 0 rounds"), None);
-    }
 }

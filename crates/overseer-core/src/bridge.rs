@@ -100,7 +100,6 @@ struct Envelope {
 pub struct Bridge {
     events: Receiver<Event>,
     stop: Sender<()>,
-    /// Questions on their way to the thread.
     outbox: Sender<Ask>,
 }
 
@@ -179,7 +178,6 @@ fn read_credentials(path: &Path) -> Result<Credentials, String> {
     Ok(creds)
 }
 
-/// The thread body: connect, pump, reconnect, until asked to stop.
 fn run<W: Fn()>(
     path: &Path,
     events: &Sender<Event>,
@@ -503,8 +501,6 @@ mod tests {
         assert!(result.is_err(), "an answer with no payload read as one");
     }
 
-    /// A port that takes the socket and then says nothing is given up on, so
-    /// the thread goes back to read the file the new backend writes.
     #[test]
     fn a_port_that_never_answers_is_given_up_on() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

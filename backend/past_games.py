@@ -37,7 +37,6 @@ MOST = 40
 # Riot's match history answers twenty at a time.
 _PAGE = 20
 _DIR = Path(data_path("games"))
-# The last board you were on, kept by app.py, which has your own Riot ID.
 _YOU = data_path("you.json")
 _ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="past-games")
@@ -209,7 +208,6 @@ _PEAKS_MOST = 14
 
 
 def _peaks(auth: Any, boards: list[dict[str, Any]]) -> None:
-    """Ask Riot for the peaks of players Overseer never saw live, newest games first."""
     if riot_client.held_secs("/mmr/") > 0:
         return
     room = min(_PEAKS_MOST, riot_client.mmr_spare() - _PEAKS_LEAVE)
@@ -235,7 +233,6 @@ def _peaks(auth: Any, boards: list[dict[str, Any]]) -> None:
 
 
 def _peak_of(auth: Any, puuid: str) -> int | None:
-    """Return the highest tier a player has won at, 0 if never ranked, None on no answer."""
     try:
         mmr = auth.pd_get(f"/mmr/v1/players/{puuid}")
     except requests.RequestException as e:
@@ -256,7 +253,6 @@ def _count_met(puuid: str, games: list[dict[str, Any]]) -> None:
 
 
 def _yours(boards: list[dict[str, Any]]) -> None:
-    """Put your Riot ID on your own lines, which needs no lookup that can fail."""
     you = read_json(_YOU, None)
     me = you.get("player") if isinstance(you, dict) else None
     if not isinstance(me, dict) or "#" not in str(me.get("name") or ""):
@@ -276,7 +272,6 @@ def _write(board: dict[str, Any]) -> None:
 
 
 def _met(board: dict[str, Any], seen: list[Any] | None) -> bool:
-    """Take names and peaks from the live board's players, true if any changed."""
     live = {p.get("puuid"): p for p in seen or [] if isinstance(p, dict)}
     changed = False
     for line in board["players"]:

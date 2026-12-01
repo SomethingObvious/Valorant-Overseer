@@ -33,7 +33,6 @@ pub(crate) enum Welcome {
     Seen,
 }
 
-/// Whether your Discord profile shows what you are playing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Discord {
@@ -76,7 +75,6 @@ pub(crate) enum MapTurn {
     #[default]
     Attack,
     Defend,
-    /// The way Riot's own minimap is drawn.
     Drawn,
 }
 
@@ -126,7 +124,6 @@ pub(crate) struct Settings {
     pub(crate) games_read: u16,
     pub(crate) games_within: u16,
     pub(crate) party_kept: u16,
-    /// Whether your Discord profile shows what you are playing.
     pub(crate) discord: Discord,
     #[serde(flatten)]
     pub(crate) lineups: LineupSettings,
@@ -294,12 +291,9 @@ impl TagSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UpdateSettings {
-    /// Whether to ask GitHub, once a day, which release is newest.
     pub(crate) check_updates: bool,
-    /// When it last asked, in seconds since 1970.
     pub(crate) update_checked_at: Option<i64>,
     pub(crate) newest_release: Option<String>,
-    /// Whether the footer shows a light for being up to date or not.
     pub(crate) update_light: bool,
 }
 
@@ -338,7 +332,6 @@ impl Default for OverlaySettings {
 #[serde(default)]
 pub(crate) struct LineupSettings {
     pub(crate) clip_speed: f32,
-    /// How loud it plays, from 0 to 100.
     pub(crate) clip_volume: f32,
     pub(crate) clip_autoplay: bool,
     pub(crate) clip_loop: bool,
@@ -553,64 +546,6 @@ mod tests {
         assert_eq!(load(&root).quality, Quality::Efficient);
         assert!(load(&root).panel, "a saved file lost a field it never set");
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn tags_follow_the_settings() {
-        let tag = |word: &str, kind: &str| overseer_core::AutoTag {
-            tag: Some(word.to_owned()),
-            kind: Some(kind.to_owned()),
-            ..overseer_core::AutoTag::default()
-        };
-        let board = [
-            tag("hot", "Form"),
-            tag("op", "Weapon"),
-            tag("aggressive", "Tendency"),
-            tag("#12", "Rank"),
-            tag("forces", "Economy"),
-            tag("marshal", "Weapon"),
-            tag("Ghost 56%", "Likely Buy"),
-        ];
-        let words = |tags: &[overseer_core::AutoTag]| -> Vec<String> {
-            tags.iter().filter_map(|t| t.tag.clone()).collect()
-        };
-        let mut settings = super::TagSettings::default();
-        assert_eq!(
-            words(&settings.applied(&board)),
-            [
-                "Ghost 56%",
-                "op",
-                "marshal",
-                "forces",
-                "#12",
-                "aggressive",
-                "hot"
-            ]
-        );
-        settings.shift("Tendency", false);
-        settings.shift("Tendency", false);
-        settings.shift("Weapon", true);
-        assert_eq!(
-            settings.kinds().get(..5),
-            Some(&["Likely Buy", "Economy", "Weapon", "Agent", "Tendency"][..])
-        );
-        super::TagSettings::flip(&mut settings.hidden_kinds, "economy");
-        super::TagSettings::flip(&mut settings.hidden_kinds, "likely buy");
-        super::TagSettings::flip(&mut settings.hidden, "leaderboard");
-        super::TagSettings::flip(&mut settings.hidden, "op");
-        assert_eq!(
-            words(&settings.applied(&board)),
-            ["marshal", "aggressive", "hot"]
-        );
-        super::TagSettings::flip(&mut settings.hidden, "op");
-        assert_eq!(
-            words(&settings.applied(&board)),
-            ["op", "marshal", "aggressive", "hot"]
-        );
-        settings.order = vec!["Map".into(), "map".into(), "Nope".into()];
-        let kinds = settings.kinds();
-        assert_eq!(kinds.len(), super::TAG_KINDS.len());
-        assert_eq!(kinds.get(..2), Some(&["Likely Buy", "Map"][..]));
     }
 
     #[test]

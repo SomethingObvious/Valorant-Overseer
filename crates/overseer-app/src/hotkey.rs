@@ -43,7 +43,6 @@ impl Binding {
             && (press.held.shift || !self.shift)
     }
 
-    /// What it is called on screen, like Ctrl+Alt+O or Mouse 4.
     pub(crate) fn label(self) -> String {
         let mut out = String::new();
         for (held, name) in [
@@ -198,7 +197,6 @@ pub(crate) fn catching() -> bool {
     CATCHING.load(Ordering::Relaxed)
 }
 
-/// What the listening thread found since the last look.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Heard {
     pub(crate) presses: usize,
@@ -206,10 +204,8 @@ pub(crate) struct Heard {
     pub(crate) done: bool,
 }
 
-/// The thread listening for the overlay's button, and what it heard.
 pub(crate) struct Listener {
     buttons: Buttons,
-    /// Presses that matter, put here by that thread.
     presses: Receiver<Press>,
 }
 

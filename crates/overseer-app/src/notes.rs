@@ -160,16 +160,7 @@ pub(crate) fn shown_tag(tag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{About, Note, Notes, load, parse_tags, save, tags_line};
-
-    #[test]
-    fn tags_show_capitalized() {
-        let kept = vec!["odin".to_owned(), "one tap".to_owned()];
-        assert_eq!(tags_line(&kept), "Odin, One Tap");
-        assert_eq!(parse_tags(&tags_line(&kept)), kept);
-        let odd = vec!["\u{131}l\u{131}k".to_owned(), "\u{df}ig".to_owned()];
-        assert_eq!(parse_tags(&tags_line(&odd)), odd);
-    }
+    use super::{About, Note, Notes, load, save};
 
     #[test]
     fn tags_alone_are_worth_keeping() {

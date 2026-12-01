@@ -4,7 +4,6 @@ use crate::settings::UpdateSettings;
 
 const DAY: i64 = 24 * 60 * 60;
 
-/// This build's version, which a newer release is measured against.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) const LATEST: &str =
@@ -64,7 +63,6 @@ pub(crate) fn newer<'a>(settings: &'a UpdateSettings, current: &str) -> Option<&
     (settings.check_updates && parse(newest)? > parse(current)?).then_some(newest)
 }
 
-/// Whether the last answer said this build is the newest.
 pub(crate) fn current(settings: &UpdateSettings, current: &str) -> bool {
     let newest = settings.newest_release.as_deref().and_then(parse);
     settings.check_updates && newest.is_some_and(|newest| Some(newest) <= parse(current))
@@ -87,7 +85,6 @@ fn parse(version: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(found)
 }
 
-/// Seconds since 1970, by the PC's clock.
 pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

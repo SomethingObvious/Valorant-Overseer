@@ -11,9 +11,7 @@ const THREADS_MOST: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Machine {
-    /// Its memory in bytes, when Windows says.
     pub(crate) memory: Option<u64>,
-    /// How many threads its processor runs at once.
     pub(crate) threads: usize,
     /// Whether it has a graphics card of its own, rather than only the chip
     /// in the processor that VALORANT would share with this app.

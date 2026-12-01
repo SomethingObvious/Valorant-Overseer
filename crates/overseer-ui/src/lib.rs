@@ -714,7 +714,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Inter at 700, registered behind the Barlow faces.
 const BOLD_FALLBACK: &str = "overseer-bold-fallback";
 
 /// Windows' own bold faces for scripts Inter lacks, read from its font folder
@@ -1084,7 +1083,6 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    /// Tracking between Hangul syllable blocks reads as separate letters.
     #[test]
     fn a_hangul_name_is_not_spaced_out() {
         let job = caps(

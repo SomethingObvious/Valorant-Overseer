@@ -78,7 +78,6 @@ impl Heard {
     }
 }
 
-/// Locks `mutex`, taking the value as it is when a thread panicked holding it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -274,8 +273,6 @@ fn running(parent: isize) -> Result<(Sender<String>, Clips), String> {
     found.ok_or_else(|| "the video process didn't start".to_owned())
 }
 
-/// Starts the video process for the window `parent`, with a thread that
-/// sends its orders and one that reads what it says.
 fn start(parent: isize) -> Result<Process, String> {
     let exe = std::env::current_exe().map_err(|e| format!("can't find Overseer's exe: {e}"))?;
     let mut child = Command::new(exe)

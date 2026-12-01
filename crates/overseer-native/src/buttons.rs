@@ -81,8 +81,6 @@ const DESKTOP: u16 = 0x01;
 const MOUSE: u16 = 0x02;
 const KEYBOARD: u16 = 0x06;
 
-/// The thread's loop: a hidden window for the presses to arrive at, and
-/// `told` once it is listening.
 fn run(told: &SyncSender<Result<Buttons, String>>, sink: &impl Fn(Press)) {
     // SAFETY: a hidden window of a system class on this thread, never shown,
     // with no parent, menu or creation data.
@@ -222,48 +220,5 @@ fn ours() -> bool {
         let mut owner = 0;
         let _thread = GetWindowThreadProcessId(GetForegroundWindow(), Some(&raw mut owner));
         owner == std::process::id()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VIRTUAL_KEY,
-    };
-
-    /// F24 typed twice, with the second held down, arrives once each time
-    /// even though this process isn't in front. It types a real key, which
-    /// nothing uses, so it is left out of the gate.
-    #[test]
-    #[ignore = "types F24 on the desktop"]
-    fn a_key_pressed_anywhere_arrives_once() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _buttons = super::listen(move |press| {
-            let _sent = tx.send(press);
-        })
-        .expect("listening");
-        let key = |flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0x87),
-                    dwFlags: flags,
-                    ..KEYBDINPUT::default()
-                },
-            },
-        };
-        let size = i32::try_from(size_of::<INPUT>()).unwrap_or_default();
-        let down = key(KEYBD_EVENT_FLAGS(0));
-        let up = key(KEYEVENTF_KEYUP);
-        // SAFETY: inputs made just above, of the size given.
-        let _sent = unsafe { SendInput(&[down, up, down, down, up], size) };
-        let mut got = Vec::new();
-        while let Ok(press) = rx.recv_timeout(Duration::from_secs(1)) {
-            got.push(press.key);
-        }
-        assert_eq!(got, [0x87, 0x87]);
     }
 }

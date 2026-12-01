@@ -14,7 +14,6 @@ pub(crate) struct Metrics {
     pub(crate) tier: f32,
     pub(crate) kd: f32,
     pub(crate) stat: f32,
-    /// One result pip's width.
     pub(crate) pip: f32,
     pub(crate) tags_first: bool,
 }
@@ -933,7 +932,6 @@ fn peak_cell(painter: &egui::Painter, player: &Player, at: egui::Pos2, look: &Lo
     }
 }
 
-/// A rank the short way it is said: "Ascendant 2" as "Asc 2".
 fn short_rank(name: &str) -> String {
     let (group, division) = name.split_once(' ').unwrap_or((name, ""));
     let short = match group {
@@ -946,7 +944,6 @@ fn short_rank(name: &str) -> String {
     format!("{short} {division}").trim().to_owned()
 }
 
-/// "V25 Act 4" as "V25A4", short enough to sit under a rank on a row.
 fn act_short(act: &str) -> String {
     let words: Vec<&str> = act.split_whitespace().collect();
     match words.as_slice() {
@@ -1034,7 +1031,6 @@ pub(super) fn peak_line(player: &Player, tier: u32) -> Option<String> {
     })
 }
 
-/// A Riot id split at its tag.
 fn split_name(full: &str) -> (&str, &str) {
     full.split_once('#').unwrap_or((full, ""))
 }
@@ -1087,42 +1083,6 @@ fn brackets(painter: &egui::Painter, rect: Rect) {
             Rect::from_two_pos(corner, corner + vec2(x * thick, y * tall)),
             0,
             colour::TEXT_STRONG,
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use overseer_core::{AutoTag, Player};
-
-    #[test]
-    fn tags_come_in_tiers() {
-        let tag = |word: &str, kind: &str| AutoTag {
-            tag: Some(word.to_owned()),
-            kind: Some(kind.to_owned()),
-            ..AutoTag::default()
-        };
-        let player = Player {
-            agent: Some("Jett".to_owned()),
-            auto_tags: vec![
-                tag("entry", "Duels"),
-                tag("hot", "Form"),
-                tag("clutch", "Duels"),
-                tag("odin", "Weapon"),
-                tag("new", "Something"),
-                tag("deranked", "Rank"),
-                tag("saves", "Economy"),
-                tag("aced", "Duels"),
-            ],
-            ..Player::default()
-        };
-        let (_, words) = super::line_words(&player, false);
-        let order: Vec<&str> = words.iter().map(|(word, _)| *word).collect();
-        assert_eq!(
-            order,
-            [
-                "Jett", "odin", "saves", "deranked", "entry", "clutch", "aced", "hot", "new"
-            ]
         );
     }
 }

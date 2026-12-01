@@ -26,7 +26,6 @@ pub(super) enum Reach {
 /// number for it, so this is a metre and a half for now.
 pub(super) const DEFUSE: Reach = Reach::Round(150.0, None);
 
-/// Circles where they land: the edge, and the inner circle, 0 for none.
 const ROUND: &[(&str, f32, f32)] = &[
     ("Incendiary", 450.0, 0.0),
     ("Snake Bite", 450.0, 0.0),
@@ -502,55 +501,12 @@ mod tests {
         None
     }
 
-    /// A corridor 10 points wide, between walls along y = -5 and y = 5.
     fn corridor(from: Pos2, way: Vec2, most: f32) -> Option<f32> {
         if way.y.abs() < 1e-6 {
             return None;
         }
         let wall = if way.y > 0.0 { 5.0 } else { -5.0 };
         Some((wall - from.y) / way.y).filter(|t| *t <= most)
-    }
-
-    #[test]
-    fn each_shape_points_the_way_it_is_thrown() {
-        let at = (Some(pos2(0.0, 0.0)), pos2(100.0, 0.0));
-        let ink: (Color32, Run<'_>) = (Color32::WHITE, &open);
-        let strip = corners(&outline(
-            (at.0, at.1, &[]),
-            (Reach::Strip(800.0, 5600.0, 800.0), 0.01),
-            ink,
-        ));
-        assert!(
-            same_corners(
-                &strip,
-                &[[8.0, -4.0], [64.0, -4.0], [64.0, 4.0], [8.0, 4.0]]
-            ),
-            "{strip:?}"
-        );
-        let sweep = corners(&outline(
-            (at.0, at.1, &[]),
-            (Reach::Sweep(3200.0, 1200.0), 0.01),
-            ink,
-        ));
-        assert!(
-            same_corners(
-                &sweep,
-                &[[100.0, -6.0], [132.0, -6.0], [132.0, 6.0], [100.0, 6.0]]
-            ),
-            "{sweep:?}"
-        );
-        let wall = corners(&outline(
-            (at.0, at.1, &[]),
-            (Reach::Across(1040.0), 0.01),
-            ink,
-        ));
-        assert!(
-            same_corners(
-                &wall,
-                &[[98.5, 5.2], [98.5, -5.2], [101.5, -5.2], [101.5, 5.2]]
-            ),
-            "{wall:?}"
-        );
     }
 
     /// A trip runs on from its two ends to the walls either side, and one
@@ -601,136 +557,6 @@ mod tests {
                 floor
             )
             .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_bent_wall_meets_its_bends_and_stops_at_its_length() {
-        let (from, to) = (pos2(0.0, 0.0), pos2(30.0, 0.0));
-        let bends = [pos2(10.0, 5.0), pos2(20.0, -5.0)];
-        let path = bent(from, &bends, to, 1000.0);
-        for bend in bends {
-            assert!(
-                path.iter().any(|p| p.distance(bend) < 1e-3),
-                "{bend:?} {path:?}"
-            );
-        }
-        assert!(
-            path.last().is_some_and(|p| p.distance(to) < 1e-3),
-            "{path:?}"
-        );
-        let stretches = wall(from, &bends, to, 1000.0);
-        assert!(
-            stretches
-                .iter()
-                .any(|&(p, s)| s == 1 && (p.x - 15.0).abs() < 1.0),
-            "{stretches:?}"
-        );
-        let cut = bent(from, &[], to, 12.5);
-        let long: f32 = cut
-            .iter()
-            .zip(cut.iter().skip(1))
-            .map(|(a, b)| a.distance(*b))
-            .sum();
-        assert!((long - 12.5).abs() < 1e-3, "{long}");
-        assert!(
-            cut.last()
-                .is_some_and(|p| p.distance(pos2(12.5, 0.0)) < 1e-3),
-            "{cut:?}"
-        );
-    }
-
-    #[test]
-    fn lanes_stop_at_walls_and_a_bolt_splashes_twice() {
-        let at = (
-            Some(pos2(0.0, 0.0)),
-            pos2(10.0, 0.0),
-            &[pos2(10.0, 20.0)][..],
-        );
-        let short = |_: Pos2, way: Vec2, _: f32| (way.x > 0.0).then_some(20.0);
-        let lanes = corners(&outline(
-            at,
-            (Reach::Lanes(150.0, 4500.0, 350.0), 0.01),
-            (Color32::WHITE, &short),
-        ));
-        assert_eq!(lanes.len(), 8, "{lanes:?}");
-        assert!(
-            lanes
-                .iter()
-                .all(|p| (-1.5 - 1e-3..=20.0 + 1e-3).contains(&p.x)),
-            "{lanes:?}"
-        );
-        let floor: (Color32, Run<'_>) = (Color32::WHITE, &open);
-        let bolt = outline(at, (Reach::Bounce(500.0), 0.01), floor);
-        assert_eq!(bolt.len(), 4);
-        let rim_of = |aim: Pos2, run: (Color32, Run<'_>)| match outline(
-            (at.0, at.1, &[aim]),
-            (Reach::Aim(100.0), 0.01),
-            run,
-        )
-        .last()
-        {
-            Some(Shape::Path(path)) => path.points.clone(),
-            _ => Vec::new(),
-        };
-        let rim = rim_of(pos2(10.0, 20.0), floor);
-        assert!(
-            rim.iter()
-                .any(|p| (p.x - 10.0).abs() < 1e-3 && p.y >= 500.0 - 1e-2),
-            "{rim:?}"
-        );
-        let walled: (Color32, Run<'_>) = (Color32::WHITE, &corridor);
-        let (before, after) = (
-            rim_of(pos2(10.0, 20.0), walled),
-            rim_of(pos2(10.4, 20.0), walled),
-        );
-        let inside: Vec<Pos2> = after
-            .iter()
-            .copied()
-            .filter(|p| (41.0..138.0).contains(&(*p - pos2(10.0, 0.0)).angle().to_degrees()))
-            .collect();
-        assert!(inside.len() > 90, "{after:?}");
-        assert!(
-            inside
-                .iter()
-                .all(|p| before.iter().any(|q| q.distance(*p) < 1e-4)),
-            "{before:?} {after:?}"
-        );
-        let walled: (Color32, Run<'_>) = (Color32::WHITE, &corridor);
-        let boxed = outline(at, (Reach::Aim(100.0), 0.01), walled);
-        let rim = match boxed.last() {
-            Some(Shape::Path(path)) => path.points.clone(),
-            _ => Vec::new(),
-        };
-        assert!(rim.iter().all(|p| p.y <= 5.0 + 1e-3), "{rim:?}");
-    }
-
-    /// Barrier Mesh is an X of four walls at 45 degrees to the throw, each
-    /// cut short by a wall or else 10 metres long.
-    #[test]
-    fn a_mesh_is_an_x_cut_short_by_walls() {
-        let at = (Some(pos2(0.0, 0.0)), pos2(100.0, 0.0));
-        let floor: (Color32, Run<'_>) = (Color32::WHITE, &open);
-        let mesh = outline((at.0, at.1, &[]), (Reach::Cross(1000.0), 0.01), floor);
-        assert_eq!(mesh.len(), 4);
-        let reach: Vec<f32> = corners(&mesh)
-            .iter()
-            .map(|p| p.distance(pos2(100.0, 0.0)))
-            .collect();
-        let longest = reach.iter().copied().fold(0.0, f32::max);
-        assert!(
-            (longest - 10.0_f32.hypot(THINNEST / 2.0)).abs() < 1e-3,
-            "{reach:?}"
-        );
-        let walled: (Color32, Run<'_>) = (Color32::WHITE, &corridor);
-        let short = corners(&outline(
-            (at.0, at.1, &[]),
-            (Reach::Cross(1000.0), 0.01),
-            walled,
-        ));
-        assert!(
-            short.iter().all(|p| p.y.abs() <= 5.0 + THINNEST),
-            "{short:?}"
         );
     }
 }

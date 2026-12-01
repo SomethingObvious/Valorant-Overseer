@@ -25,7 +25,6 @@ pub(crate) const GUTTER: f32 = 22.0;
 pub(crate) use card::HEIGHT as OVERLAY_HEIGHT;
 pub(crate) use card::STRIP_MIDDLE;
 
-/// egui's spacing under every widget: `item_spacing.y` in the style.
 const ITEM: f32 = space::SM;
 
 const NARROW: f32 = 640.0;
@@ -38,7 +37,6 @@ const COUNT: f32 = 0.40;
 
 const COUNT_DELAY: f32 = 0.10;
 
-/// Whose side a block of rows is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Enemy,
@@ -58,12 +56,10 @@ pub(crate) struct Scene<'a> {
     pub(crate) selected: Option<&'a str>,
     pub(crate) notes: &'a Notes,
     pub(crate) hidden: &'a [String],
-    /// Whether the enemy block comes first.
     pub(crate) enemies_first: bool,
     pub(crate) place: Place,
     pub(crate) still: bool,
     pub(crate) since: f32,
-    /// Whether the window has lost the backend, so nothing on it is live.
     pub(crate) lost: bool,
 }
 

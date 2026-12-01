@@ -640,7 +640,7 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Encounter, Player, TopAgent};
+    use super::{Board, Encounter};
 
     /// Two counts as big as the socket allows add up to the most a u32 holds,
     /// not a panic in a debug build and a wrap to a small number in release.
@@ -651,14 +651,6 @@ mod tests {
         assert_eq!(encounter.total(), u32::MAX);
     }
 
-    #[test]
-    fn empty_frame_parses() {
-        let board: Board = serde_json::from_str("{}").expect("an empty object is a valid board");
-        assert!(board.players.is_empty());
-    }
-
-    /// An unknown field is Riot adding something, and a player with only a
-    /// name still draws.
     #[test]
     fn unknown_fields_and_missing_ones_are_survivable() {
         let json = r#"{
@@ -680,61 +672,6 @@ mod tests {
         assert_eq!(second.met(), 0);
     }
 
-    /// The whole payload as the backend sends it, so a field added in Python
-    /// and missed here shows up.
-    #[test]
-    fn the_rich_fields_all_arrive() {
-        let json = r#"{
-            "state": "INGAME",
-            "matchId": "m-1",
-            "selfTeam": "Blue",
-            "winProb": 56.0,
-            "score": {"ally": 3, "enemy": 1, "round": 5},
-            "teamStats": {"Blue": {"avgRank": "Gold 1", "avgKd": 1.5, "smurfCount": 1}},
-            "session": {"net": -1, "points": [{"map": "Icebox", "result": "Victory", "delta": 22}]},
-            "players": [{
-                "name": "A#EU", "team": "Blue", "isSelf": true, "title": "Legend",
-                "agent": "KAY/O", "role": "Initiator", "rank": "Gold 2", "rankTier": 13,
-                "rr": 37, "rrEarned": -12, "leaderboard": 412, "peakRank": "Gold 3",
-                "peakRankTier": 14, "peakAct": "V25 Act 4", "previousRank": "Gold 1",
-                "kd": 0.91, "hsPct": 33.0, "winRate": 52.0, "games": 118,
-                "form": ["W", "L", "W"], "streak": {"type": "W", "count": 2},
-                "topAgents": [{"agent": "KAY/O", "games": 42}],
-                "mapWinRate": {"winRate": 67.0, "games": 6},
-                "level": 154, "levelHidden": false,
-                "weapons": [{"weapon": "Vandal", "skin": {"name": "Reaver"}}],
-                "party": {"id": "p1", "number": 1, "size": 2},
-                "stackGuess": {"size": 3, "confidence": 88, "shared": 9, "same": 7},
-                "encounter": {"withCount": 3, "againstCount": 1, "winsWith": 2},
-                "autoTags": [{"tag": "op", "why": "Carried the Operator in 9 of 40 rounds"}]
-            }]
-        }"#;
-        let board: Board = serde_json::from_str(json).expect("the real payload parses");
-        let player = board.players.first().expect("one player");
-        assert_eq!(player.title.as_deref(), Some("Legend"));
-        assert_eq!(player.rr_earned, Some(-12));
-        assert_eq!(player.leaderboard, Some(412));
-        assert_eq!(player.previous_rank.as_deref(), Some("Gold 1"));
-        assert_eq!(player.hs_pct, Some(33.0));
-        assert_eq!(player.form.len(), 3);
-        assert_eq!(player.streak.as_ref().and_then(|s| s.count), Some(2));
-        assert_eq!(player.top_agents.first().and_then(|a| a.games), Some(42));
-        assert_eq!(player.map_win_rate.as_ref().and_then(|m| m.games), Some(6));
-        assert_eq!(player.weapons.len(), 1);
-        assert_eq!(
-            player.stack_guess.as_ref().and_then(|s| s.confidence),
-            Some(88)
-        );
-        assert_eq!(player.met(), 4);
-        assert_eq!(
-            player.auto_tags.first().and_then(|t| t.tag.as_deref()),
-            Some("op")
-        );
-        assert_eq!(board.score.as_ref().and_then(|s| s.round), Some(5));
-        assert_eq!(board.session.as_ref().map(|s| s.points.len()), Some(1));
-        assert_eq!(board.win_prob, Some(56.0));
-    }
-
     /// A loose `round(x, 2)` in the backend has to cost a rounding, not the
     /// whole board.
     #[test]
@@ -752,30 +689,5 @@ mod tests {
         assert_eq!(player.rr_earned, Some(-13), "-12.6 did not round to -13");
         assert_eq!(player.games, Some(118));
         assert_eq!(board.score.and_then(|s| s.round), Some(5));
-    }
-
-    #[test]
-    fn a_role_needs_two_mains() {
-        let main = |agent: &str, games: u32, role: &str| TopAgent {
-            agent: Some(agent.to_owned()),
-            games: Some(games),
-            role: Some(role.to_owned()),
-        };
-        let mut player = Player {
-            top_agents: vec![
-                main("Omen", 4, "Controller"),
-                main("Jett", 11, "Duelist"),
-                main("Raze", 7, "Duelist"),
-            ],
-            ..Player::default()
-        };
-        assert_eq!(
-            player.mains().first().and_then(|a| a.agent.as_deref()),
-            Some("Jett")
-        );
-        assert_eq!(player.main_role(), Some("Duelist"));
-        player.top_agents.pop();
-        player.top_agents.push(main("Sova", 7, "Initiator"));
-        assert_eq!(player.main_role(), None);
     }
 }

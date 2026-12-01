@@ -39,7 +39,6 @@ _STATE: dict[str, Any] = {
     "recorded": set(),
     "fetching": False,
 }
-# Riot's competitive updates for each account, and when they were read.
 _UPDATES: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _STANDING: dict[str, tuple[int, float]] = {}
 # Riot takes a moment to charge a dodge.
@@ -320,7 +319,6 @@ if __name__ == "__main__":
     top = {"TierBeforeUpdate": 24, "RankedRatingBeforeUpdate": 95}
     check(rr_moved({**top, "TierAfterUpdate": 25, "RankedRatingAfterUpdate": 118}) == 23)
     check(rr_moved({"TierAfterUpdate": 13, "RankedRatingAfterUpdate": 10}) is None)
-    # Gold 1 at 50, won 20, dodged for 3, then lost 15 and dodged again.
     won = {"ts": 100, "tier": 12, "rr": 70, "actual": 20}
     lost = {"ts": 200, "tier": 12, "rr": 52, "actual": -15}
     check(actual([won]) == 20)

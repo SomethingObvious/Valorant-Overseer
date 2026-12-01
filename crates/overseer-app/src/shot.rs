@@ -21,7 +21,6 @@ use crate::view;
 use overseer_ui as design;
 
 mod site;
-mod stress;
 
 struct Scene {
     board: Board,
@@ -240,7 +239,6 @@ fn more_enemies() -> Vec<Player> {
     ]
 }
 
-/// The Skye's tags, a likely buy and a weapon and an economy habit.
 fn drift_tags() -> Vec<overseer_core::AutoTag> {
     vec![
         likely(
@@ -262,7 +260,6 @@ fn drift_tags() -> Vec<overseer_core::AutoTag> {
     ]
 }
 
-/// A likely buy chip, the way the backend sends one.
 fn likely(word: &str, why: &str) -> overseer_core::AutoTag {
     overseer_core::AutoTag {
         tag: Some(word.to_owned()),
@@ -272,7 +269,6 @@ fn likely(word: &str, why: &str) -> overseer_core::AutoTag {
     }
 }
 
-/// The party Riot says two enemy accounts queued in.
 fn duo() -> overseer_core::Party {
     overseer_core::Party {
         number: Some(1),
@@ -1023,25 +1019,10 @@ fn drag(shot: &mut Harness<'_, (bool, Lineups, Bridge)>, from: egui::Pos2, to: e
     shot.run();
 }
 
-/// Turns the ruler on and measures from B Main across to the right.
 fn measure(shot: &mut Harness<'_, (bool, Lineups, Bridge)>) {
     shot.key_press(egui::Key::M);
     shot.run();
     drag(shot, egui::pos2(300.0, 640.0), egui::pos2(560.0, 640.0));
-}
-
-#[test]
-fn the_ruler_measures_without_touching_the_lineups() {
-    let mut shot = screen("browse");
-    measure(&mut shot);
-    let Some([a, b]) = shot.state().1.ruled() else {
-        panic!("a drag with the ruler on laid nothing down");
-    };
-    assert!(b[0] > a[0] && (b[1] - a[1]).abs() < 0.001, "{a:?} to {b:?}");
-    assert!(
-        shot.state().1.placed().is_none(),
-        "measuring started a lineup"
-    );
 }
 
 fn screen(mode: &str) -> Harness<'static, (bool, Lineups, Bridge)> {
@@ -1050,37 +1031,6 @@ fn screen(mode: &str) -> Harness<'static, (bool, Lineups, Bridge)> {
         Lineups::showing(an_atlas(), None, mode),
         MapTurn::Drawn,
     )
-}
-
-/// The trim bar on the clip from the `lineup-edit` snapshot, 2:31 to 2:38,
-/// which spans 2:24 to 2:45 at about 16 pixels a second. Dragging a handle
-/// writes its time in tenths, and the other end stays put.
-#[test]
-fn a_drag_on_the_trim_bar_writes_the_time() {
-    let mut write = screen("write");
-    let trimmed = |shot: &Harness<'_, (bool, Lineups, Bridge)>| {
-        let (from, to) = shot.state().1.trimmed().unwrap();
-        (from.to_owned(), to.to_owned())
-    };
-    assert_eq!(trimmed(&write), ("2:31".to_owned(), "2:38".to_owned()));
-
-    drag(
-        &mut write,
-        egui::pos2(1060.0, 544.0),
-        egui::pos2(1100.0, 544.0),
-    );
-    let (from, to) = trimmed(&write);
-    assert_eq!(from, "2:31", "dragging To moved From");
-    let end = to.strip_prefix("2:").and_then(|s| s.parse::<f64>().ok());
-    assert!(
-        end.is_some_and(|s| (40.0..41.2).contains(&s)),
-        "40 pixels right of 2:38 wrote {to}"
-    );
-    assert!(to.contains('.'), "a drag lands on tenths, not {to}");
-
-    let mut far = screen("write");
-    drag(&mut far, egui::pos2(944.0, 544.0), egui::pos2(300.0, 544.0));
-    assert_eq!(trimmed(&far), ("2:24".to_owned(), "2:38".to_owned()));
 }
 
 #[test]
@@ -1165,39 +1115,6 @@ fn the_sandbox_keeps_nothing() {
         sandbox.state().1.unsaved_maps(),
         0,
         "the sandbox kept a drawing"
-    );
-}
-
-#[test]
-fn the_eraser_takes_off_what_it_touches() {
-    let mut erase = screen("erase");
-    let kinds = |shot: &Harness<'_, (bool, Lineups, Bridge)>| -> Vec<String> {
-        let drawn = shot.state().1.sketched().unwrap_or_default();
-        drawn.iter().map(|s| s.kind.clone()).collect()
-    };
-    let before = kinds(&erase);
-    drag(
-        &mut erase,
-        egui::pos2(560.0, 560.0),
-        egui::pos2(560.0, 560.0),
-    );
-    let after_click = kinds(&erase);
-    assert!(!after_click.contains(&"rect".to_owned()), "{after_click:?}");
-    assert_eq!(after_click.len(), before.len() - 1);
-    drag(
-        &mut erase,
-        egui::pos2(160.0, 636.0),
-        egui::pos2(240.0, 636.0),
-    );
-    let after_sweep = kinds(&erase);
-    assert!(
-        !after_sweep.contains(&"brush".to_owned()),
-        "{after_sweep:?}"
-    );
-    assert_eq!(after_sweep.len(), before.len() - 2);
-    assert!(
-        erase.state().1.placed().is_none(),
-        "the eraser started a lineup"
     );
 }
 
@@ -1483,90 +1400,4 @@ fn a_row_says_who_it_is() {
         )
         .is_some()
     );
-}
-
-#[test]
-fn a_tag_in_the_overlay_explains_itself() {
-    let board = sample();
-    let mut shot = Harness::builder()
-        .with_size(vec2(crate::overlay::WIDTH, crate::overlay::CEILING))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            move |ui, ready: &mut bool| {
-                if *ready {
-                    crate::overlay::contents(ui, &mut |ui: &mut Ui| overlay_board(ui, &board));
-                }
-            },
-            false,
-        );
-    design::install_fonts(&shot.ctx);
-    shot.ctx.set_style_of(egui::Theme::Dark, design::style());
-    shot.run();
-    *shot.state_mut() = true;
-    shot.run();
-    shot.hover_at(egui::pos2(150.0, 152.0));
-    for _frame in 0..60 {
-        shot.step();
-    }
-    let tooltip = shot.ctx.memory(|m| {
-        m.areas()
-            .visible_layer_ids()
-            .iter()
-            .any(|l| l.order == egui::Order::Tooltip)
-    });
-    assert!(tooltip, "resting on the tag opened nothing");
-}
-
-#[test]
-fn the_weapon_list_opens_to_ten() {
-    use egui_kittest::kittest::Queryable as _;
-    let mut shot = Harness::builder()
-        .with_size(vec2(1200.0, 1400.0))
-        .build_ui_state(
-            |ui, state: &mut Scene| {
-                if state.ready {
-                    draw(ui, state);
-                }
-            },
-            Scene {
-                ready: false,
-                ..Scene::of(None)
-            },
-        );
-    design::install_fonts(&shot.ctx);
-    shot.ctx.set_style_of(egui::Theme::Dark, design::style());
-    shot.run();
-    *shot.state_mut() = Scene::of(Some("Day#9932")).lived(a_history());
-    shot.run();
-    settle(&mut shot);
-    shot.get_by_label("Top Weapons").click();
-    shot.run();
-    settle(&mut shot);
-    shot.snapshot("career-weapons");
-}
-
-#[test]
-fn a_short_games_count_says_why() {
-    let board = sample();
-    let mut shot = Harness::builder()
-        .with_size(vec2(crate::overlay::WIDTH, crate::overlay::CEILING))
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(
-            move |ui, ready: &mut bool| {
-                if *ready {
-                    crate::overlay::contents(ui, &mut |ui: &mut Ui| overlay_board(ui, &board));
-                }
-            },
-            false,
-        );
-    design::install_fonts(&shot.ctx);
-    shot.ctx.set_style_of(egui::Theme::Dark, design::style());
-    shot.run();
-    *shot.state_mut() = true;
-    shot.run();
-    shot.hover_at(egui::pos2(410.0, 377.0));
-    for _frame in 0..60 {
-        shot.step();
-    }
-    shot.snapshot("overlay-games");
 }

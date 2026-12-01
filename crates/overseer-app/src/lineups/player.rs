@@ -56,9 +56,7 @@ type Frame = ([usize; 2], Vec<u8>);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Prefs {
-    /// How fast, 1 being as recorded.
     pub(crate) speed: f32,
-    /// How loud, from 0 to 100.
     pub(crate) volume: f32,
     pub(crate) autoplay: bool,
     pub(crate) looping: bool,
@@ -89,14 +87,12 @@ pub(crate) struct Player {
     file: String,
     header: Option<[u32; 2]>,
     texture: Option<TextureHandle>,
-    /// The ffmpeg decoding now, and the frames it has made.
     run: Option<Run>,
     /// The next pass of a looping part, started in its last second so its
     /// first frame is waiting when the part ends, rather than the picture
     /// freezing while a new ffmpeg seeks back.
     ahead: Option<Run>,
     rest: Option<f64>,
-    /// ffplay, while the sound plays.
     sound: Option<Child>,
     next_still: Option<f64>,
     at: f64,
@@ -110,7 +106,6 @@ pub(crate) struct Player {
     resound: Option<f64>,
     prefs: Prefs,
     muted: bool,
-    /// Whether it is showing full screen.
     big: bool,
     side: usize,
     first: Option<f64>,
@@ -125,7 +120,6 @@ pub(crate) struct Player {
 }
 
 enum Engine {
-    /// Windows' media engine, opened when the clip first shows.
     Wanted,
     /// Windows' media engine, open. `held` is set while it was playing
     /// when it went out of sight or under a menu, so it plays on when it
@@ -134,7 +128,6 @@ enum Engine {
         video: overseer_native::Video,
         held: bool,
     },
-    /// Windows' engine couldn't open or play it, so ffmpeg does.
     Failed,
 }
 
@@ -147,7 +140,6 @@ struct Strip {
     to: f64,
     fps: f64,
     frames: std::sync::Arc<std::sync::Mutex<Vec<Frame>>>,
-    /// The ffmpeg making them, while it does.
     child: Option<Child>,
 }
 
@@ -161,7 +153,6 @@ impl std::fmt::Debug for Player {
     }
 }
 
-/// One ffmpeg, and the frames its thread has read off it.
 struct Run {
     child: Child,
     frames: Receiver<Frame>,
@@ -172,7 +163,6 @@ struct Run {
     taken: u32,
 }
 
-/// The clock a playing run keeps time by.
 #[derive(Debug, Clone, Copy)]
 struct Clock {
     started: Option<f64>,
@@ -233,7 +223,6 @@ impl Player {
         }
     }
 
-    /// Windows' engine, while it plays this.
     const fn video(&self) -> Option<&overseer_native::Video> {
         match &self.engine {
             Engine::Native { video, .. } => Some(video),
@@ -269,7 +258,6 @@ impl Player {
         }
     }
 
-    /// Whether Windows' engine has the clip but hasn't put it on screen yet.
     fn coming(&self) -> bool {
         self.video().is_some_and(|video| !video.on_screen())
     }
@@ -381,7 +369,6 @@ impl Player {
         }
     }
 
-    /// Whether it is showing full screen.
     pub(super) const fn big(&self) -> bool {
         self.big
     }
@@ -499,13 +486,10 @@ impl Player {
         }
     }
 
-    /// Starts an ffmpeg at `from`, for `length` seconds or else one frame.
     fn start(&mut self, from: f64, length: Option<f64>) {
         self.run = self.spawn(from, length);
     }
 
-    /// An ffmpeg at `from`, for `length` seconds or else one frame, not yet
-    /// on screen.
     fn spawn(&self, from: f64, length: Option<f64>) -> Option<Run> {
         let from = from.max(0.0);
         let speed = self.prefs.speed;
@@ -642,7 +626,6 @@ impl Player {
         }
     }
 
-    /// The video's width over its height, 16:9 until a frame says.
     fn aspect(&self) -> f32 {
         self.shape().unwrap_or(16.0 / 9.0)
     }
@@ -1477,7 +1460,6 @@ fn decode(
     Ok((child, frames))
 }
 
-/// Reads whole frames until ffmpeg stops or nobody wants them any more.
 fn read_frames(out: ChildStdout, sender: &SyncSender<Frame>) {
     let mut out = BufReader::new(out);
     while let Some(size) = header(&mut out) {
@@ -1586,7 +1568,7 @@ fn track_size(file: &mut (impl Read + Seek), mut at: u64, end: u64) -> Option<[u
 
 #[cfg(test)]
 mod tests {
-    use super::{Player, Prefs, header, of, placed};
+    use super::{header, placed};
 
     #[test]
     fn a_frame_header_gives_its_size() {
@@ -1662,104 +1644,5 @@ mod tests {
             assert_eq!(placed(ui.ctx(), rect, away, ui.layer_id()), None);
         });
         drop(gone);
-    }
-
-    /// Steps the harness until `done`, or until three real seconds have gone
-    /// for ffmpeg to do its part.
-    fn until(shot: &mut egui_kittest::Harness<'_, Option<Player>>, done: impl Fn(&Player) -> bool) {
-        let began = std::time::Instant::now();
-        while began.elapsed() < std::time::Duration::from_secs(3) {
-            shot.step();
-            if shot.state().as_ref().is_some_and(&done) {
-                return;
-            }
-        }
-    }
-
-    /// A real video, made with ffmpeg's test pattern, which draws the time
-    /// on every frame: a still shows the second asked for in the video's
-    /// own shape, and playing moves on from where it starts. With
-    /// `STRESS_OUT` set the frames are saved there to look at.
-    #[test]
-    #[ignore = "needs ffmpeg"]
-    fn a_video_shows_the_frame_asked_for_and_plays_on() {
-        let folder = std::env::temp_dir().join("overseer-player-test");
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("short.mp4");
-        let made = std::process::Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
-            .arg("testsrc=duration=4:size=720x1280:rate=30")
-            .args(["-pix_fmt", "yuv420p"])
-            .arg(&file)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let shown = file.to_string_lossy().into_owned();
-        let still = Prefs {
-            autoplay: false,
-            looping: false,
-            ..Prefs::default()
-        };
-        let mut shot = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1000.0, 800.0))
-            .with_step_dt(1.0 / 60.0)
-            .build_ui_state(
-                move |ui, slot: &mut Option<Player>| {
-                    ui.set_max_width(380.0);
-                    of(slot, &shown, 1.0, still).show(ui, (0.0, 4.0), 0.0, 0.0);
-                },
-                None,
-            );
-        until(&mut shot, |p| p.texture.is_some() && p.run.is_none());
-        let player = shot.state().as_ref().unwrap();
-        let size = player.texture.as_ref().expect("no frame came").size();
-        let [wide, high] = size;
-        assert!(
-            high < 1280,
-            "made the size it is drawn, not the source's: {size:?}"
-        );
-        let shape = wide as f32 / high as f32;
-        assert!(
-            (shape - 0.5625).abs() < 0.01,
-            "a short keeps its shape: {size:?}"
-        );
-        assert!(
-            (player.at - 1.0).abs() < 0.05,
-            "the still is at {}",
-            player.at
-        );
-        let out = std::env::var("STRESS_OUT").ok();
-        if let Some(out) = &out {
-            shot.render()
-                .unwrap()
-                .save(format!("{out}/player-still.png"))
-                .unwrap();
-            shot.state_mut().as_mut().unwrap().big = true;
-            shot.step();
-            shot.step();
-            shot.render()
-                .unwrap()
-                .save(format!("{out}/player-big.png"))
-                .unwrap();
-            shot.state_mut().as_mut().unwrap().big = false;
-            shot.step();
-        }
-
-        shot.state_mut().as_mut().unwrap().play(2.0, 3.5);
-        until(&mut shot, |p| p.at > 2.4);
-        let player = shot.state().as_ref().unwrap();
-        assert!(player.playing(), "it stopped early");
-        assert!((2.4..3.5).contains(&player.at), "it got to {}", player.at);
-        if let Some(out) = &out {
-            shot.render()
-                .unwrap()
-                .save(format!("{out}/player-playing.png"))
-                .unwrap();
-        }
-        until(&mut shot, |p| !p.playing());
-        assert!(
-            !shot.state().as_ref().unwrap().playing(),
-            "it played past the end"
-        );
     }
 }

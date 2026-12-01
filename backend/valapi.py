@@ -251,7 +251,6 @@ def act_number(name: str) -> int | None:
 def episode_label(name: str | None) -> str | None:
     """Return an episode's short label, like E9, from its name."""
     words = (name or "").split()
-    # A name like E9 or V25 already is its own label.
     short = next(
         (w for w in words if any(c.isalpha() for c in w) and any(c.isdigit() for c in w)), None
     )

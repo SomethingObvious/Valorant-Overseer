@@ -147,7 +147,6 @@ pub(crate) fn silent(root: &Path, region: &str, carried: Option<&Path>) -> i32 {
         .map_or(1, |status| status.code().unwrap_or(1))
 }
 
-/// Opens the window, which is what the desktop shortcut opens.
 pub(crate) fn open(root: &Path) {
     drop(
         Command::new(root.join("overseer.exe"))

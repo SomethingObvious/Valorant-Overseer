@@ -55,8 +55,6 @@ for _stream in (sys.stdout, sys.stderr):
     if _reconfigure is not None:
         _reconfigure(encoding="utf-8", errors="replace")
 
-# What a ctypes call into kernel32 or user32 can raise: a missing export, an
-# argument ctypes cannot convert, or a Windows error.
 _CTYPES_ERRORS = (AttributeError, OSError, ctypes.ArgumentError)
 
 try:
@@ -688,8 +686,6 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     _env = dict(os.environ)
     _env["WS_PORT"] = str(_spare)
     _env["OVERSEER_LAUNCH_ID"] = _launch
-    # A real backend reads the local client and talks to Riot unless told
-    # otherwise, and a test has no business doing that.
     _env["DATA_SOURCE"] = "demo"
     _proc = subprocess.Popen(
         [resolve_python(), "app.py"],

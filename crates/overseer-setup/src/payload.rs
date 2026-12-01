@@ -18,7 +18,6 @@ const TAIL: u64 = 16;
 /// Windows' `CREATE_NO_WINDOW`.
 pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
 
-/// Windows PowerShell, under System32.
 pub(crate) const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
 
 /// A program that ships with Windows, by its full path under System32. Asked

@@ -117,7 +117,6 @@ pub(crate) struct Overseer {
     /// When a board with players on it was last read live, in seconds
     /// since 1970, for how old a board held through a gap is.
     read_at: f64,
-    /// When the window started the backend again lately, in egui's clock.
     restarts: Vec<f64>,
     empty: Empty,
     sort: Sort,
@@ -127,7 +126,6 @@ pub(crate) struct Overseer {
     /// was caught for the overlay's button, since the window sees that
     /// press too and might see it after the catch is over.
     keys_quiet_until: f64,
-    /// The icon beside the clock, or why there isn't one.
     tray: Result<Tray, String>,
     career: Career,
     history: History,
@@ -164,7 +162,6 @@ const WINDOW_KEY: &str = "window";
 
 #[derive(Debug, Default)]
 struct Shown {
-    /// Until when a press of the hotkey keeps it up, on egui's clock.
     peek_until: Option<f64>,
     by_itself: bool,
     armed_for: Option<String>,
@@ -220,17 +217,12 @@ enum Hint {
     Worth,
     Pick,
     Note,
-    /// Copy their Riot ID.
     Copy,
     Overlay,
-    /// Open or close the settings.
     Settings,
-    /// Open or close your match history.
     History,
-    /// Open or close your lineups.
     Lineups,
     Release,
-    /// The up to date light, which opens the Updates settings.
     Updates,
     Quiet,
     Help,
@@ -360,20 +352,17 @@ pub(crate) enum Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Empty {
-    /// How far the backend, the Riot client and VALORANT have got.
     Plate,
     LastStats,
 }
 
 #[derive(Debug, Default)]
 struct Wheel {
-    /// When the last notch came, in egui's seconds.
     at: f64,
     boost: f32,
 }
 
 impl Wheel {
-    /// Times egui's forty points a notch.
     const BASE: f32 = 1.6;
     const FLICK: f64 = 0.12;
     const STEP: f32 = 0.15;
@@ -813,7 +802,6 @@ impl Overseer {
         }
     }
 
-    /// The keyboard shortcuts.
     fn keys(&mut self, ui: &Ui) {
         let typing = ui.memory(egui::Memory::focused).is_some();
         if hotkey::catching() || ui.input(|i| i.time) < self.keys_quiet_until {
@@ -1507,7 +1495,6 @@ fn board_waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + 'static + use<>
     move || ctx.request_repaint_after(std::time::Duration::from_millis(1))
 }
 
-/// The time now, in seconds since 1970.
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

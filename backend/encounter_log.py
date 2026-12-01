@@ -17,7 +17,6 @@ from common import data_path, read_json
 from common.check import check, present
 
 _PATH = data_path("encounters.db")
-# Where the log lived before it moved into SQLite. Read once, then removed.
 _OLD = data_path("encounters.json")
 # Riot's three words for how a match ended, and the counter each one feeds.
 # A timeline entry stores the word in lowercase, though backfilled entries
@@ -104,7 +103,6 @@ def _bring_over(conn: sqlite3.Connection) -> None:
 
 
 def _key(puuid: str) -> bytes | str:
-    """Return a Riot ID as its 16 bytes, which halves the key, or as it is if it isn't one."""
     try:
         parsed = uuid.UUID(puuid)
     except ValueError:
@@ -142,7 +140,6 @@ def _decode(blob: bytes, puuid: str) -> dict[str, Any] | None:
 
 
 def _put(owner: str, entry: dict[str, Any]) -> None:
-    # The key already holds the ID, so the entry is kept without it.
     kept = {k: v for k, v in entry.items() if k != "puuid"}
     _db().execute(
         "INSERT OR REPLACE INTO players VALUES (?, ?, ?, ?, ?)",
@@ -180,7 +177,6 @@ def _used() -> int:
 
 
 def _trim() -> None:
-    """Drop the players seen longest ago, a twentieth at a time, until under the cap."""
     while _used() > _CAP:
         conn = _db()
         count = conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
@@ -228,7 +224,6 @@ def _blank_entry(puuid: str) -> dict[str, Any]:
 
 
 def _moment(entry: dict[str, Any], match_id: str, **fields: Any) -> None:
-    """Add what is known about one shared game to the entry's timeline."""
     known = {k: v for k, v in fields.items() if v is not None}
     timeline = [t for t in entry.get("timeline") or [] if isinstance(t, dict)]
     same = next((t for t in timeline if t.get("matchId") == match_id), None)

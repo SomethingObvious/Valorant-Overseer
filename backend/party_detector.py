@@ -114,10 +114,6 @@ def likely_stacks(
 
 
 def _self_check() -> None:
-    # Ten past lobbies, mostly strangers who are never seen again, which is what
-    # a real log looks like. b0, b1 and b2 are Red in all ten and only just make
-    # a trio. b3 is Red in three, nowhere near enough. b4 turns up in nine and is
-    # Red in six, which is what luck looks like.
     def past_lobby(n: int) -> dict[str, Any]:
         blue, red = ["me"], ["b0", "b1", "b2"]
         if n < 3:
@@ -155,17 +151,12 @@ def _self_check() -> None:
     check("b3" not in stacks, stacks)
     check("b4" not in stacks, stacks)
 
-    # The budget is for the lobby, so it is divided between the twenty pairs in
-    # one. Five meetings on the same side is p = 0.017, which reads as certain
-    # for a single pair and is nothing of the sort across twenty of them.
     check(likely_stacks(board_of(), rosters[:5]) == {})
     check(likely_stacks(board_of(), rosters[:7]) == {})
 
     only_now = [{"matchId": "now", "teams": {"b0": "Red", "b1": "Red"}}]
     check(likely_stacks(board_of(), only_now) == {})
 
-    # Opponents are never compared, so moving b1 across the map leaves the
-    # other two as a pair rather than keeping a trio that cannot exist.
     split = likely_stacks(board_of(b1_swaps=True), rosters)
     check(sorted(split) == ["b0", "b2"], split)
 

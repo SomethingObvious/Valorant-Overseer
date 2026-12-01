@@ -129,7 +129,6 @@ fn results(painter: &egui::Painter, session: &Session, from: f32, limit: f32, y:
     }
 }
 
-/// "4 of 6 won".
 fn record(session: &Session) -> String {
     let won = session
         .points

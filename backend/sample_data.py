@@ -89,7 +89,6 @@ def _line(rng: random.Random, rounds: int, skill: float) -> dict[str, Any]:
     kills = max(3, round(per_round * rounds + rng.uniform(-3, 4)))
     deaths = max(3, round(rounds * rng.uniform(0.45, 0.8)))
     assists = round(rounds * rng.uniform(0.15, 0.5))
-    # About what ACS comes to from 220 a kill and 50 an assist, give or take.
     acs = round((220 * kills + 50 * assists) / max(rounds, 1) * rng.uniform(0.9, 1.15))
     acs = max(80, min(420, acs))
     return {

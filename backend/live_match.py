@@ -80,7 +80,6 @@ _MATCH_META: dict[str, dict[str, Any]] = {}
 # stops, since it spends the same workers and Riot budget the next match's
 # board waits on.
 _ENDED: set[str] = set()
-# How long a board waits before asking Riot again for names it lacks.
 NAME_RETRY_SECS = 10.0
 
 _LOBBY_CACHE: dict[str, Any] = {"key": None, "at": 0.0, "board": None}
@@ -100,8 +99,6 @@ _OWN_PARTY_SECS = 300.0
 # every tick, and a service that is down costs 8 seconds a request.
 _RETRY_SECS = 60.0
 
-# A Riot ID from account-v1 and the time it may be asked for again. A real
-# answer keeps for the session.
 _ACCT_CACHE: dict[str, tuple[str | None, float]] = {}
 
 _CONTENT_CACHE: dict[str, Any] = {"seasons": None, "at": 0.0, "failed_at": 0.0}
@@ -125,13 +122,8 @@ _MIDS_CACHE: dict[str, tuple[list[str], bool, float]] = {}
 _MIDS_TTL = 300.0
 _STATE_SEEN: dict[str, Any] = {"state": "", "matched": 0.0}
 _IN_MATCH = ("PREGAME", "INGAME")
-# How many games each row is read from, as the window's setting says. Every
-# row gets five first, then they step toward it together, through the rungs
-# between, and a step with no room in Riot's minute goes again once there is.
 GAMES_READ = (5, 10, 20)
-# Only games from the last this many days count, 0 for any age.
 _DEPTH = {"games": 20, "days": 30}
-# When each match id in a history started, in Riot's milliseconds.
 _STARTS: dict[str, int] = {}
 _STARTS_MAX = 5000
 
@@ -372,8 +364,6 @@ def _due(at: float) -> bool:
 
 
 def _deeper_at() -> float:
-    # When a deeper read held back by Riot's budget, or by a lockout, is
-    # worth trying again.
     wait = max(
         riot_client.budget_wait(),
         riot_client.held_secs("/match-details/v1/matches/"),
@@ -385,8 +375,6 @@ def _deeper_at() -> float:
 # played together ask Riot for it once.
 _FETCHING: dict[str, tuple[threading.Lock, int]] = {}
 _FETCHING_LOCK = threading.Lock()
-# How many times a deeper read Riot held back goes again before the pass
-# leaves that row for the next board.
 _DEEP_TRIES = 5
 _DEEPEN_LOCK = threading.Lock()
 
@@ -483,7 +471,6 @@ def _note_state(state: str) -> None:
 
 
 def _unread(puuid: str, count: int) -> int:
-    """Return how many of a player's newest `count` games aren't on hand yet."""
     listed = _MIDS_CACHE.get(puuid)
     if not listed:
         return count
@@ -930,7 +917,6 @@ def _measure(mid: str, md: dict[str, Any], puuid: str) -> dict[str, Any] | None:
 
 
 def _history_end(intel: dict[str, Any], stopped: str | None) -> dict[str, Any]:
-    """Say how a games count ended once nothing more is coming, or nothing."""
     depth, days = _DEPTH["games"], _DEPTH["days"]
     got = len(intel.get("form") or [])
     asked = int((intel.get("habits") or {}).get("asked") or 0)
@@ -1502,7 +1488,6 @@ class LiveMatch:
             if total is None:
                 return None, None, ("throttled" if short else "empty"), None
             habits = habits_of(details, puuid)
-            # How many games this read was asked for, 0 for one Riot cut short.
             habits["asked"] = 0 if short else count
             intel = {
                 "habits": habits,
@@ -1601,8 +1586,6 @@ class LiveMatch:
                 refresh.soon()
 
         def _deepen(puuid: str) -> bool:
-            # One step toward the depth. True when Riot held it back, and the
-            # pass waits for room before it goes again.
             entry = _CACHE.get(f"{match_id}:{puuid}")
             if match_id in _ENDED:
                 return True
@@ -1628,9 +1611,6 @@ class LiveMatch:
             return False
 
         def _owed() -> list[tuple[int, int, str]]:
-            # The rows still short of the depth, by how far each has got and
-            # then by how many games its next step has to fetch, so a row
-            # whose games a stackmate already brought in goes first.
             with _KD_FILL_LOCK:
                 rows = sorted(_KD_FILLING.get(match_id, ()))
             owed = []
@@ -1751,7 +1731,6 @@ class LiveMatch:
         board["queue"] = self.queue_status()
         board["map"] = board["queue"].get("map")
         if not board.get("players"):
-            # Signed in, with no VALORANT presence yet to read a lobby from.
             board["waiting"] = "game"
         return board
 
@@ -1825,7 +1804,6 @@ class LiveMatch:
             _cache_put(_CACHE, _KD_CACHE_MAX, key, entry)
             owed.append(puuid)
         else:
-            # A rank Riot didn't give is asked for again after 10 seconds.
             asked = time.time() - entry.get("rank_at", 0.0)
             if not entry["rk"].get("ok") and not 0 <= asked <= 10.0:
                 rank = self.rank_info(puuid, *acts)
@@ -1972,8 +1950,6 @@ class LiveMatch:
             count = have or max(self._on_hand(puuid), 5)
             if have and _due(kept.get("deep_wait", 0.0)):
                 count = _next_rung(have)
-            # Only the first five wait their turn. The rest go when Riot's
-            # minute has room for them.
             kd, hs, status, intel = self.kd_hs(puuid, count=count, background=bool(have))
             if status == "ok":
                 kept["stats"] = (kd, hs, intel)
@@ -2415,7 +2391,6 @@ def _self_check() -> None:
         fetch.join()
     check(most[0] == 1 and not _FETCHING, (most, _FETCHING))
     check(_due(time.time() - 1) and not _due(time.time() + 60) and _due(time.time() + 3600))
-    # A row whose games a stackmate already brought in costs less to deepen.
     check(_unread("nobody", 10) == 10)
     _MIDS_CACHE["stacked"] = (["u-1", "u-2", "u-3"], False, time.time())
     _MATCH_DETAIL_CACHE.put("u-2", {"players": []})
@@ -2426,9 +2401,6 @@ def _self_check() -> None:
     check(side_now("PREGAME", "Blue", "competitive", None) == "Defense")
     check(side_now("PREGAME", "Red", "swiftplay", None) == "Attack")
 
-    # Halves. Twelve rounds a side, so round 12 is still the first half and
-    # round 13 is not, and the label has to follow the swap rather than sit on
-    # the team colour for the whole match.
     check(side_now("INGAME", "Red", "competitive", 12) == "Attack")
     check(side_now("INGAME", "Red", "competitive", 13) == "Defense")
     check(side_now("INGAME", "Blue", "competitive", 13) == "Attack")
@@ -2504,8 +2476,6 @@ def _self_check() -> None:
     check(len(again) == 2, f"a repeat refetched the details: {again}")
     check(second is first, "the career was rebuilt rather than served from the cache")
 
-    # A new match at the top of the history is a different career, and the one
-    # detail that is already in hand still does not go back to Riot.
     auth.calls.clear()
     auth.history = ["m0", "m1"]
     lm.player_career("me", count=2)
@@ -2555,8 +2525,6 @@ def _self_check() -> None:
     _MIDS_CACHE.clear()
     _KD_CACHE.clear()
 
-    # A presence that is not base64 JSON of an object reads as invalid rather
-    # than raising: bad padding, bytes that are not UTF-8, not JSON, a list.
     good = base64.b64encode(b'{"isValid": true}').decode()
     check(LiveMatch.decode_private(good) == {"isValid": True})
     for raw in (b"\xff\xfe", b"nope", b"[1]"):
@@ -2564,7 +2532,6 @@ def _self_check() -> None:
         check(LiveMatch.decode_private(bad) == {"isValid": False}, raw)
     check(LiveMatch.decode_private("not base64!") == {"isValid": False})
 
-    # From here on, mocks stand in for Riot's servers.
     import tempfile
     from pathlib import Path
     from unittest import mock
@@ -2667,8 +2634,6 @@ def _self_check() -> None:
     check(steps == [("a", 10), ("b", 10), ("a", 20), ("b", 20)], steps)
     check(_CACHE.pop("even:a")["deep"] == _CACHE.pop("even:b")["deep"] == 20)
 
-    # A top up that loses its connection is logged and owed again, rather than
-    # killing the fill thread with the player marked done.
     def fill(match_id: str) -> None:
         lm.spawn_kd_fill(match_id, ["me"])
         for t in threading.enumerate():
@@ -2692,7 +2657,6 @@ def _self_check() -> None:
         fill("topup")
     check(not crashed.called, crashed.call_args)
     check("kd_full" not in entry, entry)
-    # A dodged match's fill asks Riot for nothing more.
     _ENDED.add("topup")
     with mock.patch.object(auth, "pd_get") as sent:
         fill("topup")
@@ -2743,9 +2707,6 @@ def _self_check() -> None:
     _note_state("MENUS")
     check("kept" not in _MIDS_CACHE, _MIDS_CACHE)
     check(_list_holds(time.time() - 60) and not _list_holds(time.time() - 600), "menus")
-    # The reading counts what is in hand: one row with 15 of its 20 games,
-    # one with its history but no games, which shares two with the first,
-    # and one not read at all. Nothing left to read says nothing.
     _MIDS_CACHE["a"] = ([f"g{i}" for i in range(20)], True, time.time())
     _MIDS_CACHE["b"] = ([f"g{i}" for i in range(18, 38)], True, time.time())
     for i in range(15):
@@ -2835,8 +2796,6 @@ def _self_check() -> None:
             seen.append((me["rankTier"], me["kd"], me["name"], me["form"]))
     check(seen == [(12, 1.4, "Me#1", ["W", "L"])] * 3, seen)
 
-    # A rank the act's entry is missing comes from their latest ranked game,
-    # and one Riot won't give yet stands in from a game in hand.
     ranker = object.__new__(LiveMatch)
     ranker.auth = mock.Mock()
     ranker.auth.pd_get.return_value = {
@@ -2874,15 +2833,11 @@ def _self_check() -> None:
     check([c.args[1] for c in asker.auth.pd_put.call_args_list] == [["b"], ["b"]])
     _NAME_CACHE.clear()
 
-    # With the content service down, the act is asked for twice a tick and
-    # only the first of those goes to Riot.
     with mock.patch.object(requests, "get", side_effect=requests.ConnectionError("down")) as get:
         check(lm.season_id() is None)
         check(lm.prev_season_id() is None)
     check(get.call_count == 1, get.call_args_list)
 
-    # A timeout or a 429 from account-v1 is asked again a minute later, and
-    # only a real answer keeps for the session.
     sova = mock.Mock(ok=True, status_code=200)
     sova.json.return_value = {"gameName": "Sova", "tagLine": "NA1"}
     answers = [requests.Timeout("slow"), mock.Mock(ok=False, status_code=429), sova]
@@ -2901,8 +2856,6 @@ def _self_check() -> None:
         check(lm.reveal_via_account_api("them") == "Sova#NA1")
     check(get.call_count == 3, get.call_args_list)
 
-    # The name service is Riot's server and gets the access token, so its
-    # certificate is checked. Only 127.0.0.1 may skip that.
     local = object.__new__(riot_client.LocalAuth)
     local.pd_url, local.kept_headers, local.req_count = "https://pd.na.a.pvp.net", {"A": "b"}, 0
     with mock.patch.object(requests.Session, "put") as put:
@@ -3279,7 +3232,6 @@ def _check_kept_limits() -> None:
         with mock.patch(f"{__name__}._KEPT_MAX_BYTES", 1):
             _keep_detail(*games[3])
             check(_kept_detail(games[3][0]) is None, "oversized match not persisted")
-        # A locked file that cannot be evicted must not allow an over-budget write.
         with (
             mock.patch(f"{__name__}._KEPT_MAX_MATCHES", 1),
             mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")),

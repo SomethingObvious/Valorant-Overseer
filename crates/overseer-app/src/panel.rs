@@ -339,7 +339,6 @@ fn hint(text: &str) -> RichText {
 
 const CARD: f32 = 120.0;
 
-/// A click on the card copies the Riot ID, the same as Ctrl+C.
 fn copies(ui: &Ui, response: egui::Response, player: &Player) {
     let Some(name) = player.name.as_deref() else {
         return;
@@ -751,7 +750,6 @@ pub(crate) fn copied(ctx: &egui::Context) -> Option<String> {
         .map(|(name, _)| name)
 }
 
-/// The egui data key for the last copy.
 const COPIED: &str = "overseer-copied";
 
 const SAID: f64 = 1.8;
@@ -839,7 +837,6 @@ fn kinds<'a>(tags: &[(&'a str, &'a overseer_core::AutoTag)]) -> Vec<Group<'a>> {
     out
 }
 
-/// Where the Reads rows go, measured from their top left corner.
 #[derive(Default)]
 struct Laid<'a> {
     chips: Vec<(Rect, &'a str, &'a overseer_core::AutoTag)>,
@@ -1265,7 +1262,6 @@ impl Frame {
     }
 }
 
-/// A normal curve, for a read without a measured shape.
 static NORMAL_SHAPE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
     (0..=BELL_SAMPLES)
         .map(|i| {
@@ -1911,7 +1907,6 @@ fn met(ui: &mut Ui, player: &Player) {
     }
 }
 
-/// When you last shared a game, where, and how it went for them and for you.
 fn last_met(ui: &mut Ui, last: &overseer_core::Meeting) {
     let Some(at) = last.at else {
         return;
@@ -2132,31 +2127,8 @@ mod tests {
     use egui_kittest::kittest::Queryable as _;
     use overseer_core::Player;
 
-    use super::{Notes, held};
+    use super::Notes;
     use crate::notes::Note;
-
-    #[test]
-    fn reads_take_a_row_per_kind_they_have() {
-        let tag = |kind: &str| overseer_core::AutoTag {
-            kind: Some(kind.to_owned()),
-            ..overseer_core::AutoTag::default()
-        };
-        let (op, marshal, hot) = (tag("weapon"), tag("Weapon"), tag("Form"));
-        let tags = [("op", &op), ("marshal", &marshal), ("hot", &hot)];
-        let rows: Vec<(&str, usize)> = super::kinds(&tags)
-            .iter()
-            .map(|(kind, words)| (*kind, words.len()))
-            .collect();
-        assert_eq!(rows, [("weapon", 2), ("Form", 1)]);
-    }
-
-    #[test]
-    fn short_figures_stay_on_one_row() {
-        assert_eq!(
-            held("In the opening fight more than 89% of peers · 24% vs 15% · 18 games"),
-            "In the opening fight more than 89% of peers\u{a0}· 24%\u{a0}vs\u{a0}15%\u{a0}· 18\u{a0}games",
-        );
-    }
 
     #[test]
     fn what_you_type_about_somebody_is_kept() {

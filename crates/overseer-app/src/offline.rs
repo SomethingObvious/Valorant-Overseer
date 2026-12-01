@@ -4,14 +4,11 @@
 use overseer_core::Bridge;
 use serde::Deserialize;
 
-/// How often Settings asks the proxy how it is, in seconds.
 pub(crate) const POLL: f64 = 3.0;
 
-/// What the proxy says about itself.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct State {
-    /// Whether the Riot client was started through it.
     pub(crate) running: bool,
     pub(crate) enabled: bool,
     pub(crate) connected: bool,

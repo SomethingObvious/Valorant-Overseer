@@ -475,8 +475,6 @@ class _Link:
         self.version: str | None = None
         self.listed = False
         self.shown = False
-        # Your last broadcast presence as the client wrote it, and the
-        # VALORANT block from it.
         self.presence: str | None = None
         self.private: dict[str, Any] | None = None
         self.private_at = 0.0
@@ -746,7 +744,6 @@ def _own_chat_host(affinities: dict[str, Any], auth: str) -> str | None:
     return host if isinstance(host, str) else None
 
 
-# What the Riot Client sends that Riot's config server needs to see too.
 _PASSED_ON = ("Authorization", "X-Riot-Entitlements-JWT", "User-Agent")
 
 
@@ -851,10 +848,6 @@ def _private_here() -> dict[str, Any] | None:
     links = [link for link in list(_proxy.links) if link.private]
     newest = max(links, key=lambda link: link.private_at, default=None)
     return dict(newest.private or {}) if newest else None
-
-
-# The helper, a process of its own that holds the proxy. Its file names the
-# port it answers on and the key a question needs.
 
 
 def _helper() -> dict[str, Any] | None:
@@ -1095,8 +1088,6 @@ def _check_stream() -> None:
     room = f"<presence to='room@muc' from='x'><show>chat</show>{games}</presence>"
     check(hide_presences(room) == (room, ""), "a room's presence changed")
 
-    # Cut mid-stanza, nothing goes until the rest arrives, and then it is
-    # disguised as one.
     first, rest = mine[:40], mine[40:]
     sent, held = hide_presences(first)
     check(sent == "" and held == first, (sent, held))
@@ -1158,8 +1149,6 @@ def _check_cert() -> None:
     from cryptography.x509.oid import NameOID
 
     def made(name: str, *, began: int = -1, ends: int = 30) -> tuple[bytes, bytes]:
-        # A certificate for `name` as a pfx and as PEM, in date from `began`
-        # days from now to `ends` days from now.
         key = ec.generate_private_key(ec.SECP256R1())
         who = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
         now = datetime.now(UTC)

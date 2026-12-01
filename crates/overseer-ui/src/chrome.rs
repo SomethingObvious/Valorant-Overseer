@@ -158,7 +158,6 @@ fn icon(painter: &egui::Painter, button: Button, c: Pos2, ink: Color32, maximize
             }
         }
         Button::History => {
-            // A clock at ten past twelve.
             painter.circle_stroke(c, 6.5, stroke);
             painter.line_segment([c, c + vec2(0.0, -4.0)], stroke);
             painter.line_segment([c, c + vec2(3.0, 0.0)], stroke);

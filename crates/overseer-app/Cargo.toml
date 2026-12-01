@@ -19,8 +19,7 @@ serde_json.workspace = true
 overseer-core = { path = "../overseer-core", version = "2.7.0" }
 overseer-ui = { path = "../overseer-ui", version = "2.7.0" }
 overseer-native = { path = "../overseer-native", version = "2.7.0" }
-# Already in the tree through winit. It hands the window's handle to
-# overseer-native, which plays clips in a child of the window.
+# Already in the tree through winit, for the clip player's child window.
 raw-window-handle = "0.6.2"
 
 [lints]

@@ -137,7 +137,6 @@ def _client_notice() -> dict[str, Any]:
 
 
 _LAST_GOOD: dict[str, Any] = {"board": None, "at": 0.0, "notReady": False, "failing": ""}
-# When the client was first found up with VALORANT's region still unknown.
 _GAME_WAIT: dict[str, float] = {}
 _GAME_PATIENCE = 120.0
 _GAME_EXE = "valorant-win64-shipping.exe"
@@ -549,7 +548,6 @@ def _watch_state() -> None:
             # poll later, so its likely buys are up during the buy phase.
             score = lm.match_score(presences) if state == "INGAME" and _rounds_on() else None
         except Exception as e:
-            # The client closed or restarted, with a new lockfile to read.
             if repr(e) != failing:
                 failing = repr(e)
                 LOG.warning("watching VALORANT's state failed: %r", e)

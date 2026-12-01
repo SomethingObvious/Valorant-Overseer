@@ -17,8 +17,6 @@ from common.check import check, present
 
 LOG = overseerlog.get_logger("presence")
 
-# The Valorant Overseer application on Discord's developer portal. Discord
-# shows its name and icon above the lines this sends.
 APP_ID = "1572079396049911988"
 # Discord takes the first free pipe of ten, so a second copy of it or its
 # Canary build can sit on another.
@@ -188,8 +186,6 @@ if __name__ == "__main__":
     check(activity({"state": "OFFLINE"}) is None and activity(None) is None)
 
     class _Pieces:
-        """A pipe that hands a reply over three bytes at a time."""
-
         def __init__(self, data: bytes) -> None:
             self.data = data
 

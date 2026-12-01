@@ -7,7 +7,6 @@ use overseer_ui::{self, Face, caps_text, colour, size, space};
 
 use super::{Hint, Overseer, SAID, Screen, VERSION};
 
-/// How wide the update light is.
 const LAMP_WIDE: f32 = 6.0;
 
 impl Overseer {
@@ -58,7 +57,6 @@ impl Overseer {
         notices
     }
 
-    /// Draws the notices. Returns where the rest of the footer has to stop.
     fn newer(
         &self,
         ui: &Ui,

@@ -145,11 +145,8 @@ pub(crate) enum Action {
     Choose,
     Back,
     Install,
-    /// Installed, so open the app and close this.
     Open,
-    /// Finished, close the window.
     Close,
-    /// Look at the machine again, after fixing what blocked the install.
     Recheck,
     CopyLog,
 }

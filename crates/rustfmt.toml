@@ -1,5 +1,4 @@
-# Stable-only options, so `cargo fmt --check` works on the pinned toolchain
-# without a nightly install.
+# Stable options only, so no nightly is needed.
 edition = "2024"
 max_width = 100
 tab_spaces = 4

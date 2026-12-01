@@ -63,7 +63,6 @@ AGENT_BY_UUID = {a["uuid"].lower(): a for a in AGENTS}
 UUID_TO_NAME = {uuid.lower(): name for name, (uuid, _r, _c) in _AGENTS.items()}
 
 _BUILT_IN = frozenset(UUID_TO_NAME)
-# Agents newer than this build, as valorant-api last listed them.
 _LEARNED = data_path("learned-agents.json")
 _HEX = re.compile(r"^[0-9a-fA-F]{6}")
 _GREY = "#9AA1AB"

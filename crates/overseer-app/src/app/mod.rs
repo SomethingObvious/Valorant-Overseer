@@ -25,7 +25,7 @@ use crate::settings::{self, Quality, Settings};
 use crate::sort::Sort;
 use crate::tray::{self, Action, Tray};
 use crate::update::VERSION;
-use overseer_ui::{self, colour, motion};
+use overseer_ui::{self, colour, motion, space};
 
 mod foot;
 mod frame;
@@ -230,6 +230,8 @@ enum Hint {
     /// Open or close your lineups.
     Lineups,
     Release,
+    /// The up to date light, which opens the Updates settings.
+    Updates,
     Quiet,
     Help,
     OverlayKey,
@@ -252,12 +254,37 @@ pub(crate) fn panel_grip(ui: &Ui, panel: Rect, width: f32, chosen: &mut Option<f
     let response = ui
         .interact(grip, egui::Id::new("panel-grip"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    response
+        .widget_info(|| egui::WidgetInfo::slider(true, f64::from(panel.width()), "Panel width"));
+    if response.has_focus() {
+        // Left and right resize it rather than move focus on.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let (wider, narrower) = ui.input(|i| {
+            (
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+            )
+        });
+        if wider != narrower {
+            let step = if wider { space::XL } else { -space::XL };
+            *chosen = Some(panel_width(width, Some(panel.width() + step)));
+            return true;
+        }
+    }
     if response.dragged()
         && let Some(at) = response.interact_pointer_pos()
     {
         *chosen = Some(panel_width(width, Some(panel.right() - at.x)));
     }
-    if response.hovered() || response.dragged() {
+    if response.hovered() || response.dragged() || response.has_focus() {
         ui.painter()
             .vline(panel.left() + 0.5, panel.y_range(), (2.0, colour::TEXT_DIM));
     }
@@ -929,6 +956,10 @@ impl Overseer {
                 self.screen = Screen::Settings;
                 crate::view::open_at(ctx, "Overlay");
             }
+            Hint::Updates => {
+                self.screen = Screen::Settings;
+                crate::view::open_at(ctx, "Updates");
+            }
             Hint::Help => {
                 if self.screen == Screen::Help {
                     self.screen = Screen::Board;
@@ -1580,7 +1611,7 @@ pub(crate) fn snapshot_chrome(ui: &mut Ui, board: &Board, boards: u64, settings:
         .frame(egui::Frame::NONE.fill(colour::BG_RAISED))
         .show(ui, |ui| shown.header(ui, false));
     let _clicked = egui::Panel::bottom("footer")
-        .exact_size(overseer_ui::space::XXL)
+        .exact_size(space::XXL)
         .frame(egui::Frame::NONE.fill(colour::BG_RAISED))
         .show(ui, |ui| shown.footer(ui));
 }
@@ -1854,7 +1885,7 @@ mod tests {
         }
         let spots = [
             ("NeonLock#VAL", (200.0, 186.0), "an enemy's row"),
-            ("Day#9932", (191.0, 601.0), "your own row"),
+            ("Day#9932", (191.0, 604.0), "your own row"),
             ("Day#9932", (954.0, 257.0), "the panel's reads"),
             ("Day#9932", (880.0, 505.0), "a stat"),
         ];
@@ -1865,8 +1896,8 @@ mod tests {
             !rests_on("Day#9932", egui::pos2(700.0, 860.0)),
             "a card opened over nothing"
         );
-        let odin = egui::pos2(191.0, 601.0);
-        let beside = egui::pos2(260.0, 601.0);
+        let odin = egui::pos2(191.0, 604.0);
+        let beside = egui::pos2(260.0, 604.0);
         assert!(
             moves_off("Day#9932", odin, Some((beside, 1))),
             "it dropped at once"
@@ -1996,5 +2027,15 @@ mod tests {
             None,
             "a double click kept the dragged width"
         );
+
+        shot.state_mut().1 = false;
+        shot.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::new("panel-grip")));
+        shot.run();
+        shot.key_press(egui::Key::ArrowLeft);
+        shot.run();
+        let (chosen, saved) = *shot.state();
+        assert_eq!(chosen, Some(356.0), "the left arrow didn't widen it");
+        assert!(saved, "a key press didn't ask for a save");
     }
 }

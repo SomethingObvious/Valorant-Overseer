@@ -184,7 +184,7 @@ pub(crate) fn row(ui: &mut Ui, player: &Player, grid: &Grid, look: &Look<'_>) ->
             colour::WARN,
         );
     }
-    stats(&inside, player, (rect, grid), look);
+    hovers.extend(stats(&inside, player, (rect, grid), look));
     if look.noted {
         paint::dog_ear(&painter, rect);
     }
@@ -212,8 +212,14 @@ pub(super) fn explain_at(
     let on = response
         .hover_pos()
         .and_then(|pointer| hovers.iter().position(|(rect, _)| rect.contains(pointer)));
-    if let Some((rect, _)) = on.and_then(|i| hovers.get(i)) {
-        super::tip::mark_hovered(&response.ctx, response.layer_id, *rect);
+    match on.and_then(|i| hovers.get(i)) {
+        Some((rect, Hover::Auto(tag))) if valuable(tag) => {
+            let ink = word_ink(Some(tag), false, true).1;
+            let chip = rect.shrink2(vec2(0.0, 1.0));
+            super::tip::chip_hovered(&response.ctx, response.layer_id, chip, ink);
+        }
+        Some((rect, _)) => super::tip::mark_hovered(&response.ctx, response.layer_id, *rect),
+        None => {}
     }
     let group = response.id.with("card");
     if let Some((rect, what)) =
@@ -225,12 +231,21 @@ pub(super) fn explain_at(
     }
 }
 
-fn stats(inside: &egui::Painter, player: &Player, (rect, grid): (Rect, &Grid), look: &Look<'_>) {
+fn stats<'a>(
+    inside: &egui::Painter,
+    player: &'a Player,
+    (rect, grid): (Rect, &Grid),
+    look: &Look<'_>,
+) -> Vec<(Rect, Hover<'a>)> {
     if known(player) {
-        for placed in &grid.placed {
-            cell(inside, player, rect, (*placed, grid), look);
-        }
-    } else if let Some(first) = grid.placed.first() {
+        return grid
+            .placed
+            .iter()
+            .filter_map(|placed| cell(inside, player, rect, (*placed, grid), look))
+            .filter_map(|spot| Some((spot, Hover::Games(player.history_note.as_deref()?))))
+            .collect();
+    }
+    if let Some(first) = grid.placed.first() {
         let why = if player.name.as_deref().is_none_or(str::is_empty) && !player.hidden.name {
             "Riot didn't say who this is."
         } else {
@@ -244,6 +259,7 @@ fn stats(inside: &egui::Painter, player: &Player, (rect, grid): (Rect, &Grid), l
             colour::TEXT_FAINT,
         );
     }
+    Vec::new()
 }
 
 /// Whether anything is known about the player yet. Nothing is, in agent
@@ -261,6 +277,7 @@ pub(super) enum Hover<'a> {
     Auto(&'a overseer_core::AutoTag),
     Yours(&'a str),
     Flag,
+    Games(&'a str),
 }
 
 fn explain(ui: &mut Ui, what: &Hover<'_>, player: &Player, look: &Look<'_>) {
@@ -275,6 +292,20 @@ fn explain(ui: &mut Ui, what: &Hover<'_>, player: &Player, look: &Look<'_>) {
                 means: look.note.unwrap_or("A word you gave them."),
                 evidence: "N opens your note to change it.",
                 accent: colour::TEXT_STRONG,
+            },
+        ),
+        Hover::Games(note) => super::tip::show(
+            ui,
+            &super::tip::Card {
+                kind: "Games",
+                word: if player.history_done {
+                    "All Found"
+                } else {
+                    "Stopped Short"
+                },
+                means: note,
+                evidence: "",
+                accent,
             },
         ),
         Hover::Flag => {
@@ -387,11 +418,17 @@ pub(super) fn identity<'a>(
         }
         draw_mark(painter, &mark, pos2(after, middle), m);
     }
+    // A chip is 14 px tall, so at small names the line drops far enough to
+    // keep 4 px between its top and the name's caps.
+    let below = m
+        .name
+        .mul_add(0.9, middle)
+        .max(m.name.mul_add(0.36, middle) + 11.0);
     hovers.extend(
         tag_line(
             painter,
             player,
-            pos2(x, m.name.mul_add(0.9, middle)),
+            pos2(x, below),
             limit,
             standing_in || (m.tags_first && player.auto_tags.iter().any(|t| t.tag.is_some())),
             moved,
@@ -416,6 +453,24 @@ fn name_colour(player: &Player, side: Side, standing_in: bool, amber: bool) -> C
     }
 }
 
+/// A word's colour and its chip's edge. The likely buy is a forecast for the
+/// round coming rather than a habit, so it takes the colour for a measurement.
+fn word_ink(tag: Option<&overseer_core::AutoTag>, role: bool, chip: bool) -> (Color32, Color32) {
+    match tag {
+        None if role => (colour::TEXT_DIM, colour::TEXT_DIM),
+        None => (colour::TEXT_FAINT, colour::TEXT_DIM),
+        Some(t) if likely_buy(t) => (colour::INFO, colour::INFO),
+        Some(_) if chip => (colour::TEXT_STRONG, colour::TEXT_DIM),
+        Some(_) => (colour::TEXT, colour::TEXT_DIM),
+    }
+}
+
+fn likely_buy(tag: &overseer_core::AutoTag) -> bool {
+    tag.kind
+        .as_deref()
+        .is_some_and(|k| k.eq_ignore_ascii_case("likely buy"))
+}
+
 fn valuable(tag: &overseer_core::AutoTag) -> bool {
     tier(tag) == 0
 }
@@ -423,7 +478,7 @@ fn valuable(tag: &overseer_core::AutoTag) -> bool {
 fn tier(tag: &overseer_core::AutoTag) -> u8 {
     let kind = tag.kind.as_deref().unwrap_or_default();
     let is = |name: &str| kind.eq_ignore_ascii_case(name);
-    if is("weapon") || is("economy") {
+    if likely_buy(tag) || is("weapon") || is("economy") {
         0
     } else if is("agent") || is("rank") {
         1
@@ -529,12 +584,7 @@ fn tag_line<'a>(
             painter.circle_filled(pos2(x + gap / 2.0, at.y + 0.5), 1.0, colour::TEXT_FAINT);
         }
         let left = x + gap;
-        let tint = match tag {
-            None if Some(word) == role => colour::TEXT_DIM,
-            None => colour::TEXT_FAINT,
-            Some(_) if chip => colour::TEXT_STRONG,
-            Some(_) => colour::TEXT,
-        };
+        let (tint, edge) = word_ink(tag, Some(word) == role, chip);
         let draw = if typed {
             overseer_ui::typed_text
         } else {
@@ -553,7 +603,7 @@ fn tag_line<'a>(
             pos2(drawn.right() + pad, at.y + 7.0),
         );
         if chip {
-            paint::chip_outline(painter, area, colour::TEXT_DIM);
+            paint::chip_outline(painter, area, edge);
         }
         if let Some(tag) = tag {
             drawn_tags.push((area.expand2(vec2(space::SM - pad / 2.0, 1.0)), tag));
@@ -622,6 +672,26 @@ fn draw_mark(painter: &egui::Painter, mark: &Mark<'_>, at: egui::Pos2, m: Metric
     }
 }
 
+fn games_cell(painter: &egui::Painter, player: &Player, at: egui::Pos2, tall: f32) -> Option<Rect> {
+    let (text, tint) = games_of(player);
+    let drawn = painter.text(at, Align2::RIGHT_CENTER, text, Face::Display.at(tall), tint);
+    games_mark(painter, player, drawn, tall * 0.5)
+}
+
+/// Draws the mark before a games count that won't grow, and returns the
+/// count and the mark together as the spot that explains it on hover.
+pub(super) fn games_mark(
+    painter: &egui::Painter,
+    player: &Player,
+    count: Rect,
+    tall: f32,
+) -> Option<Rect> {
+    player.history_note.as_ref()?;
+    let right = count.left() - space::SM;
+    let mark = paint::games_mark(painter, right, count.center().y, tall, player.history_done);
+    Some(mark.union(count).expand(space::SM))
+}
+
 fn games_of(player: &Player) -> (String, Color32) {
     match (player.kd, player.form.len()) {
         (Some(_), n) if n > 0 => (
@@ -654,7 +724,7 @@ fn cell(
     line: Rect,
     (placed, grid): (Placed, &Grid),
     look: &Look<'_>,
-) {
+) -> Option<Rect> {
     let peak_under_rank = grid.peak_under_rank;
     let m = look.metrics;
     let left = line.left() + placed.left;
@@ -670,6 +740,7 @@ fn cell(
             tint,
         );
     };
+    let mut spot = None;
     match placed.column.head {
         "rank" if right - left < 100.0 => {
             let centre = pos2(f32::midpoint(left, right), y);
@@ -678,17 +749,10 @@ fn cell(
         "rank" => rank_cell(painter, player, pos2(left, y), look, peak_under_rank),
         "peak" => peak_cell(painter, player, pos2(left, y), look),
         "k/d" => match player.kd {
-            Some(kd) => {
-                let few = few_games(player);
-                let under = under_kd(player, grid, side, few);
-                kd_cell(painter, kd, pos2(right, y), look, (few, under));
-            }
+            Some(_) => kd_cell(painter, player, pos2(right, y), look),
             None => stat("-".to_owned(), colour::TEXT_FAINT),
         },
-        "games" => {
-            let (text, tint) = games_of(player);
-            stat(text, tint);
-        }
+        "games" => spot = games_cell(painter, player, pos2(right, y), m.stat),
         "hs" => {
             let (text, tint) = hs(side, player.hs_pct);
             stat(text, tint);
@@ -730,6 +794,7 @@ fn cell(
         }
         _ => {}
     }
+    spot
 }
 
 pub(super) fn rate(
@@ -794,51 +859,20 @@ pub(crate) fn few_games(player: &Player) -> bool {
     (1..FEW_KD_GAMES).contains(&player.form.len())
 }
 
-fn under_kd(player: &Player, grid: &Grid, side: Side, few: bool) -> Option<(String, Color32)> {
-    if few && !grid.games_shown {
-        let n = player.form.len();
-        return Some((
-            format!("{n} {}", if n == 1 { "Game" } else { "Games" }),
-            colour::TEXT_FAINT,
-        ));
-    }
-    if grid.win_under_kd && player.win_rate.is_some() {
-        let (text, tint) = rate(side, player.win_rate, player.games, FEW_GAMES);
-        return Some((format!("Win {text}"), tint));
-    }
-    None
-}
-
-fn kd_cell(
-    painter: &egui::Painter,
-    kd: f64,
-    right: egui::Pos2,
-    look: &Look<'_>,
-    (few, under): (bool, Option<(String, Color32)>),
-) {
-    let shown = kd * f64::from(look.counted);
-    let lift = if under.is_some() { 5.0 } else { 0.0 };
-    let landed = paint::numeral(
+fn kd_cell(painter: &egui::Painter, player: &Player, right: egui::Pos2, look: &Look<'_>) {
+    let few = few_games(player);
+    let shown = player.kd.unwrap_or_default() * f64::from(look.counted);
+    let _landed = paint::numeral(
         painter,
         &format!("{shown:.2}"),
-        pos2(right.x, right.y - 1.5 - lift),
+        pos2(right.x, right.y - 1.5),
         &Face::Heavy.at(look.metrics.kd),
         if few {
             colour::TEXT_FAINT
         } else {
-            paint::kd_heat(look.side, Some(kd))
+            paint::kd_heat(look.side, player.kd)
         },
     );
-    if let Some((said, tint)) = under {
-        let _said = caps_text(
-            painter,
-            pos2(right.x, landed.bottom() + 2.0),
-            Align2::RIGHT_TOP,
-            &said,
-            Face::Display.at(size::MICRO),
-            tint,
-        );
-    }
 }
 
 fn peak_cell(painter: &egui::Painter, player: &Player, at: egui::Pos2, look: &Look<'_>) {

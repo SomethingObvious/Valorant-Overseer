@@ -275,14 +275,14 @@ fn invite(ui: &mut Ui) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn figures_toggle(ui: &mut Ui, id: egui::Id, count: usize) -> bool {
+/// A slab that opens and closes what follows it, with a count beside its
+/// name, remembered per `id` while the window is open.
+pub(crate) fn toggle(ui: &mut Ui, id: egui::Id, name: &str, count: usize) -> bool {
     let open = ui.data(|store| store.get_temp::<bool>(id)).unwrap_or(false);
     ui.add_space(space::MD);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "All Figures")
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let slab = rect.shrink2(vec2(space::LG, 0.0));
@@ -301,7 +301,7 @@ fn figures_toggle(ui: &mut Ui, id: egui::Id, count: usize) -> bool {
             painter,
             pos2(slab.left() + space::LG, slab.center().y),
             Align2::LEFT_CENTER,
-            "All Figures",
+            name,
             Face::Display.at(size::LABEL),
             tint,
         );
@@ -932,7 +932,7 @@ fn brief(ui: &mut Ui, player: &Player) {
         let id = ui
             .id()
             .with(("all-figures", player.puuid.as_deref().unwrap_or("")));
-        if figures_toggle(ui, id, player.brief.len()) {
+        if toggle(ui, id, "All Figures", player.brief.len()) {
             all_figures(ui, &player.brief);
         }
     }
@@ -1906,6 +1906,51 @@ fn met(ui: &mut Ui, player: &Player) {
             "",
         );
     }
+    if let Some(last) = encounter.last.as_ref() {
+        last_met(ui, last);
+    }
+}
+
+/// When you last shared a game, where, and how it went for them and for you.
+fn last_met(ui: &mut Ui, last: &overseer_core::Meeting) {
+    let Some(at) = last.at else {
+        return;
+    };
+    let now = crate::update::now().saturating_mul(1000);
+    let when = crate::history::ago(now, (at * 1000.0) as i64);
+    let game = match (last.mode.as_deref(), last.map.as_deref()) {
+        (Some(mode), Some(map)) => format!("{mode} on {map}"),
+        (mode, map) => mode.or(map).unwrap_or_default().to_owned(),
+    };
+    stat(ui, "Last Met", &when, colour::TEXT, "");
+    if !game.is_empty() {
+        stat(ui, "Game", &game, colour::TEXT, "");
+    }
+    let result = match last.result.as_deref() {
+        Some("victory") => Some(("Win", colour::ALLY)),
+        Some("defeat") => Some(("Loss", colour::ENEMY)),
+        Some("draw") => Some(("Draw", colour::TEXT)),
+        _ => None,
+    };
+    if let Some((word, tint)) = result {
+        stat(ui, "Result", word, tint, "");
+    }
+    let side = match last.side.as_deref() {
+        Some("with") => "Teammate",
+        Some("against") => "Enemy",
+        _ => return,
+    };
+    let score = match (last.kills, last.deaths, last.assists) {
+        (Some(k), Some(d), Some(a)) => Some(format!("{k}/{d}/{a}")),
+        _ => None,
+    };
+    let played = match (score, last.agent.as_deref()) {
+        (Some(score), Some(agent)) => format!("{score} on {agent}"),
+        (Some(score), None) => score,
+        (None, Some(agent)) => agent.to_owned(),
+        (None, None) => dash(),
+    };
+    stat(ui, side, &played, colour::TEXT, "");
 }
 
 fn record(wins: Option<u32>, losses: Option<u32>, draws: Option<u32>) -> String {

@@ -35,9 +35,19 @@ pub(crate) fn under(
     rect: egui::Rect,
     add: impl FnOnce(&mut Ui),
 ) {
+    // A spot in the right half opens its card leftward from its right edge,
+    // since `constrain` leaves the frame's margin hanging off a narrow
+    // window like the overlay.
+    let rightward = rect.center().x < ctx.content_rect().center().x;
+    let (pivot, anchor) = if rightward {
+        (egui::Align2::LEFT_TOP, rect.left_bottom())
+    } else {
+        (egui::Align2::RIGHT_TOP, rect.right_bottom())
+    };
     let _card = egui::Area::new(id)
         .order(egui::Order::Tooltip)
-        .fixed_pos(rect.left_bottom() + vec2(0.0, space::SM))
+        .pivot(pivot)
+        .fixed_pos(anchor + vec2(0.0, space::SM))
         .constrain(true)
         .interactable(false)
         .fade_in(false)
@@ -82,6 +92,25 @@ pub(crate) fn mark_hovered(ctx: &egui::Context, layer: egui::LayerId, rect: egui
         rect.bottom() + 1.0,
         (1.5, colour::TEXT_STRONG),
     );
+    ctx.set_cursor_icon(egui::CursorIcon::Help);
+}
+
+/// A hovered chip brightens in its own ink. An underline would double its
+/// bottom edge and make it look lifted into the name above it.
+pub(crate) fn chip_hovered(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    chip: egui::Rect,
+    ink: Color32,
+) {
+    let painter = ctx.layer_painter(layer);
+    let shape = paint::slanted(chip, false, true);
+    painter.add(egui::Shape::convex_polygon(
+        shape.clone(),
+        ink.gamma_multiply(0.14),
+        egui::Stroke::NONE,
+    ));
+    paint::outline(&painter, shape, (1.5, ink));
     ctx.set_cursor_icon(egui::CursorIcon::Help);
 }
 

@@ -290,6 +290,9 @@ def match_reads(
         cur[1] += den
 
     buys: dict[str, dict[str, float]] = {k: {"rounds": 0.0, "spent": 0.0} for k in KINDS}
+    second: dict[str, Counter[str]] = {
+        k: Counter() for k in ("bonus", "forced", *(f"bonus|{side}" for side in SIDES))
+    }
     pos: dict[str, dict[str, list[float]]] = {s: {} for s in SIDES}
     lost_pistol = False
     pistol_known = False
@@ -416,6 +419,13 @@ def match_reads(
                 fam["spent"] += spent if math.isfinite(spent) else 0.0
                 fam[option] = fam.get(option, 0.0) + 1
                 fam[shield] = fam.get(shield, 0.0) + 1
+            if n - 1 in PISTOLS and pistol_known and econ:
+                if not lost_pistol:
+                    second["bonus"][option] += 1
+                    if side:
+                        second[f"bonus|{side}"][option] += 1
+                elif math.isfinite(loadout) and loadout >= FORCE_VALUE:
+                    second["forced"][option] += 1
 
     heads = sum(hits["headshots"] for hits in shots)
     total = sum(hits["headshots"] + hits["bodyshots"] + hits["legshots"] for hits in shots)
@@ -433,6 +443,7 @@ def match_reads(
         "unresolved_weapons": unresolved,
         "sums": sums,
         "buys": buys,
+        "opening": {k: dict(v) for k, v in second.items()},
         "positional": {
             s: {k: (sum(v) / len(v) if k.endswith("_rate") else median(v)) for k, v in figs.items()}
             for s, figs in pos.items()
@@ -1589,10 +1600,171 @@ def attach(board: dict[str, Any]) -> dict[str, Any]:
             for row in p["brief"]:
                 row["scope"] = scope
             p["autoTags"] = list(p.get("autoTags") or []) + card_tags(p["tendencies"])
+            if not teammate and not p.get("isSelf"):
+                stage = opening_stage(str(board.get("state") or ""), n, ctx)
+                chip = opening_tag(reads, agent, stage, side) if stage else None
+                if chip:
+                    p["autoTags"].insert(0, chip)
         except Exception as e:
             LOG.warning("brief not composed for %s: %r", puuid[:8], e)
             p["brief"] = []
     return board
+
+
+# How many past rounds of a kind a likely buy needs before it says anything.
+OPENING_MIN = 4
+# A pistol leans on the agent they locked, since the kit decides the pistol:
+# their other agents' pistol rounds count as this many rounds on it.
+AGENT_PRIOR = 2.0
+NO_PICK = ("none", "other", "unknown")
+OPENING_KIND = "Likely Buy"
+
+
+def opening_stage(state: str, n: int | None, ctx: str | None) -> str | None:
+    """Return which opening round is coming: pistol, won, lost, or None past round two."""
+    if n in PISTOL_ROUNDS or (n is None and state == "PREGAME"):
+        return "pistol"
+    if ctx in ("second|won", "second|lost"):
+        return ctx.split("|")[1]
+    return None
+
+
+def _guns(table: dict[str, Any]) -> Counter[str]:
+    return Counter(
+        {
+            str(o): float(c)
+            for o, c in table.items()
+            if o not in ("rounds", "spent", "unknown") and not str(o).startswith("shield_")
+        }
+    )
+
+
+def _top(pool: Counter[str]) -> str | None:
+    picks = [o for o, c in pool.most_common() if o not in NO_PICK and c > 0]
+    return picks[0] if picks else None
+
+
+def _next(pool: Counter[str], whole: float) -> str:
+    """Return the runner-up as its own line of a tag's evidence, or nothing."""
+    picks = [o for o, c in pool.most_common() if o not in NO_PICK and c > 0]
+    if len(picks) < 2 or whole <= 0:
+        return ""
+    return f"\nOtherwise {_weapon_word(picks[1])} {pool[picks[1]] / whole:.0%}"
+
+
+def _of(pool: Counter[str], option: str) -> str:
+    return f"{_weapon_word(option)} {round(pool[option])}/{round(sum(pool.values()))}"
+
+
+def opening_tag(
+    reads: list[Any], agent: str, stage: str, side: str | None = None
+) -> dict[str, str] | None:
+    """Return the likely buy for the round coming as a row tag, or None with too little history."""
+    reads = [r for r in reads if isinstance(r, dict) and r.get("buys")]
+    if stage == "pistol":
+        on_agent: Counter[str] = Counter()
+        every: Counter[str] = Counter()
+        for r in reads:
+            pool = _guns(r["buys"].get("pistol") or {})
+            every.update(pool)
+            if agent and r.get("agent") == agent:
+                on_agent.update(pool)
+        total = sum(every.values())
+        if total < OPENING_MIN:
+            return None
+        here = sum(on_agent.values())
+        if not here:
+            # A new agent has no kit history, so their usual pistol is the
+            # best guess there is.
+            gun = _top(every)
+            if gun is None:
+                return None
+            odds = every[gun] / total
+            games = len(reads)
+            said = [
+                f"Not on {agent} in their last {games} games" if agent else "No agent picked yet",
+                f"{_of(every, gun)} on every agent",
+            ]
+            then = _next(every, total)
+        else:
+            blend = Counter(
+                {
+                    o: on_agent[o] + AGENT_PRIOR * every[o] / total
+                    for o in set(every) | set(on_agent)
+                }
+            )
+            gun = _top(blend)
+            if gun is None:
+                return None
+            odds = blend[gun] / (here + AGENT_PRIOR)
+            said = [f"{_of(on_agent, gun)} on {agent}"]
+            if here < total:
+                said.append(f"{_of(every, _top(every) or gun)} on every agent")
+            then = _next(blend, here + AGENT_PRIOR)
+        return {
+            "tag": f"{_weapon_word(gun)} {odds:.0%}",
+            "why": " · ".join(said) + then,
+            "means": "What they will likely hold this pistol round. Their pistol rounds on "
+            "this agent count first, since the kit decides the pistol.",
+            "kind": OPENING_KIND,
+        }
+    if stage == "won":
+        pools: dict[str, Counter[str]] = {k: Counter() for k in ("", *SIDES)}
+        for r in reads:
+            opening = r.get("opening") or {}
+            for k, pool in pools.items():
+                pool.update(_guns(opening.get(f"bonus|{k}" if k else "bonus") or {}))
+        this_side, that_side = {
+            "attack": ("attack", "defense"),
+            "defense": ("defense", "attack"),
+        }.get(side or "", ("", ""))
+        # A side with too few bonus rounds of its own falls back on both.
+        if sum(pools[this_side].values()) < OPENING_MIN:
+            this_side = that_side = ""
+        bonus = pools[this_side]
+        gun = _top(bonus)
+        if gun is None or sum(bonus.values()) < OPENING_MIN:
+            return None
+        said = [
+            f"{_of(bonus, gun)} on {this_side} after a won pistol"
+            if this_side
+            else f"{_of(bonus, gun)} rounds after a won pistol"
+        ]
+        there = _top(pools[that_side]) if that_side else None
+        if there:
+            said.append(f"{_of(pools[that_side], there)} on {that_side}")
+        return {
+            "tag": f"{_weapon_word(gun)} {bonus[gun] / sum(bonus.values()):.0%}",
+            "why": " · ".join(said) + _next(bonus, sum(bonus.values())),
+            "means": "What they will likely buy now their team won the pistol, from their "
+            "bonus rounds on this side.",
+            "kind": OPENING_KIND,
+        }
+    forced: Counter[str] = Counter()
+    did = chances = 0.0
+    for r in reads:
+        forced.update(_guns((r.get("opening") or {}).get("forced") or {}))
+        num, den = (r.get("sums") or {}).get("force_rate") or (0.0, 0.0)
+        did += num
+        chances += den
+    if chances < OPENING_MIN:
+        return None
+    gun = _top(forced)
+    rate = did / chances
+    record = f"Forced {round(did)} of {round(chances)} lost pistols"
+    if rate < 0.5 or gun is None:
+        return {
+            "tag": f"Save {1 - rate:.0%}",
+            "why": record + (f" · {_of(forced, gun)} when they did" if gun else ""),
+            "means": "They usually save after losing the pistol.",
+            "kind": OPENING_KIND,
+        }
+    return {
+        "tag": f"Force {_weapon_word(gun)}",
+        "why": f"{record} · {_of(forced, gun)} when they did" + _next(forced, sum(forced.values())),
+        "means": "They usually force after losing the pistol, and this is what they force with.",
+        "kind": OPENING_KIND,
+    }
 
 
 def card_tags(card: dict[str, Any]) -> list[dict[str, str]]:
@@ -2143,6 +2315,59 @@ def _fixture(rounds: list[dict[str, Any]], *, stats_for: dict[int, set[str]] | N
     }
 
 
+def _check_opening() -> None:
+    def read(agent: str, pistol: dict[str, int], **opening: Any) -> dict[str, Any]:
+        forced = opening.pop("force", (0.0, 0.0))
+        return {
+            "agent": agent,
+            "buys": {"pistol": {"rounds": sum(pistol.values()), **pistol, "shield_light": 2}},
+            "opening": opening,
+            "sums": {"force_rate": list(forced)},
+        }
+
+    reads = [
+        *[read("Sage", {"classic": 2}) for _ in range(6)],
+        read("Jett", {"ghost": 2}, bonus={"spectre": 1, "none": 1}, force=(1.0, 1.0)),
+        read("Jett", {"ghost": 1, "classic": 1}, bonus={"spectre": 1}, forced={"bucky": 1}),
+    ]
+    jett = opening_tag(reads, "Jett", "pistol")
+    check(jett is not None and jett["tag"] == "Ghost 56%", jett)
+    check(jett is not None and jett["why"].startswith("Ghost 3/4 on Jett"), jett)
+    check((opening_tag(reads, "Sage", "pistol") or {}).get("tag") == "Classic 97%")
+    fresh = opening_tag(reads, "Omen", "pistol") or {}
+    check(fresh.get("tag") == "Classic 81%", fresh)
+    check(
+        fresh["why"] == "Not on Omen in their last 8 games · Classic 13/16 on every agent"
+        "\nOtherwise Ghost 19%",
+        fresh,
+    )
+    check(jett is not None and jett["why"].endswith("\nOtherwise Classic 44%"), jett)
+    check(opening_tag(reads, "Jett", "won") is None, "three bonus rounds is too few")
+    more = [*reads, read("Jett", {}, bonus={"spectre": 2}, force=(1.0, 2.0))]
+    check((opening_tag(more, "Jett", "won") or {}).get("tag") == "Spectre 80%")
+    check((opening_tag(more, "Jett", "won", "attack") or {}).get("tag") == "Spectre 80%")
+    sides = [
+        *more,
+        read("Jett", {}, **{"bonus|attack": {"spectre": 4}, "bonus|defense": {"bulldog": 3}}),
+    ]
+    attack = opening_tag(sides, "Jett", "won", "attack") or {}
+    check(attack.get("tag") == "Spectre 100%", attack)
+    check(
+        attack["why"] == "Spectre 4/4 on attack after a won pistol · Bulldog 3/3 on defense", attack
+    )
+    defense = opening_tag(sides, "Jett", "won", "defense") or {}
+    check(defense.get("tag") == "Spectre 80%", "three defense rounds fall back on both sides")
+    check(opening_tag(more, "Jett", "lost") is None, "three lost pistols is too few")
+    lost = [*more, read("Jett", {}, forced={"bucky": 1}, force=(1.0, 1.0))]
+    check((opening_tag(lost, "Jett", "lost") or {}).get("tag") == "Force Bucky")
+    saves = [*lost, read("Jett", {}, force=(0.0, 5.0))]
+    check((opening_tag(saves, "Jett", "lost") or {}).get("tag") == "Save 67%")
+    check(opening_stage("PREGAME", None, None) == "pistol")
+    check(opening_stage("INGAME", 13, "pistol") == "pistol")
+    check(opening_stage("INGAME", 2, "second|lost") == "lost")
+    check(opening_stage("INGAME", 3, "later|won|0") is None)
+
+
 def _self_check() -> None:
     check(NORMS_PATH.stat().st_size <= 2 * 1024 * 1024, "peer baseline exceeds 2 MiB")
     n = norms()
@@ -2346,6 +2571,14 @@ def _self_check() -> None:
     reads = read_fixture()
     check(reads["buys"]["after_lost_pistol"]["rounds"] == 1, "lost pistol known without stats")
     check(reads["sums"]["force_rate"] == [1.0, 1.0], reads["sums"].get("force_rate"))
+    md = _fixture(
+        [
+            {"kills": [], "winner": "Red", "role": "Attacker"},
+            {"kills": [], "economy": {"p0": {"weapon": "gun-1", "loadoutValue": 2500}}},
+        ]
+    )
+    bonus = read_fixture()["opening"]
+    check(bonus["bonus|attack"] == {"ghost": 1} and not bonus["bonus|defense"], bonus)
     tie = {k: {"rounds": 0.0, "spent": 0.0} for k in KINDS}
     tie["pistol"] = {"rounds": 4.0, "spent": 0.0, "ghost": 2.0, "sheriff": 2.0, "shield_none": 4.0}
     tie_rows = [
@@ -2440,6 +2673,7 @@ def _self_check() -> None:
     sc = round_two["players"][0]["tendencies"]
     check(sc["title"] == "Tendencies" and sc["footer"] == "Last 6 ranked games · all on Jett", sc)
     check(sc["buy"] is None and sc["empty"] == "Too little post-loss history.", sc)
+    _check_opening()
     check(sc["main"] is None and sc["habits"], sc)
     check(all("of peers" in h["evidence"] for h in sc["habits"]), sc["habits"])
     check(

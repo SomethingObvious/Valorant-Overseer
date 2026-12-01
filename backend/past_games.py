@@ -351,16 +351,22 @@ def _newest(count: int) -> list[dict[str, Any]]:
     ]
 
 
-def keep(auth: Any, match_id: str, seen: list[Any] | None = None) -> None:
+def keep(auth: Any, match_id: str, seen: list[Any] | None = None, owner: str | None = None) -> None:
     """Save a match's scoreboard as it ends, so History has it with VALORANT closed.
 
     `seen` is the live board's players, whose names and peaks Riot's match
-    details don't carry.
+    details don't carry. With `owner`, everyone's map and score goes into who
+    they have met.
     """
     if _ID.match(match_id):
         board = _safely(auth, match_id)
         if board and _met(board, seen):
             _write(board)
+        if board and owner:
+            try:
+                encounter_log.record_games(owner, [view(board, owner, {})])
+            except Exception as e:
+                LOG.warning("logging match %s's players failed: %r", match_id, e)
 
 
 def _safely(auth: Any, match_id: str) -> dict[str, Any] | None:

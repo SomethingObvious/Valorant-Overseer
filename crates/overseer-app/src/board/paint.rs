@@ -52,6 +52,38 @@ pub(crate) fn chip_edge(painter: &egui::Painter, chip: Rect, ink: Color32) {
     outline(painter, slanted(chip, true, true), (1.0, ink));
 }
 
+/// The mark before a games count that won't grow, ending at `right`,
+/// centred on `y` and `tall` high: a tick when every game was read, a cross
+/// when Riot stopped answering first. Returns where it starts.
+pub(crate) fn games_mark(
+    painter: &egui::Painter,
+    right: f32,
+    y: f32,
+    tall: f32,
+    done: bool,
+) -> Rect {
+    let left = right - tall;
+    if done {
+        let stroke = egui::Stroke::new(1.5, colour::TEXT_DIM);
+        let bottom = pos2(tall.mul_add(0.38, left), tall.mul_add(0.32, y));
+        painter.line_segment([pos2(left, y), bottom], stroke);
+        painter.line_segment([bottom, pos2(right, tall.mul_add(-0.42, y))], stroke);
+    } else {
+        let stroke = egui::Stroke::new(1.5, colour::TEXT_FAINT);
+        let half = tall * 0.36;
+        let mid = left + tall / 2.0;
+        painter.line_segment(
+            [pos2(mid - half, y - half), pos2(mid + half, y + half)],
+            stroke,
+        );
+        painter.line_segment(
+            [pos2(mid - half, y + half), pos2(mid + half, y - half)],
+            stroke,
+        );
+    }
+    Rect::from_min_max(pos2(left, y - tall / 2.0), pos2(right, y + tall / 2.0))
+}
+
 pub(crate) fn chip_outline(painter: &egui::Painter, chip: Rect, ink: Color32) {
     outline(painter, slanted(chip, false, true), (1.0, ink));
 }

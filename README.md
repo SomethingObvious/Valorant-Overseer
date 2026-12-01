@@ -4,11 +4,12 @@
 
 Valorant Overseer is a match tracker for VALORANT on Windows that runs entirely
 on your PC. It shows all ten players in your match with their rank, peak rank,
-K/D and win rate, who queued together, and whether an account looks like a
-smurf, and its Tendencies section sets each player's habits against others on
-the same agent at about the same rank. It also keeps your match history, has a lineup planner with clips for
-every map, puts an overlay over the game in agent select, and can hide you
-from your friends in Riot chat.
+K/D and win rate, who queued together, whether an account looks like a smurf,
+and what each enemy will likely buy in the opening rounds of a half. Its
+Tendencies section sets each player's habits against others on the same agent
+at about the same rank. It also keeps your match history, has a lineup planner
+with clips for every map, puts an overlay over the game in agent select, and
+can hide you from your friends in Riot chat.
 
 **[Download Valorant Overseer for Windows](https://github.com/SomethingObvious/Valorant-Overseer/releases/latest)**
 
@@ -16,7 +17,7 @@ There's more on the [Valorant Overseer site](https://somethingobvious.github.io/
 
 ## Screenshots
 
-![The Overseer board in a VALORANT match, with each player's rank, peak rank and K/D](docs/assets/shots/board-1600.webp)
+![The Overseer board in round two of a VALORANT match, with each player's rank, peak rank and K/D, and the gun each enemy will likely buy](docs/assets/shots/board-1600.webp)
 
 ![Overseer in agent select, with your team's ranks, a duo and the rank ladder of plates](docs/assets/shots/pregame-1600.webp)
 
@@ -41,14 +42,33 @@ level, RR and last five games. The other team sits on top under a red band,
 since they're the five you can't see in game, and your team sits under a teal
 one. Each band counts who tends to force and who saves after a lost round, the
 player you have picked gets brackets on its corners, and a tab down the side
-joins players who queued together. Press `?` for a Help screen that explains every
-colour and mark on the board, along with every key.
+joins players who queued together. A tick by a player's games count means
+Overseer found every recent game of theirs, and a cross means Riot stopped
+answering first. Rest on either for why. The board moves to the next round
+within a second or two of the last one ending. Press `?` for a Help screen
+that explains every colour and mark on the board, along with every key.
+
+In the first two rounds of each half, each enemy row leads with a blue chip
+for what they'll likely buy. On a pistol round it leans on the agent they
+locked, since the kit decides the pistol, and falls back on their pistol
+rounds on every agent when they haven't played that one lately. On the round
+after, it's their bonus buy if their team won the pistol, counted on the side
+they're playing now, or whether they force or save if their team lost it.
+Rest on the chip for the rounds behind it and the next most likely gun. Rest
+on any other tag for what it means and the numbers behind it.
 
 Rest the pointer on a player and the panel beside the board opens on their
 card, their rank with its RR, their form, the agents they main and who they
 play with most. Reads sum up their habits from recent matches, and an account
 that looks like a smurf is flagged Worth a Look with the reasons beside it.
-Notes and tags you leave on a player come back the next time you meet them.
+Further down, their recent games give a rating line, their K/D per match and
+their kills by weapon, each with its headshot rate. Abilities count together
+per agent, with Chamber's Headhunter and Tour De Force kept apart, and Top
+Weapons opens the list to ten. If you've met them before in Competitive,
+Unrated, Swiftplay or Premier, it counts how those games went and shows the
+last one: when, the mode and map, which side they were on, their score and
+who won. Notes and tags you leave on a player come back the next time you
+meet them.
 
 Under their stats, Tendencies puts the player's recent games against other players
 on the same agent in the same rank band. It names their pace, like Aggressive,
@@ -74,8 +94,9 @@ scoreboard, with ADR, headshot rate, KAST and first bloods for all ten players.
 
 The lineup planner covers every map. Drag from where you stand to where it
 lands, pick the agent and the ability, and add a clip from a YouTube link or a
-video of your own, trimmed in the app. You can draw on the map, check a
-turret's line of sight, and share a map's lineups as a code to paste in chat.
+video of your own, trimmed in the app. You can draw on the map, measure how
+far apart two spots are in metres with the Ruler, check a turret's line of
+sight, and share a map's lineups as a code to paste in chat.
 The Sandbox under Draw hides the lineups and keeps nothing, and it has every
 agent and the Spike to put on the map while you talk a round through.
 
@@ -107,7 +128,9 @@ that sample and not every ranked player. Keep in settings holds your party's
 games on disk for 7, 14 or 30 days, so a restart doesn't ask Riot for them
 again, and games with somebody you have met more than 3 times in a month stay
 for a month. It keeps at most 400 matches or 64 MiB and drops the oldest
-first, and setting it to Off clears it.
+first, and setting it to Off clears it. Who you've met is kept for every
+matchmade game up to 50 MB, then whoever you saw longest ago goes first.
+Clear Who You've Met in settings empties it.
 
 ## Installing
 
@@ -119,7 +142,8 @@ click More info, then Run anyway.
 
 Then open VALORANT and join a lobby. It uninstalls from Settings > Apps.
 
-When a new version is out, the footer says so, and its setup updates in place.
+A light at the right of the footer is green when you're up to date and
+yellow when a new version is out, and its setup updates in place.
 It keeps your region, lineups, notes and settings, and running it again
 repairs an install.
 

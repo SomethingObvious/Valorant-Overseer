@@ -1118,15 +1118,25 @@ fn outcome(game: &Game) -> Color32 {
 }
 
 /// When something kept at `at`, in seconds since 1970, was, for the middle
-/// of a sentence: "3 hours ago", or "yesterday".
+/// of a sentence: "3 hours ago", "yesterday" or "on Nov 24, 2026".
 pub(crate) fn kept_ago(now_ms: i64, at: Option<f64>) -> String {
     at.map_or_else(
         || "earlier".to_owned(),
-        |at| ago(now_ms, (at * 1000.0) as i64).to_lowercase(),
+        |at| {
+            let then_ms = (at * 1000.0) as i64;
+            dated(now_ms, then_ms).map_or_else(
+                || ago(now_ms, then_ms).to_lowercase(),
+                |day| format!("on {day}"),
+            )
+        },
     )
 }
 
-fn ago(now_ms: i64, then_ms: i64) -> String {
+/// How long ago, or past a week the day itself, like "Nov 24, 2026".
+pub(crate) fn ago(now_ms: i64, then_ms: i64) -> String {
+    if let Some(day) = dated(now_ms, then_ms) {
+        return day;
+    }
     let minutes = (now_ms - then_ms).max(0) as f64 / 60_000.0;
     let hours = minutes / 60.0;
     let days = hours / 24.0;
@@ -1146,16 +1156,44 @@ fn ago(now_ms: i64, then_ms: i64) -> String {
         count(hours, "hour")
     } else if days < 2.0 {
         "Yesterday".to_owned()
-    } else if days < 14.0 {
-        count(days, "day")
     } else {
-        count(days / 7.0, "week")
+        count(days, "day")
     }
+}
+
+/// A week, in milliseconds. Past it a count of days reads worse than a date.
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn dated(now_ms: i64, then_ms: i64) -> Option<String> {
+    if now_ms - then_ms < WEEK_MS {
+        return None;
+    }
+    let (year, month, day) = overseer_native::local_day(then_ms.div_euclid(1000))?;
+    let month = MONTHS.get(usize::from(month).checked_sub(1)?)?;
+    Some(format!("{month} {day}, {year}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{History, Past, Unit};
+
+    #[test]
+    fn past_a_week_the_day_is_written_out() {
+        let now = 1_796_000_000_000;
+        let day = 24 * 60 * 60 * 1000;
+        assert_eq!(super::ago(now, now - 3 * day), "3 days ago");
+        assert_eq!(super::ago(now, now - 6 * day), "6 days ago");
+        let dated = super::ago(now, now - 30 * day);
+        assert!(
+            dated.ends_with(", 2026") && !dated.contains("ago"),
+            "{dated}"
+        );
+        assert!(super::kept_ago(now, Some((now - 30 * day) as f64 / 1000.0)).starts_with("on "));
+    }
 
     #[test]
     fn figures_are_written_by_kind() {

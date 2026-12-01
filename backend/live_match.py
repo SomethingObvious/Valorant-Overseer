@@ -580,18 +580,58 @@ def _per_round(score: int, rounds: int) -> int:
     return round(score / rounds) if rounds else 0
 
 
+# Riot files Chamber's Headhunter and Tour De Force as weapons with ids
+# valorant-api doesn't list (seen in 243 kept matches). Any other id it can't
+# name is some agent's gun ability, like Neon's Overdrive.
+_ABILITY_GUNS = {
+    "856d9a7e-4b06-dc37-15dc-9d809c37cb90": "Headhunter",
+    "39099fb5-4293-def4-1e09-2e9080ce7456": "Tour De Force",
+}
+
+
+def _gun_of(finish: dict[str, Any], agent: str) -> str | None:
+    item = str(finish.get("damageItem") or "")
+    if not item:
+        return None
+    if finish.get("damageType") == "Ability":
+        return f"{agent} Abilities" if agent else "Abilities"
+    named = valapi.weapon_name(item)
+    if named:
+        return named
+    return _ABILITY_GUNS.get(item.lower()) or (f"{agent} Abilities" if agent else "Abilities")
+
+
 def _kills_by_gun(md: dict[str, Any], puuid: str) -> list[dict[str, Any]]:
-    guns: Counter[str] = Counter()
+    """Kills per weapon or agent's abilities, with the hits behind each one's headshot rate.
+
+    Riot gives hits per victim and round, not per weapon, so a victim's hits
+    go to whatever killed them and the rest to the round's main weapon.
+    """
+    me: dict[str, Any] = next((p for p in md.get("players") or [] if p.get("subject") == puuid), {})
+    agent = str((resolve_agent(me.get("characterId") or "") or {}).get("name") or "")
+    guns: dict[str, list[int]] = {}
     for rnd in md.get("roundResults", []):
         for stats in rnd.get("playerStats", []):
             if stats.get("subject") != puuid:
                 continue
+            by_victim: dict[str, str] = {}
             for kill in stats.get("kills") or []:
-                if item := (kill.get("finishingDamage") or {}).get("damageItem"):
-                    guns[item] += 1
+                if gun := _gun_of(kill.get("finishingDamage") or {}, agent):
+                    guns.setdefault(gun, [0, 0, 0])[0] += 1
+                    by_victim[str(kill.get("victim") or "")] = gun
+            held = valapi.weapon_name(str((stats.get("economy") or {}).get("weapon") or ""))
+            for hit in stats.get("damage") or []:
+                gun = by_victim.get(str(hit.get("receiver") or "")) or held
+                if not gun:
+                    continue
+                heads = int(hit.get("headshots") or 0)
+                landed = heads + int(hit.get("bodyshots") or 0) + int(hit.get("legshots") or 0)
+                tally = guns.setdefault(gun, [0, 0, 0])
+                tally[1] += heads
+                tally[2] += landed
     return [
-        {"name": valapi.weapon_name(item) or "Ability", "kills": n}
-        for item, n in sorted(guns.items(), key=lambda kv: (-kv[1], str(kv[0])))
+        {"name": gun, "kills": k, "heads": heads, "hits": hits}
+        for gun, (k, heads, hits) in sorted(guns.items(), key=lambda kv: (-kv[1][0], kv[0]))
     ]
 
 
@@ -889,6 +929,29 @@ def _measure(mid: str, md: dict[str, Any], puuid: str) -> dict[str, Any] | None:
     return read
 
 
+def _history_end(intel: dict[str, Any], stopped: str | None) -> dict[str, Any]:
+    """Say how a games count ended once nothing more is coming, or nothing."""
+    depth, days = _DEPTH["games"], _DEPTH["days"]
+    got = len(intel.get("form") or [])
+    asked = int((intel.get("habits") or {}).get("asked") or 0)
+    within = f"in the last {days} days" if days else "in their history"
+    if got >= depth:
+        return {"historyDone": True, "historyNote": f"Found all {depth} games {within}."}
+    if got <= 0:
+        return {"historyDone": False, "historyNote": None}
+    if asked >= depth:
+        note = f"Found only {got} of {depth} games {within}. That's all of them."
+        return {"historyDone": True, "historyNote": note}
+    if stopped:
+        why = (
+            "Riot kept turning the lookups away, since it allows only so many a minute."
+            if stopped == "throttled"
+            else "Riot's servers stopped answering, so VALORANT may be down."
+        )
+        return {"historyDone": False, "historyNote": f"Stopped at {got} of {depth} games. {why}"}
+    return {"historyDone": False, "historyNote": None}
+
+
 def assemble_player(
     *,
     puuid: str,
@@ -920,6 +983,7 @@ def assemble_player(
     smurf: bool = False,
     smurf_reasons: Any = None,
     intel: Any = None,
+    stopped: str | None = None,
 ) -> dict[str, Any]:
     """Return one player's row for the board, from everything gathered about them."""
     agent = resolve_agent(agent_id or "") or {}
@@ -981,6 +1045,7 @@ def assemble_player(
         "habits": intel.get("habits"),
         "reads": intel.get("reads") or [],
         "readsReady": int((intel.get("habits") or {}).get("asked") or 0) >= _DEPTH["games"],
+        **_history_end(intel, stopped),
     }
 
 
@@ -1549,6 +1614,7 @@ class LiveMatch:
             kd, hs, status, intel = self.kd_hs(puuid, count=count, background=True)
             if status in ("throttled", "partial", "error"):
                 entry["deep_wait"] = _deeper_at()
+                entry["deep_held"] = status
                 return True
             if kd is not None and (kd, hs, intel) != (
                 entry["kd"],
@@ -1558,6 +1624,7 @@ class LiveMatch:
                 entry["kd"], entry["hs"], entry["intel"] = kd, hs, intel
                 refresh.soon()
             entry["deep"] = count
+            entry.pop("deep_stopped", None)
             return False
 
         def _owed() -> list[tuple[int, int, str]]:
@@ -1597,6 +1664,10 @@ class LiveMatch:
                         if not _deepen(puuid):
                             continue
                     held[puuid] = held.get(puuid, 0) + 1
+                    if held[puuid] >= _DEEP_TRIES:
+                        gave_up = _CACHE.get(f"{match_id}:{puuid}") or {}
+                        gave_up["deep_stopped"] = gave_up.get("deep_held")
+                        refresh.soon()
                     if match_id in _ENDED:
                         return
                     time.sleep(max(0.0, _deeper_at() - time.time()))
@@ -1825,6 +1896,7 @@ class LiveMatch:
             rr_earned=entry.get("rr_earned"),
             rr_actual=entry.get("rr_actual"),
             intel=entry.get("intel"),
+            stopped=entry.get("deep_stopped"),
             player_card=valapi.player_card(ident.get("PlayerCardID")),
             title=valapi.title_text(ident.get("PlayerTitleID")),
             smurf=smurf,
@@ -2938,11 +3010,62 @@ def _self_check() -> None:
     _check_kept_limits()
     _check_brief_positions()
     _check_saved_match()
+    _check_history_done()
 
     print(
         "live_match self-check OK (sides, career cached, party games kept, match picked up, "
-        "failed lookups retried, name service over TLS)"
+        "failed lookups retried, name service over TLS, history done)"
     )
+
+
+def _check_history_done() -> None:
+    blank: dict[str, Any] = dict.fromkeys(_ROW_KEYS)
+
+    def row(asked: int, games: int) -> dict[str, Any]:
+        return assemble_player(
+            **blank,
+            puuid="p",
+            name="P#1",
+            is_self=False,
+            intel={"habits": {"asked": asked}, "form": ["W"] * games},
+        )
+
+    depth = _DEPTH["games"]
+    check(row(depth, 7)["historyDone"], "every game read and only seven of them")
+    check(f"only 7 of {depth} games" in row(depth, 7)["historyNote"], row(depth, 7))
+    halted = assemble_player(
+        **blank,
+        puuid="p",
+        name="P#1",
+        is_self=False,
+        intel={"habits": {"asked": 10}, "form": ["W"] * 10},
+        stopped="error",
+    )
+    check(not halted["historyDone"] and "VALORANT may be down" in halted["historyNote"], halted)
+    check(row(10, 10)["historyNote"] is None, "still reading says nothing")
+    check(row(depth, depth)["historyDone"], "a full history is ticked too")
+    check(f"all {depth} games" in row(0, depth)["historyNote"], row(0, depth))
+    check(not row(0, 7)["historyDone"], "a lookup Riot cut short may have more")
+    check(not row(depth, 0)["historyDone"], "no games says nothing to tick")
+
+
+_ROW_KEYS = (
+    "name_hidden",
+    "team",
+    "agent_id",
+    "rank_tier",
+    "rr",
+    "leaderboard",
+    "peak_tier",
+    "prev_tier",
+    "win_rate",
+    "games",
+    "kd",
+    "hs",
+    "level",
+    "level_hidden",
+    "party",
+)
 
 
 def _check_tally_and_rank() -> None:

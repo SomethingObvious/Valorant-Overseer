@@ -7,11 +7,58 @@ use overseer_ui::{self, Face, caps_text, colour, size, space};
 
 use super::{Hint, Overseer, SAID, Screen, VERSION};
 
+/// How wide the update light is.
+const LAMP_WIDE: f32 = 6.0;
+
 impl Overseer {
-    /// A newer release, at the footer's far right, when there is one, as a
-    /// filled block in the accent. A click opens its page, and
-    /// Never Show Again beside it stops the daily look. Returns where the
-    /// rest of the footer has to stop.
+    /// What sits at the footer's far right, rightmost first. The light is
+    /// green when this is the newest version and yellow when a newer one is
+    /// out. A click on the yellow one opens its page, and Never Show Again
+    /// beside it stops the daily look.
+    fn notices(&self, armed: bool) -> Vec<(&'static str, Hint, egui::Color32, String)> {
+        let updates = &self.settings.updates;
+        let mut notices = Vec::new();
+        if updates.update_light {
+            if let Some(newest) = crate::update::newer(updates, VERSION) {
+                notices.push((
+                    "Update Available",
+                    Hint::Release,
+                    colour::WARN,
+                    format!(
+                        "{newest} is out. Click to open its page. Its setup updates this install and keeps your lineups, notes and settings."
+                    ),
+                ));
+                notices.push((
+                    if armed {
+                        "Click Again to Stop Checking"
+                    } else {
+                        "Never Show Again"
+                    },
+                    Hint::Quiet,
+                    colour::TEXT_FAINT,
+                    "Stops the daily look for updates. Settings turns it back on.".to_owned(),
+                ));
+            } else if crate::update::current(updates, VERSION) {
+                notices.push((
+                    "Up to Date",
+                    Hint::Updates,
+                    colour::TEXT_FAINT,
+                    format!("You have {VERSION}, the newest. Overseer asks GitHub once a day."),
+                ));
+            }
+        }
+        if matches!(self.hotkey, Some(Err(_))) {
+            notices.push((
+                "Overlay Key Unavailable",
+                Hint::OverlayKey,
+                colour::WARN,
+                "Overseer couldn't listen for the overlay's key, so it can't come up in game. Click to see why.".to_owned(),
+            ));
+        }
+        notices
+    }
+
+    /// Draws the notices. Returns where the rest of the footer has to stop.
     fn newer(
         &self,
         ui: &Ui,
@@ -20,43 +67,23 @@ impl Overseer {
         clicked: &mut Option<Hint>,
     ) -> f32 {
         let mut right = rect.right() - GUTTER;
-        let newest = crate::update::newer(&self.settings.updates, VERSION);
-        let notice = newest
-            .as_ref()
-            .map(|n| format!("Update to {n}"))
-            .unwrap_or_default();
         let now = ui.input(|i| i.time);
         let armed = self
             .quieting
             .is_some_and(|at| now - at < crate::lineups::ARMED);
-        let clash = matches!(self.hotkey, Some(Err(_))).then_some((
-            "Overlay Key Unavailable",
-            Hint::OverlayKey,
-            colour::WARN,
-            "Overseer couldn't listen for the overlay's key, so it can't come up in game. Click to see why.",
-        ));
-        let release = newest.is_some().then_some([
-            (
-                if armed {
-                    "Click Again to Stop Checking"
-                } else {
-                    "Never Show Again"
-                },
-                Hint::Quiet,
-                colour::TEXT_FAINT,
-                "Stops the daily look for updates. Settings turns it back on.",
-            ),
-            (
-                notice.as_str(),
-                Hint::Release,
-                colour::INFO,
-                "Opens its page. Its setup updates this install and keeps your lineups, notes and settings.",
-            ),
-        ]);
-        let items = clash.into_iter().chain(release.into_iter().flatten());
-        for (text, hint, tint, about) in items {
+        for (text, hint, tint, about) in self.notices(armed) {
             let font = Face::Display.at(size::MICRO);
-            let wide = overseer_ui::caps_width(painter, text, font.clone());
+            let lamp = match hint {
+                Hint::Release => Some(colour::WARN),
+                Hint::Updates => Some(colour::ALLY),
+                _ => None,
+            };
+            let lead = if lamp.is_some() {
+                LAMP_WIDE + space::SM
+            } else {
+                0.0
+            };
+            let wide = overseer_ui::caps_width(painter, text, font.clone()) + lead;
             let area = Rect::from_min_max(
                 pos2(right - wide - space::SM, rect.top() + 2.0),
                 pos2(right + space::SM, rect.bottom()),
@@ -64,18 +91,14 @@ impl Overseer {
             let hit = ui
                 .interact(area, ui.id().with(("newer-release", text)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(about);
+                .on_hover_text(&about);
             hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
-            // The release itself is a filled block, so it can't be missed.
-            let filled = matches!(hint, Hint::Release);
             let ink = if hit.hovered() {
                 colour::TEXT_STRONG
             } else {
                 tint
             };
-            if filled {
-                painter.rect_filled(area, 0, ink);
-            } else if hit.hovered() {
+            if hit.hovered() {
                 painter.rect_filled(area, 0, colour::BG_HOVER);
             }
             if hit.clicked() {
@@ -87,9 +110,13 @@ impl Overseer {
                 Align2::RIGHT_CENTER,
                 text,
                 font,
-                if filled { colour::BG } else { ink },
+                ink,
             );
-            right = drawn.left() - space::LG;
+            if let Some(lamp) = lamp {
+                let at = pos2(drawn.left() - space::SM - LAMP_WIDE / 2.0, rect.center().y);
+                painter.circle_filled(at, LAMP_WIDE / 2.0, lamp);
+            }
+            right = drawn.left() - lead - space::LG;
         }
         right - space::SM
     }

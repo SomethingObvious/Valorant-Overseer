@@ -141,6 +141,35 @@ pub struct Encounter {
     /// Drawn against.
     #[serde(deserialize_with = "number::whole")]
     pub draws_against: Option<u32>,
+    /// The last game you shared before this one.
+    pub last: Option<Meeting>,
+}
+
+/// One game you shared with a player, as the log kept it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Meeting {
+    /// When it started, in seconds since 1970.
+    pub at: Option<f64>,
+    /// `with` or `against`.
+    pub side: Option<String>,
+    /// `victory`, `defeat` or `draw`, for your team.
+    pub result: Option<String>,
+    /// The map's name.
+    pub map: Option<String>,
+    /// Competitive, Unrated, Swiftplay or Premier.
+    pub mode: Option<String>,
+    /// The agent they played.
+    pub agent: Option<String>,
+    /// Their kills, deaths and assists, once the match's scoreboard is in.
+    #[serde(deserialize_with = "number::whole")]
+    pub kills: Option<u32>,
+    /// See `kills`.
+    #[serde(deserialize_with = "number::whole")]
+    pub deaths: Option<u32>,
+    /// See `kills`.
+    #[serde(deserialize_with = "number::whole")]
+    pub assists: Option<u32>,
 }
 
 impl Encounter {
@@ -233,6 +262,12 @@ pub struct Player {
     pub games: Option<u32>,
     /// One letter per recent match, newest first.
     pub form: Vec<String>,
+    /// True once their whole history has been read and came to fewer games
+    /// than were asked for, so the count won't grow.
+    pub history_done: bool,
+    /// Why their count stops short of what was asked for, once nothing more
+    /// is coming: every game was found, or Riot stopped answering.
+    pub history_note: Option<String>,
     /// The run they are on.
     pub streak: Option<Streak>,
     /// What they play most.

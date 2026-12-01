@@ -136,7 +136,10 @@ pub(crate) struct Settings {
     pub(crate) tags: TagSettings,
 }
 
-pub(crate) const TAG_KINDS: [(&str, &[&str]); 9] = [
+pub(crate) const TAG_KINDS: [(&str, &[&str]); 10] = [
+    // The gun they're likely to hold, in agent select and the first two
+    // rounds of each half. Its words are guns and odds, so there is no list.
+    ("Likely Buy", &[]),
     (
         "Weapon",
         &[
@@ -215,8 +218,15 @@ impl TagSettings {
                 }
                 out
             });
-        for (kind, _) in TAG_KINDS {
-            if !kinds.contains(&kind) {
+        for (at, (kind, _)) in TAG_KINDS.into_iter().enumerate() {
+            if kinds.contains(&kind) {
+                continue;
+            }
+            // An order saved before Likely Buy existed still gets it first,
+            // where it is by default. Any other missing kind goes last.
+            if at == 0 {
+                kinds.insert(0, kind);
+            } else {
                 kinds.push(kind);
             }
         }
@@ -289,6 +299,8 @@ pub(crate) struct UpdateSettings {
     /// When it last asked, in seconds since 1970.
     pub(crate) update_checked_at: Option<i64>,
     pub(crate) newest_release: Option<String>,
+    /// Whether the footer shows a light for being up to date or not.
+    pub(crate) update_light: bool,
 }
 
 impl Default for UpdateSettings {
@@ -297,6 +309,7 @@ impl Default for UpdateSettings {
             check_updates: true,
             update_checked_at: None,
             newest_release: None,
+            update_light: true,
         }
     }
 }
@@ -556,6 +569,7 @@ mod tests {
             tag("#12", "Rank"),
             tag("forces", "Economy"),
             tag("marshal", "Weapon"),
+            tag("Ghost 56%", "Likely Buy"),
         ];
         let words = |tags: &[overseer_core::AutoTag]| -> Vec<String> {
             tags.iter().filter_map(|t| t.tag.clone()).collect()
@@ -563,16 +577,25 @@ mod tests {
         let mut settings = super::TagSettings::default();
         assert_eq!(
             words(&settings.applied(&board)),
-            ["op", "marshal", "forces", "#12", "aggressive", "hot"]
+            [
+                "Ghost 56%",
+                "op",
+                "marshal",
+                "forces",
+                "#12",
+                "aggressive",
+                "hot"
+            ]
         );
         settings.shift("Tendency", false);
         settings.shift("Tendency", false);
         settings.shift("Weapon", true);
         assert_eq!(
-            settings.kinds().get(..4),
-            Some(&["Economy", "Weapon", "Agent", "Tendency"][..])
+            settings.kinds().get(..5),
+            Some(&["Likely Buy", "Economy", "Weapon", "Agent", "Tendency"][..])
         );
         super::TagSettings::flip(&mut settings.hidden_kinds, "economy");
+        super::TagSettings::flip(&mut settings.hidden_kinds, "likely buy");
         super::TagSettings::flip(&mut settings.hidden, "leaderboard");
         super::TagSettings::flip(&mut settings.hidden, "op");
         assert_eq!(
@@ -587,7 +610,7 @@ mod tests {
         settings.order = vec!["Map".into(), "map".into(), "Nope".into()];
         let kinds = settings.kinds();
         assert_eq!(kinds.len(), super::TAG_KINDS.len());
-        assert_eq!(kinds.first(), Some(&"Map"));
+        assert_eq!(kinds.get(..2), Some(&["Likely Buy", "Map"][..]));
     }
 
     #[test]

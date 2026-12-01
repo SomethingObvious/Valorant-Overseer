@@ -32,6 +32,10 @@ pub struct Gun {
     /// What share of their kills that is, as a percentage.
     #[serde(deserialize_with = "number::whole")]
     pub share: Option<u32>,
+    /// Hits to the head over all hits with it, as a percentage. Absent when
+    /// it landed none, as an agent's explosives don't.
+    #[serde(deserialize_with = "number::whole")]
+    pub hs_pct: Option<u32>,
 }
 
 /// How often they force buy after losing a pistol round, which is the most
@@ -190,7 +194,8 @@ mod tests {
             "averages": {"games": 2, "wins": 1, "winRate": 50, "kd": 0.95, "hsPct": 28},
             "coPlayers": [{"puuid": "z", "name": "Day#9932", "sharedMatches": 2,
                            "agents": ["Chamber"], "isParty": true}],
-            "topGuns": [{"name": "Vandal", "kills": 140, "share": 62}],
+            "topGuns": [{"name": "Vandal", "kills": 140, "share": 62, "hsPct": 24},
+                        {"name": "Raze Abilities", "kills": 9, "share": 4, "hsPct": null}],
             "forceHabit": {"forced": 5, "chances": 8, "pct": 63},
             "bonusBuys": [{"name": "Spectre", "rounds": 4, "share": 57}],
             "bonusRounds": 7
@@ -199,6 +204,8 @@ mod tests {
         assert_eq!(profile.matches.len(), 2);
         assert_eq!(profile.averages.games, Some(2));
         assert_eq!(profile.top_guns.first().and_then(|g| g.share), Some(62));
+        assert_eq!(profile.top_guns.first().and_then(|g| g.hs_pct), Some(24));
+        assert_eq!(profile.top_guns.get(1).and_then(|g| g.hs_pct), None);
         assert_eq!(profile.force_habit.pct, Some(63));
 
         let run = profile.rating_run();

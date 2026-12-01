@@ -24,7 +24,6 @@ const TAIL: f32 = 12.0;
 const STRIP: f32 = 26.0;
 pub(crate) const STRIP_MIDDLE: f32 = STRIP / 2.0;
 const HIDE_ROOM: f32 = 32.0;
-/// How far a block sits under the one above it.
 const BETWEEN: f32 = 14.0;
 
 /// How tall the overlay is with one team of five: the strip, a plate and

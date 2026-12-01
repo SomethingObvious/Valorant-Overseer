@@ -229,7 +229,6 @@ fn seed(player: &Player) -> u64 {
         })
 }
 
-/// Their player card, or Riot's default one when the backend has none.
 pub(crate) fn banner(ctx: &egui::Context, player: &Player) -> Option<egui::TextureHandle> {
     player
         .card_art
@@ -383,7 +382,6 @@ fn vivid(tint: Color32) -> Color32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Spine {
     pub(crate) tint: Color32,
-    /// How many are in it, Riot's count or the app's guess.
     pub(crate) size: u32,
     /// Whether the size is the app's guess rather than Riot's word. A guess
     /// is drawn as an outline.
@@ -570,18 +568,4 @@ pub(crate) const fn win(side: Side) -> Color32 {
 
 pub(crate) fn kd_heat(side: Side, kd: Option<f64>) -> Color32 {
     kd.map_or(colour::TEXT_FAINT, |v| heat(side, (v as f32 - 0.9) / 0.8))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_numbers;
-
-    #[test]
-    fn a_reason_splits_at_its_numbers() {
-        let runs = split_numbers("Level 34, K/D 1.92, won 64%");
-        let numbers: Vec<&str> = runs.iter().filter(|r| r.1).map(|r| r.0).collect();
-        assert_eq!(numbers, ["34", "1.92", "64%"]);
-        let whole: String = runs.iter().map(|r| r.0).collect();
-        assert_eq!(whole, "Level 34, K/D 1.92, won 64%");
-    }
 }

@@ -52,7 +52,6 @@ fn key_of(column: &str, player: &Player) -> Option<f64> {
     }
 }
 
-/// How many of the recent results were wins, which is "last 5" as a number.
 fn wins(player: &Player) -> f64 {
     let won = player
         .form

@@ -34,7 +34,6 @@ LOG = overseerlog.get_logger("lineups")
 
 ROOT = Path(__file__).resolve().parent.parent / "lineups"
 _MINIMAPS = Path(data_path("minimaps"))
-# When each map's minimap last changed, by map name, in seconds since 1970.
 _CHANGES = _MINIMAPS / "changes.json"
 # How long valorant-api's maps and build are trusted, so a window left open
 # across a patch still fetches a redrawn map.
@@ -1122,7 +1121,6 @@ def _check_codes(tmp: Path, fake_run: Any, runs: list[list[str]]) -> None:
         mock.patch(f"{__name__}.shutil.which", side_effect=lambda exe: f"C:/tools/{exe}.exe"),
         mock.patch(f"{__name__}.maps", return_value=game["maps"]),
         mock.patch(f"{__name__}.agents", return_value=game["agents"]),
-        # The one site clips may come from here, so no outside host is named.
         mock.patch(f"{__name__}._CLIP_SITES", ("localhost",)),
     ):
         linked = {"source": "https://localhost/watch?v=abc", "from": "5", "to": "9"}
@@ -1242,7 +1240,6 @@ def _check_codes(tmp: Path, fake_run: Any, runs: list[list[str]]) -> None:
         mock.patch(f"{__name__}._which", return_value=None),
         mock.patch(f"{__name__}.maps", return_value=game["maps"]),
         mock.patch(f"{__name__}.agents", return_value=game["agents"]),
-        # The one site clips may come from here, so no outside host is named.
         mock.patch(f"{__name__}._CLIP_SITES", ("localhost",)),
     ):
         late = import_code(code)
@@ -1409,7 +1406,6 @@ def _self_check() -> None:
             download, trim = runs
             check(download[-2:] == ["--", "https://localhost/v?id=1"], download)
             check("*65.00-82.00" in download, download)
-            # The cut starts five seconds into that download, at 60% volume.
             check(trim[trim.index("-ss") + 1] == "5.000" and "volume=0.60" in trim, trim)
             check(Path(saved["clip"]["file"]).exists(), saved)
 
@@ -1507,8 +1503,6 @@ def _self_check() -> None:
             except LineupError:
                 continue
             raise AssertionError(wrong)
-    # Empty times are the whole video, measured once, and a whole video
-    # past the limit says how long it runs.
     _LENGTHS["short.mp4"] = 12.5
     _LENGTHS["long.mp4"] = 151.0
     check(_times({"source": "short.mp4", "from": "", "to": None}) == (0.0, 12.5, 100))

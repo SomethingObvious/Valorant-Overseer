@@ -184,8 +184,6 @@ pub fn launch(command: &mut std::process::Command) -> std::io::Result<std::proce
 
 #[cfg(test)]
 mod tests {
-    /// Windows' text size reads as a factor inside the limits its own
-    /// setting allows, and the animation setting reads at all.
     #[test]
     fn windows_settings_read_within_their_limits() {
         let scale = super::text_scale();

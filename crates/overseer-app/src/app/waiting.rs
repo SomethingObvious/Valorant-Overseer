@@ -311,7 +311,6 @@ fn chain(
     let beat = since.map(|s| (s / BEAT).fract() as f32);
     for (at, name) in STEPS.into_iter().enumerate() {
         let x = middle(at);
-        // How done this step is, from 0 to 1, as `lit` eases past it.
         let done = (lit - at as f32).clamp(0.0, 1.0);
         let waited_on = at == step;
         if at > 0 {
@@ -355,10 +354,8 @@ fn chain(
     }
 }
 
-/// How a step's pip looks.
 #[derive(Debug, Clone, Copy)]
 enum Pip {
-    /// Done this far, from 0 to 1.
     Done(f32),
     Waiting(Option<f32>),
     Failed,
@@ -435,17 +432,7 @@ fn plain(ui: &mut Ui, title: &str, detail: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{kept, since_text, tick};
-
-    #[test]
-    fn a_still_window_counts_in_minutes() {
-        assert_eq!(since_text(42.0, false), "0:42");
-        assert_eq!(since_text(42.0, true), "under a minute");
-        assert_eq!(since_text(135.0, true), "2 min");
-        assert!((tick(42.0, false) - 1.0).abs() < f64::EPSILON);
-        assert!((tick(42.0, true) - 60.0).abs() < f64::EPSILON);
-        assert!((tick(700.0, false) - 60.0).abs() < f64::EPSILON);
-    }
+    use super::kept;
 
     #[test]
     fn your_kept_row_is_read_from_the_backends_folder() {

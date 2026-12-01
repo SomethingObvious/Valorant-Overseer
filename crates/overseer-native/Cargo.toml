@@ -32,14 +32,9 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The workspace's lints, copied because a crate can't take them and change
-# some. The differences are `unsafe_code` allowed, `undocumented_unsafe_blocks`
-# denied, and `trivial_casts`, `ref_as_ptr` and `inline_always` allowed for the
-# code the `windows` crate's `#[implement]` macro writes.
+# The workspace lints, copied so a few can differ for the windows crate's macros.
 [lints.rust]
-# Allowed here and nowhere else. Media Foundation, Direct3D and child windows
-# are C APIs, every call to them is `unsafe`, and this crate keeps them behind
-# a safe `Video` so the rest of the workspace can go on forbidding it.
+# Allowed only here, behind a safe Video, since every Media Foundation call is unsafe.
 unsafe_code = "allow"
 
 missing_docs = "deny"
@@ -47,10 +42,7 @@ missing_debug_implementations = "deny"
 unreachable_pub = "deny"
 unused_qualifications = "deny"
 unused_import_braces = "deny"
-# The `windows` crate's `#[implement]` macro, which makes the engine's
-# event callback a COM object, writes a trivial cast, a reference cast to a
-# raw pointer and `#[inline(always)]` into code nobody here can edit. These
-# three are off in this crate for that and nothing else.
+# The #[implement] macro writes these into code nobody here can edit.
 trivial_casts = "allow"
 trivial_numeric_casts = "deny"
 variant_size_differences = "deny"
@@ -67,8 +59,7 @@ let_underscore = { level = "deny", priority = -1 }
 unused = { level = "deny", priority = -1 }
 
 [lints.rustdoc]
-# missing_docs forces docs to exist; these check they are correct. They only
-# fire under rustdoc, so the gate runs `cargo doc` to reach them.
+# These only fire under rustdoc, which is why lint.ps1 runs cargo doc.
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 invalid_codeblock_attributes = "deny"
@@ -87,10 +78,7 @@ pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 
-# clippy::restriction is explicitly not meant to be enabled wholesale: many of
-# its lints contradict each other. These are the individually chosen ones, and
-# they are the ones that stop a scoreboard from taking the app down while
-# somebody is in a match.
+# Restriction lints picked one by one, so a bad scoreboard can't take the app down.
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
@@ -118,50 +106,19 @@ if_then_some_else_none = "deny"
 partial_pub_fields = "deny"
 str_to_string = "deny"
 unnecessary_self_imports = "deny"
-# A semantic backstop for this repository's ban on inline suppressions, which
-# is otherwise a regular expression over file text. These reject #[allow] at
-# the syntax tree, where text cannot hide it.
+# The ban on inline suppressions, enforced on the syntax tree.
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 
-# --- The only relaxations, each with its reason. There are no #[allow]
-# --- attributes anywhere in crates/; a lint that is wrong here is argued for
-# --- in the open, in this file.
+# The only relaxations.
 
-# The one lint pair that contradicts itself. `unreachable_pub` says a `pub` item
-# in a binary crate, which nothing can import, must be `pub(crate)`.
-# `clippy::redundant_pub_crate` says a `pub(crate)` item inside a private module
-# should be `pub`. Every module of a binary is a private module, so the two
-# cannot both be satisfied. `unreachable_pub` is the one that catches a real
-# mistake in a library, so it wins, and this is switched off rather than
-# sprinkling the crate with the attributes this repository forbids.
+# Contradicts unreachable_pub in a binary, and unreachable_pub catches real mistakes.
 redundant_pub_crate = "allow"
 
-# Duplicate versions in other crates' dependencies: `windows-sys` four times
-# over, `windows-targets`, `hashbrown`, `miniz_oxide`, `rustc-hash`,
-# `keyboard-types` and `syn` twice. Each comes from a dependency of egui,
-# winit or the tray crate pinning its own major version, and this workspace
-# depends on none of those versions directly, so nothing here can unify them
-# short of forking those crates. `cargo deny` still refuses an unexpected
-# licence or a known advisory in every one of them, which is the part that
-# matters.
+# The duplicates come pinned by egui, winit and the tray crate, and cargo deny still checks them.
 multiple_crate_versions = "allow"
 
-# The three cast lints, which no code in this workspace can satisfy, because
-# the standard library has no other way to do these conversions.
-#
-# A float to an integer: `as` is the only way. `f32::to_int_unchecked` is the
-# other, and it is `unsafe` and undefined for NaN and out of range values,
-# which a layout can produce. Every pixel turned into a row, a column, a byte
-# or a frame index goes through one, so `cast_possible_truncation` and
-# `cast_sign_loss` fire on each with nothing to replace it.
-#
-# An integer to a float: `From` only exists from the 8 and 16 bit integers,
-# and from `u32` and `i32` to `f64`. Every cast this lint flags here is one of
-# the others, `usize`, `u32`, `i32` or `i64` to `f32`, or `usize` or `i64` to
-# `f64`, so `cast_precision_loss` has no lossless conversion to suggest
-# either. The values are counts, sizes and milliseconds, far below the 2^24
-# where an `f32` stops being exact.
+# The standard library has no other way to do these casts.
 cast_precision_loss = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"

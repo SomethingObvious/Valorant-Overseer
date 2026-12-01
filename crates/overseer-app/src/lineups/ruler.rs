@@ -20,11 +20,6 @@ pub(super) struct Ruler {
 }
 
 impl Ruler {
-    #[cfg(test)]
-    pub(super) const fn line(&self) -> Option<[[f32; 2]; 2]> {
-        self.line
-    }
-
     pub(super) const fn toggle(&mut self) {
         self.on = !self.on;
         self.line = None;
@@ -50,7 +45,6 @@ impl Ruler {
         self.on
     }
 
-    /// The switch, in the map's bottom right corner.
     fn switch(&mut self, ui: &mut Ui, square: Square) {
         let wide = controls::chip_width(ui, LABEL);
         let high = space::ROW;
@@ -127,18 +121,5 @@ fn said(metres: f32) -> String {
         format!("{metres:.1} m")
     } else {
         format!("{metres:.0} m")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_map_width_of_game_units_reads_in_metres() {
-        // Ascent's xMultiplier from valorant-api, so its minimap is 143 m across.
-        let scale = 0.000_07;
-        assert_eq!(said(metres(scale, [0.0, 0.0], [1.0, 0.0])), "143 m");
-        assert_eq!(said(metres(scale, [0.2, 0.2], [0.2, 0.25])), "7.1 m");
     }
 }

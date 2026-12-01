@@ -12,9 +12,7 @@ pub(crate) enum Draw {
     /// DX12 on a real GPU. Asking for every backend starts the Vulkan and
     /// OpenGL drivers too, at 60 MB and six threads, even when DX12 draws.
     Dx12,
-    /// Any of wgpu's backends on a real GPU.
     Gpu,
-    /// OpenGL through glow, for a GPU too old for wgpu.
     OpenGl,
     /// Windows' software renderer, when nothing else opens. Every frame costs
     /// it seconds of processor time, spread over as many cores as it can get.
@@ -80,7 +78,6 @@ fn gpu(
         .ok_or_else(|| "no GPU draws through wgpu".to_owned())
 }
 
-/// Windows' software renderer, and nothing else.
 fn warp(
     adapters: &[wgpu::Adapter],
     surface: Option<&wgpu::Surface<'_>>,

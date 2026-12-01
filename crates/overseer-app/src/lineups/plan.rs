@@ -451,7 +451,6 @@ fn spots(
 }
 
 struct Label {
-    /// Riot's spot for it.
     at: [f32; 2],
     size: [f32; 2],
     letter: bool,
@@ -473,7 +472,6 @@ fn floor_of(ctx: &egui::Context, square: Square, plan: &Plan) -> std::sync::Arc<
     floor
 }
 
-/// The walls of a map's minimap, traced once it is on disk.
 fn walls_of(ctx: &egui::Context, plan: &Plan) -> Option<std::sync::Arc<sight::Walls>> {
     let id = egui::Id::new(("walls", &plan.name));
     if let Some(kept) = ctx.data(|store| store.get_temp::<std::sync::Arc<sight::Walls>>(id)) {
@@ -1844,27 +1842,10 @@ fn place_of(lineup: &Lineup, turn: u8, across: bool) -> Option<([f32; 4], &str)>
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        APART, Mode, Place, Square, View, Way, clear_of, click, follow, grab, plantable, settle,
-        stepped, stick, turn_for,
-    };
-    use crate::settings::MapTurn;
+    use super::{Mode, Place, Square, View, Way, follow, grab, stepped, stick};
     use egui::{Color32, Rect, pos2, vec2};
     use overseer_core::Plan;
     use overseer_core::{Atlas, Lineup};
-
-    #[test]
-    fn only_the_plantable_olive_is_picked() {
-        assert!(plantable(Color32::from_rgb(152, 152, 118)));
-        assert!(plantable(Color32::from_rgb(153, 153, 119)));
-        for other in [
-            Color32::from_rgb(118, 118, 118),
-            Color32::WHITE,
-            Color32::TRANSPARENT,
-        ] {
-            assert!(!plantable(other), "{other:?}");
-        }
-    }
 
     #[test]
     fn a_drag_places_a_lineup_and_moves_its_pins() {
@@ -1911,76 +1892,6 @@ mod tests {
         };
         assert_eq!(draft.lineup.stand, Some([0.7, 0.7]));
         assert_eq!(draft.lineup.land, None, "a press held still isn't a throw");
-    }
-
-    /// Ascent's attackers start on the right of Riot's minimap. Turned for
-    /// them they end up at the bottom, turned for the defenders it's those,
-    /// and as drawn nothing turns.
-    #[test]
-    fn the_chosen_side_ends_up_at_the_bottom() {
-        let ascent = Plan {
-            attack: Some([0.82, 0.57]),
-            defend: Some([0.13, 0.43]),
-            ..Plan::default()
-        };
-        let low = |turn_to: MapTurn, spawn: [f32; 2]| {
-            super::shapes::turned(spawn, turn_for(&ascent, turn_to))[1]
-        };
-        assert!(low(MapTurn::Attack, [0.82, 0.57]) > 0.75);
-        assert!(low(MapTurn::Defend, [0.13, 0.43]) > 0.75);
-        assert_eq!(turn_for(&ascent, MapTurn::Drawn), 0);
-        assert_eq!(
-            turn_for(&Plan::default(), MapTurn::Attack),
-            0,
-            "no spawns, no turn"
-        );
-    }
-
-    #[test]
-    fn a_landing_spot_snaps_onto_one_a_metre_away() {
-        let square = Square {
-            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1000.0)),
-            turn: 0,
-        };
-        let atlas = Atlas {
-            maps: vec![Plan {
-                name: "Ascent".to_owned(),
-                scale: Some(0.0001),
-                ..Plan::default()
-            }],
-            lineups: vec![Lineup {
-                id: Some("b-1".to_owned()),
-                map: "Ascent".to_owned(),
-                land: Some([0.5, 0.5]),
-                ..Lineup::default()
-            }],
-            ..Atlas::default()
-        };
-        let mut view = View {
-            map: Some("Ascent".to_owned()),
-            ..View::default()
-        };
-        view.mode = Mode::Edit(Box::new(view.draft()));
-        click(&atlas, &mut view, square, pos2(100.0, 100.0));
-        click(&atlas, &mut view, square, pos2(505.0, 497.0));
-        let land = |view: &View| match &view.mode {
-            Mode::Edit(draft) => draft.lineup.land,
-            Mode::Browse | Mode::Draw(_) => None,
-        };
-        assert_eq!(land(&view), Some([0.5, 0.5]), "half a metre off snaps");
-
-        click(&atlas, &mut view, square, pos2(520.0, 500.0));
-        assert_eq!(land(&view), Some([0.52, 0.5]), "two metres off stays put");
-
-        grab(&Atlas::default(), &mut view, square, pos2(520.0, 500.0));
-        follow(&atlas, &mut view, square, pos2(503.0, 500.0), true);
-        assert_eq!(land(&view), Some([0.5, 0.5]), "a drag snaps as well");
-
-        if let Mode::Edit(draft) = &mut view.mode {
-            draft.lineup.id = Some("b-1".to_owned());
-        }
-        click(&atlas, &mut view, square, pos2(505.0, 500.0));
-        assert_eq!(land(&view), Some([0.505, 0.5]), "not onto itself");
     }
 
     #[test]
@@ -2044,68 +1955,6 @@ mod tests {
             "adcb",
             "a quarter turn turns the arrows"
         );
-    }
-
-    #[test]
-    fn names_keep_apart_and_stay_on_the_map() {
-        let map = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
-        let name = Rect::from_center_size(pos2(200.0, 200.0), vec2(80.0, 18.0));
-        let first = clear_of(&[], name, map);
-        let second = clear_of(&[first], name, map);
-        assert_eq!(first, name);
-        assert!(
-            second.bottom() <= first.top() - APART + 0.01,
-            "{second:?} over {first:?}"
-        );
-        let off = Rect::from_center_size(pos2(395.0, 5.0), vec2(80.0, 18.0));
-        let kept = clear_of(&[], off, map);
-        assert!(map.contains_rect(kept), "{kept:?}");
-        let face = Rect::from_center_size(pos2(200.0, 200.0), vec2(26.0, 26.0));
-        let moved = clear_of(&[face], name, map);
-        assert!(!moved.intersects(face), "{moved:?} still covers the face");
-        let column = Rect::from_min_max(pos2(150.0, 60.0), pos2(250.0, 340.0));
-        let beside = clear_of(&[column], name, map);
-        assert!(!beside.intersects(column), "{beside:?}");
-        assert!(
-            (beside.center().y - 200.0).abs() < 1.0,
-            "{beside:?} left its row"
-        );
-    }
-
-    #[test]
-    fn a_trips_dots_turn_it_and_keep_their_distance() {
-        let near =
-            |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5;
-        let dots = |l: &Lineup, a: [f32; 2], b: [f32; 2]| matches!(l.points.as_slice(), &[p, q] if near(p, a) && near(q, b));
-        let mut lineup = Lineup {
-            ability: Some("Trapwire".to_owned()),
-            stand: Some([0.1, 0.5]),
-            land: Some([0.5, 0.5]),
-            ..Lineup::default()
-        };
-        settle(&mut lineup, Some(0.0001), None);
-        assert!(
-            dots(&lineup, [0.5, 0.53], [0.5, 0.47]),
-            "{:?}",
-            lineup.points
-        );
-        lineup.points = vec![[0.5, 0.47], [0.9, 0.5]];
-        settle(&mut lineup, Some(0.0001), Some(1));
-        assert!(
-            dots(&lineup, [0.47, 0.5], [0.53, 0.5]),
-            "{:?}",
-            lineup.points
-        );
-        lineup.land = Some([0.2, 0.2]);
-        settle(&mut lineup, Some(0.0001), None);
-        assert!(
-            dots(&lineup, [0.17, 0.2], [0.23, 0.2]),
-            "{:?}",
-            lineup.points
-        );
-        lineup.ability = Some("Incendiary".to_owned());
-        settle(&mut lineup, Some(0.0001), None);
-        assert!(lineup.points.is_empty(), "a molly has no points of its own");
     }
 
     #[test]

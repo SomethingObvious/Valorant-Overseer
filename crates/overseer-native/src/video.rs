@@ -175,7 +175,6 @@ impl Clip {
         }
     }
 
-    /// How loud, from 0 for silent to 1 for as recorded.
     pub(crate) fn set_volume(&self, share: f64) {
         let share = share.clamp(0.0, 1.0);
         // SAFETY: as in `play`.

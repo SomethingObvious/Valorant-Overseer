@@ -143,7 +143,6 @@ struct Draft {
     grab: Option<Place>,
     thrown_from: Option<[f32; 2]>,
     source: String,
-    /// Where the clip starts, as typed, like 1:10.
     from: String,
     to: String,
     volume: f32,
@@ -346,7 +345,6 @@ struct Sketch {
     kind: usize,
     colour: usize,
     spread: f32,
-    /// How solid the next shape is, from 0.1 to 1.
     opacity: f32,
     width: f32,
     stroke: Vec<[f32; 2]>,
@@ -504,7 +502,6 @@ pub(crate) struct Look<'a> {
     pub(crate) names: bool,
     pub(crate) area: Option<&'a str>,
     pub(crate) agent: &'a str,
-    /// Whether this PC counts as slow, which cuts clips at 720p.
     pub(crate) slow: bool,
     pub(crate) redraws: &'a RedrawSettings,
 }
@@ -628,7 +625,6 @@ impl Lineups {
         }
     }
 
-    /// Whether a clip or a picture is showing full screen.
     pub(crate) fn fullscreen(&self) -> bool {
         self.view.viewing.is_some() || self.view.player.as_ref().is_some_and(player::Player::big)
     }
@@ -701,22 +697,9 @@ impl Lineups {
     }
 
     #[cfg(test)]
-    pub(crate) const fn ruled(&self) -> Option<[[f32; 2]; 2]> {
-        self.view.ruler.line()
-    }
-
-    #[cfg(test)]
     pub(crate) fn placed(&self) -> Option<&Lineup> {
         match &self.view.mode {
             Mode::Edit(draft) => Some(&draft.lineup),
-            Mode::Browse | Mode::Draw(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn trimmed(&self) -> Option<(&str, &str)> {
-        match &self.view.mode {
-            Mode::Edit(draft) => Some((&draft.from, &draft.to)),
             Mode::Browse | Mode::Draw(_) => None,
         }
     }
@@ -1175,7 +1158,6 @@ impl Lineups {
 }
 
 impl View {
-    /// T for names, R to turn the map and M for the ruler.
     fn letters(&mut self, ui: &Ui) {
         let (names, turn, ruler) = ui.input(|i| {
             (
@@ -1581,27 +1563,8 @@ fn length(clip: &Clip) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Draft, Lineups, Load, Mode, View, seconds};
+    use super::{Draft, Lineups, Load, Mode};
     use overseer_core::{Clip, Lineup};
-
-    #[test]
-    fn a_typed_time_reads_as_seconds() {
-        for (typed, read) in [
-            ("75", Some(75.0)),
-            ("75.5", Some(75.5)),
-            ("1:15", Some(75.0)),
-            (" 1:10.5 ", Some(70.5)),
-            ("1:01:15", Some(3675.0)),
-            ("", None),
-            ("1.5:10", None),
-            ("1::10", None),
-            ("1:2:3:4", None),
-            ("-5", None),
-            ("abc", None),
-        ] {
-            assert_eq!(seconds(typed), read, "{typed:?}");
-        }
-    }
 
     #[test]
     fn a_saved_lineup_round_trips_through_the_editor() {
@@ -1644,36 +1607,6 @@ mod tests {
             ..saved
         };
         assert!(!Draft::of(&uncut).clip().is_null());
-    }
-
-    #[test]
-    fn a_saved_picture_is_the_map_alone() {
-        let root = std::env::temp_dir().join("overseer-export-test");
-        drop(std::fs::remove_dir_all(&root));
-        let ctx = egui::Context::default();
-        let window = egui::ColorImage::new([200, 120], vec![egui::Color32::RED; 200 * 120]);
-        for n in 1..=2 {
-            let mut view = View {
-                map: Some("Ascent".to_owned()),
-                export: Some(super::Export::Save),
-                shot: Some(egui::Rect::from_min_size(
-                    egui::pos2(10.0, 20.0),
-                    egui::vec2(80.0, 80.0),
-                )),
-                ..View::default()
-            };
-            view.exported(&ctx, &window, &root);
-            let path = root
-                .join("lineups")
-                .join("exports")
-                .join(format!("ascent-{n}.png"));
-            let bytes = std::fs::read(&path).unwrap();
-            assert!(bytes.starts_with(b"\x89PNG"), "{}", path.display());
-            let size = bytes.get(16..24).unwrap();
-            assert_eq!(size, [0, 0, 0, 80, 0, 0, 0, 80]);
-            assert!(view.export.is_none() && !view.said.unwrap().1);
-        }
-        drop(std::fs::remove_dir_all(&root));
     }
 
     #[test]

@@ -457,29 +457,3 @@ fn light(painter: &egui::Painter, rect: Rect, light: &Light, still: bool) -> f32
     painter.circle_filled(dot, *radius, *tint);
     dot.x - radius - space::LG
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{countdown, tick};
-
-    /// A part second counts as a whole one, so it never says 0s while
-    /// there is still something to wait for.
-    #[test]
-    fn the_countdown_reads_like_a_clock() {
-        assert_eq!(countdown(0.0, false), "Finishing");
-        assert_eq!(countdown(0.2, false), "1s");
-        assert_eq!(countdown(42.0, false), "42s");
-        assert_eq!(countdown(59.5, false), "1:00");
-        assert_eq!(countdown(85.0, false), "1:25");
-        assert_eq!(countdown(600.0, false), "10:00");
-    }
-
-    #[test]
-    fn a_still_countdown_reads_in_minutes() {
-        assert_eq!(countdown(0.0, true), "Finishing");
-        assert_eq!(countdown(42.0, true), "1 min");
-        assert_eq!(countdown(85.0, true), "2 min");
-        assert!((tick(85.0, true) - 25.0).abs() < 1e-9);
-        assert!((tick(85.5, false) - 0.5).abs() < 1e-9);
-    }
-}

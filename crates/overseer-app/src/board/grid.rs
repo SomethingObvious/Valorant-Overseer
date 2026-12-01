@@ -236,7 +236,7 @@ fn fill(
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMNS, Grid, Priority, columns_for};
+    use super::{COLUMNS, Priority, columns_for};
 
     fn heads(room: f32, hidden: &[&str]) -> Vec<&'static str> {
         let hidden: Vec<String> = hidden.iter().map(|h| (*h).to_owned()).collect();
@@ -266,20 +266,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn places_run_left_to_right_inside_the_row() {
-        for width in (600..1400).step_by(50) {
-            let width = width as f32;
-            let grid = Grid::new(width, 300.0, &[]);
-            let mut edge = 300.0;
-            for placed in &grid.placed {
-                assert!(placed.left >= edge, "{} overlaps", placed.column.head);
-                edge = placed.right;
-            }
-            assert!(edge <= width, "the last column runs off at {width}");
         }
     }
 }

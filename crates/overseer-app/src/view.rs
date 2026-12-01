@@ -23,7 +23,6 @@ use overseer_ui::{Face, caps_at, caps_text, caps_width, colour, size, space};
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Trouble<'a> {
     pub(crate) hotkey: Option<&'a str>,
-    /// Why there is no icon beside the clock.
     pub(crate) tray: Option<&'a str>,
 }
 
@@ -209,7 +208,6 @@ fn offline_chat(ui: &mut Ui, offline: &mut Offline, still: bool) {
     }
 }
 
-/// Whether your Discord profile shows your match. True when it changed.
 fn discord(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
     section(
         ui,
@@ -300,7 +298,6 @@ fn data(ui: &mut Ui, root: &std::path::Path) {
     );
 }
 
-/// Set for a frame when the second click on Clear Who You've Met lands.
 pub(crate) const CLEAR_MET: &str = "clear-met";
 
 const MARKS: [(&str, &str); 13] = [

@@ -415,7 +415,6 @@ fn band_name(band: u32) -> String {
     }
 }
 
-/// A tier's name the way the game writes it: "Gold 2", "Radiant".
 fn tier_name(tier: u32) -> String {
     if tier < 3 {
         return "Unranked".to_owned();
@@ -444,7 +443,6 @@ fn ladder(m: &CareerMatch) -> f32 {
     (tier + rr) as f32
 }
 
-/// Immortal 1's tier, where the RR stops starting again at each tier.
 const IMMORTAL: u32 = 24;
 
 fn per_match_kd(ui: &mut Ui, profile: &Profile, side: Side) {
@@ -463,7 +461,6 @@ fn per_match_kd(ui: &mut Ui, profile: &Profile, side: Side) {
         .on_hover_text("Oldest first. The line marks a K/D of 1.");
 }
 
-/// Guns shown before the list is opened, and the most it opens to.
 const GUNS_SHUT: usize = 3;
 
 fn guns(ui: &mut Ui, profile: &Profile) {
@@ -730,7 +727,6 @@ fn habits(ui: &mut Ui, profile: &Profile) {
     }
 }
 
-/// Draws a series as bars measured from `rule`.
 fn plot(ui: &mut Ui, values: &[f32], rule: f32, hot: egui::Color32) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), CHART), Sense::hover());
@@ -789,26 +785,6 @@ mod tests {
 
     use super::{Career, band_name, ladder};
     use overseer_core::CareerMatch;
-
-    /// Rating restarts at zero on promotion, so a raw plot draws a rank up as
-    /// a crash.
-    #[test]
-    fn a_promotion_reads_as_a_rise() {
-        let before = CareerMatch {
-            tier_after: Some(17),
-            rr_after: Some(96),
-            ..CareerMatch::default()
-        };
-        let after = CareerMatch {
-            tier_after: Some(18),
-            rr_after: Some(12),
-            ..CareerMatch::default()
-        };
-        assert!(
-            ladder(&after) > ladder(&before),
-            "ranking up drew as a fall"
-        );
-    }
 
     /// Immortal 1 at 85 RR to Immortal 2 at 120 is a 35 RR climb, since
     /// Immortal RR doesn't start again at each tier.

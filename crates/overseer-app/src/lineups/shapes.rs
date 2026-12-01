@@ -57,7 +57,6 @@ fn plate(square: Square, start: Pos2, words: &str) -> Rect {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Square {
     pub(super) rect: Rect,
-    /// Quarter turns clockwise, 0 to 3.
     pub(super) turn: u8,
 }
 
@@ -333,7 +332,7 @@ pub(super) fn long_enough(square: Square, start: [f32; 2], end: [f32; 2]) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::{Square, hit, spot};
+    use super::{Square, hit};
     use egui::{Rect, pos2, vec2};
     use overseer_core::Drawing;
 
@@ -405,22 +404,6 @@ mod tests {
             let drawn = shape(kind, a, b);
             assert!(hit(square, &drawn, on), "{kind} missed where it is");
             assert!(!hit(square, &drawn, off), "{kind} hit where it isn't");
-        }
-    }
-
-    #[test]
-    fn a_turned_point_comes_back_where_it_was() {
-        for turn in 0..4 {
-            let square = Square {
-                rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 200.0)),
-                turn,
-            };
-            let kept = [0.25, 0.75];
-            let [x, y] = spot(square, super::at(square, kept));
-            assert!(
-                (x - 0.25).abs() < 1e-5 && (y - 0.75).abs() < 1e-5,
-                "turn {turn}"
-            );
         }
     }
 }

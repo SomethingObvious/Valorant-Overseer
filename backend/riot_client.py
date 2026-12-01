@@ -64,7 +64,6 @@ _RETRY = Retry(
 # a token lasts about an hour.
 _TOKENS: dict[tuple[str, str], tuple[dict[str, Any], str, float]] = {}
 _TOKEN_SECS = 300.0
-# The two TLS contexts every session shares, by whether they verify.
 _TLS: dict[bool, ssl.SSLContext] = {}
 _TLS_LOCK = threading.Lock()
 
@@ -273,7 +272,6 @@ def _budget_room(now: float, *, background: bool, urgent: bool = False) -> float
     if over < 0:
         return 0.0
     if len(_SENT) >= limit and now - _BUDGET_SEEN["counted_at"] >= window:
-        # A minute held at the limit with no lockout says it may be low.
         _BUDGET_SEEN["counted_at"] = now
         _BUDGET_SEEN["clean"] += 1
         need = 1 if limit < _BUDGET_START else _BUDGET_CLEAN
@@ -285,8 +283,6 @@ def _budget_room(now: float, *, background: bool, urgent: bool = False) -> float
 
 
 def _budget_take(*, background: bool, urgent: bool = False) -> float:
-    # Takes a lookup's place in the minute and returns 0, or says how long
-    # until there is one.
     with _RIOT_RATE_LOCK:
         now = time.monotonic()
         wait = _budget_room(now, background=background, urgent=urgent)
@@ -402,7 +398,6 @@ class GameNotStartedError(Exception):
     """VALORANT hasn't got far enough into starting to say which region it plays in."""
 
 
-# What every call that Riot turned away, or never sent, answers with.
 _THROTTLED = {"errorCode": "RATE_LIMITED", "status": 429}
 
 
@@ -675,7 +670,6 @@ def chat_presences(auth: LocalAuth) -> list[dict[str, Any]]:
 
 def _iso_to_epoch(s: str | None) -> float | None:
     try:
-        # 3.11+ fromisoformat parses the trailing Z itself.
         dt = datetime.fromisoformat(s or "")
         return dt.timestamp() if dt.year >= 2000 else None
     except (ValueError, TypeError, OverflowError, OSError):
@@ -845,9 +839,6 @@ def _self_check() -> None:
         check(_budget_take(background=False, urgent=True) == 0)
         _BUDGET_SEEN["urgent"] = 0
         _SENT.clear()
-        # A lockout after 18 of 20 lowers the limit to 16 and keeps it, one
-        # after 12 of 20 lowers it by 8 at most, and one after only 5 of 30
-        # leaves it, as the game spent that minute.
         _SENT.extend([now] * 18)
         _budget_lockout(60.0)
         _budget_lockout(60.0)
@@ -868,8 +859,6 @@ def _self_check() -> None:
         _BUDGET_SEEN["locked_at"] = 0.0
         _budget_lockout(60.0)
         check(_BUDGET["limit"] == 22, "the game's minute cut the limit")
-        # Under where it started, a minute held at it without a lockout
-        # raises it by one. Above, it takes ten.
         _SENT.clear()
         _SENT.extend([now] * 22)
         _BUDGET_SEEN.update(clean=0, counted_at=0.0)
@@ -890,8 +879,6 @@ def _self_check() -> None:
         check(89 < budget_eta(20) < 92, budget_eta(20))
         keep_for_first_reads(5)
         _SENT.clear()
-    # The region is read from the log's own lines, and a line that would point
-    # the account's tokens at another host names no server at all.
     with tempfile.TemporaryDirectory() as tmp:
         log, lockfile = Path(tmp) / "ShooterGame.log", Path(tmp) / "lockfile"
         lockfile.write_text("Riot Client:1:2:pw:https", encoding="utf-8")
@@ -922,17 +909,13 @@ def _self_check() -> None:
                 encoding="utf8",
             )
             check(LocalAuth().glz_url == "https://glz-ap-1.ap.a.pvp.net", "a stale region")
-            # A lockfile caught half written is a client still starting.
             lockfile.write_text("Riot Client:1", encoding="utf-8")
             check(not_ready(LocalAuth), "half a lockfile was read as a whole one")
     check(auth.pd_url == "https://pd.eu.a.pvp.net", auth.pd_url)
     check(auth.glz_url == "https://glz-eu-1.eu.a.pvp.net", auth.glz_url)
-    # The client on this PC is asked directly, whatever proxy Windows has set.
     with mock.patch(f"{__name__}._session") as session:
         auth.local_get("/x")
         check(session.return_value.get.call_args.kwargs.get("proxies") == _DIRECT)
-        # A lockfile left by a client that is gone reads as no client, both
-        # for the tokens and for everything asked after them.
         session.return_value.get.side_effect = requests.ConnectionError("refused")
         check(not_ready(auth.headers), "a client that is gone read as a failure")
         check(not_ready(lambda: auth.local_get("/x")), "and so did what was asked after")
@@ -950,8 +933,6 @@ def _self_check() -> None:
         bundled = Path(requests.certs.where()).read_text(encoding="utf-8")
         trusted = made.read_text(encoding="utf-8") if made.name == "roots.pem" else ""
         check(trusted.startswith(bundled) and len(trusted) > len(bundled), made)
-    # A 429 from the match server holds its calls back for as long as it asks,
-    # answered throttled without being sent, and holds nothing else.
     auth.kept_headers = {"Authorization": "Bearer t"}
     busy = mock.Mock(status_code=429, headers={"Retry-After": "30"})
     with mock.patch(f"{__name__}._session") as session:
@@ -963,13 +944,10 @@ def _self_check() -> None:
     for said, held in (("inf", 300.0), ("99999", 300.0), ("nan", 0.0), ("soon", 0.0)):
         check(_retry_after(mock.Mock(headers={"Retry-After": said})) == held, said)
     _HOLD_UNTIL["glz"] = 0.0
-    # A failed resolve is tried again on Riot's hosts, never on the client's own.
     riot = _session().get_adapter("https://pd.na.a.pvp.net/")
     local = _session().get_adapter("https://127.0.0.1:1234/")
     check(isinstance(riot, _OneContext) and riot.max_retries.connect == 2, riot)
     check(isinstance(local, _OneContext) and not local.max_retries.total, local)
-    # Riot's servers are verified by name against one set of roots, shared by
-    # every thread, and only the client on this PC goes unverified.
     check(riot.context.verify_mode == ssl.CERT_REQUIRED and riot.context.check_hostname)
     check(riot.poolmanager.connection_pool_kw["ssl_context"] is riot.context)
     check(local.context.verify_mode == ssl.CERT_NONE and local.context is not riot.context)
@@ -978,7 +956,6 @@ def _self_check() -> None:
     asked.start()
     asked.join()
     check(others[0] is not riot and others[0].context is riot.context, "one context per thread")
-    # A 429 must reach pd_get rather than end as urllib3's RetryError.
     check(not riot.max_retries.is_retry("GET", 429, has_retry_after=True), riot.max_retries)
     print(
         "riot_client self-check OK (a minute's budget, first reads ahead, learned limit, "

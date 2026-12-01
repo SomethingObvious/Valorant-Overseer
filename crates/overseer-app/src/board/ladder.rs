@@ -275,7 +275,6 @@ fn stand_in(painter: &egui::Painter, player: &Player, rect: Rect) {
     paint::figure(painter, player, rect, 1.0);
 }
 
-/// Dark type or cream, whichever stands further from the plate.
 fn ink_on(fill: Color32) -> Color32 {
     let plate = luminance(fill) + 0.05;
     let dark = luminance(colour::VOID) + 0.05;
@@ -287,7 +286,6 @@ fn ink_on(fill: Color32) -> Color32 {
     }
 }
 
-/// Relative luminance, the one WCAG measures contrast with.
 fn luminance(colour: Color32) -> f32 {
     let linear = egui::Rgba::from(colour);
     0.0722f32.mul_add(
@@ -296,7 +294,6 @@ fn luminance(colour: Color32) -> f32 {
     )
 }
 
-/// The plate a rank's name sits on, at the left of its band.
 fn plate(tier: u32) -> Color32 {
     shape::blend(rank(Some(tier)), colour::BG, 0.52)
 }

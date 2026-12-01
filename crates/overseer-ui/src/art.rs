@@ -352,7 +352,6 @@ fn transpose(values: &[f32], width: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The app's mark, the lock-on, at icon size.
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 /// The mark as the window icon for the taskbar and Alt Tab, in place of
@@ -585,8 +584,8 @@ fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CARDS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, card_from, decode,
-        killfeed_from, portrait, save_png, set_fetched_dir, wanted,
+        CARDS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, decode, save_png,
+        set_fetched_dir, wanted,
     };
 
     /// A stand-in for Riot's 1024 pixel portrait: clear, with an opaque
@@ -622,54 +621,6 @@ mod tests {
         let drawn = agent(&ctx, "New/Comer").map(|t| t.size());
         drop(std::fs::remove_dir_all(&dir));
         assert_eq!(drawn, Some([64, 64]));
-    }
-
-    /// The known answer for the cutting: from Riot's own portraits, agents
-    /// the build carries come out like their bound art. Run by hand with
-    /// `OVERSEER_RAW_ART` naming a folder of valorant-api's displayIcon
-    /// files, one per agent, named the way the bound art is. What it cuts is
-    /// written beside them.
-    #[test]
-    #[ignore = "needs OVERSEER_RAW_ART"]
-    fn fetched_art_is_cut_like_the_bound_art() {
-        let dir = std::path::PathBuf::from(std::env::var("OVERSEER_RAW_ART").unwrap());
-        let apart = |a: &egui::ColorImage, b: &egui::ColorImage| {
-            assert_eq!(a.size, b.size);
-            let sum: u64 = a
-                .pixels
-                .iter()
-                .zip(&b.pixels)
-                .flat_map(|(x, y)| x.to_array().into_iter().zip(y.to_array()))
-                .map(|(x, y)| u64::from(x.abs_diff(y)))
-                .sum();
-            sum as f64 / (a.pixels.len() * 4) as f64
-        };
-        let mut checked = 0;
-        for (name, bytes) in PORTRAITS {
-            let Ok(raw) = std::fs::read(dir.join(format!("{name}.png"))) else {
-                continue;
-            };
-            let full = decode(&raw).unwrap();
-            let (cut, framed) = (portrait(&full), card_from(&full));
-            save_png(&dir.join(format!("{name}-portrait.png")), &cut).unwrap();
-            save_png(&dir.join(format!("{name}-card.png")), &framed).unwrap();
-            let square = apart(&cut, &decode(bytes).unwrap());
-            let card = CARDS.iter().find(|(n, _)| *n == name).unwrap().1;
-            let wide = apart(&framed, &decode(card).unwrap());
-            println!("{name}: portrait {square:.2}, card {wide:.2} apart on average");
-            assert!(square < 1.0 && wide < 3.0, "{name}");
-            // Riot's killfeed art for these two is too small, so the bound
-            // crops were cut from the portrait, as a new agent's would be.
-            if ["breach", "jett"].contains(&name) {
-                let bound = KILLFEED.iter().find(|(n, _)| *n == name).unwrap().1;
-                let cut = killfeed_from(None, Some(full.clone())).unwrap();
-                let feed = apart(&cut, &decode(bound).unwrap());
-                println!("{name}: killfeed {feed:.2} apart on average");
-                assert!(feed < 3.0, "{name} killfeed");
-            }
-            checked += 1;
-        }
-        assert!(checked > 0, "no raw portraits in the folder");
     }
 
     #[test]

@@ -278,21 +278,6 @@ def _self_check() -> None:
     check(rounds_played({"teams": [{"roundsWon": 13}, {"roundsWon": 11}]}) == 24)
     check(rounds_played({}) == 1)
 
-    # Two rounds, worked out by hand, covering every branch of round_stats:
-    # an opening duel, an assist, a survivor, a trade inside the window and a
-    # multikill.
-    #
-    #   round 1: A kills B at 5.0s, C assists.
-    #     A  kill                         KAST, first blood
-    #     B  died, untraded               no KAST, first death
-    #     C  assist                       KAST
-    #     D  survived                     KAST
-    #   round 2: B kills A at 2.0s, C kills B at 3.0s, C kills D at 4.0s.
-    #     (C is listed before B, so only the times put B's kill first)
-    #     A  traded, B died 1.0s later    KAST
-    #     B  kill                         KAST, first blood
-    #     C  two kills                    KAST, one 2k
-    #     D  died, C never died           no KAST
     match = {
         "roundResults": [
             {
@@ -378,14 +363,9 @@ def _self_check() -> None:
     check(habits["matches"] == 1 and habits["rounds"] == 2, habits)
     check(habits["firstBloods"] == 1 and habits["firstDeaths"] == 1, habits)
 
-    # A's plant held. D defused and still lost the round, which is worth
-    # telling apart from a defuse that won it.
     check(stats["A"]["plantsWon"] == 1, stats["A"])
     check(stats["D"]["defusesWon"] == 0, stats["D"])
 
-    # Clutches. In round 2 C is left alone against B and D and wins it. D is
-    # last alive in both rounds and loses both, which is not a clutch and is
-    # worth counting separately rather than not at all.
     check(stats["C"]["clutches"] == 1, stats["C"])
     check(stats["C"]["clutchesLost"] == 0, stats["C"])
     check(stats["D"]["clutches"] == 0, stats["D"])
@@ -400,7 +380,6 @@ def _self_check() -> None:
 
     check(stats["D"]["kastPct"] == 50, f"D survived round 1 only: {stats['D']}")
 
-    # A match Riot returned nothing useful for must not throw.
     check(round_stats({}, 0) == {})
     check(round_stats({"roundResults": [{}]}, 1) == {})
     empty = round_stats({"roundResults": [{"playerStats": [{"subject": "X"}]}]}, 1)

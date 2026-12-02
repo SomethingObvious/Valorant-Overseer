@@ -337,7 +337,7 @@ pub(crate) struct LineupSettings {
     pub(crate) clip_loop: bool,
     pub(crate) clip_size: f32,
     pub(crate) map_turn: MapTurn,
-    pub(crate) lineup_names: bool,
+    pub(crate) names_on_map: bool,
     pub(crate) area_colour: Option<String>,
     pub(crate) default_agent: String,
     #[serde(flatten)]
@@ -369,7 +369,7 @@ impl Default for LineupSettings {
             clip_loop: true,
             clip_size: 0.63,
             map_turn: MapTurn::Attack,
-            lineup_names: false,
+            names_on_map: true,
             area_colour: None,
             default_agent: "Brimstone".to_owned(),
             redraws: RedrawSettings::default(),
@@ -551,10 +551,10 @@ mod tests {
     #[test]
     fn grouped_settings_keep_their_names_in_the_file() {
         let read: Settings = serde_json::from_str(
-            r#"{ "overlay": true, "corner": "top-left", "clip_speed": 2.0, "lineup_names": true }"#,
+            r#"{ "overlay": true, "corner": "top-left", "clip_speed": 2.0, "names_on_map": false }"#,
         )
         .unwrap();
-        assert!(read.lineups.lineup_names);
+        assert!(!read.lineups.names_on_map);
         assert!(read.overlay.auto);
         assert_eq!(read.overlay.corner, crate::overlay::Corner::TopLeft);
         assert!((read.lineups.clip_speed - 2.0).abs() < f32::EPSILON);

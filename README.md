@@ -48,17 +48,12 @@ locked, and on the round after it depends on who won the pistol. Rest on the
 chip for the rounds behind it and the next most likely gun.
 
 Rest the pointer on a player and the panel beside the board opens on their
-card, their rank with its RR, their form, the agents they main and who they
-play with most. Reads sum up their habits from recent matches, and an account
-that looks like a smurf is flagged Worth a Look with the reasons beside it.
-Further down, their recent games give a rating line, their K/D per match and
-their kills by weapon, each with its headshot rate. Abilities count together
-per agent, with Chamber's Headhunter and Tour De Force kept apart, and Top
-Weapons opens the list to ten. If you've met them before in Competitive,
-Unrated, Swiftplay or Premier, it counts how those games went and shows the
-last one: when, the mode and map, which side they were on, their score and
-who won. Notes and tags you leave on a player come back the next time you
-meet them.
+card, with their rank, their form, the agents they main and who they play with
+most. An account that looks like a smurf is flagged Worth a Look with the
+reasons beside it. Further down are their K/D per match and their kills by
+weapon. If you have met them before, the panel counts how those games went and
+shows the last one. Notes and tags you leave on a player come back the next
+time you meet them.
 
 Under their stats, Tendencies sets the player's recent games against other
 players on the same agent in the same rank band. It names their pace, like

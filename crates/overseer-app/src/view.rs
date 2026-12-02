@@ -89,6 +89,7 @@ pub(crate) fn settings(
             changed |= effort(ui, settings, quality, why);
             changed |= updates(ui, settings, still);
             data(ui, root);
+            uninstall(ui, root);
             ui.add_space(space::XXL);
         });
     changed
@@ -266,36 +267,86 @@ fn data(ui: &mut Ui, root: &std::path::Path) {
          Match History has your past games and who you met in them. Close Overseer before \
          changing a file, or it may write over the change when it saves.",
     );
-    let armed_at = egui::Id::new("clear-met-armed");
-    let now = ui.input(|i| i.time);
-    let armed = ui
-        .data(|d| d.get_temp::<f64>(armed_at))
-        .is_some_and(|at| now - at < ARMED);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(space::XL);
-        let label = if armed {
-            "Click Again to Clear"
-        } else {
-            "Clear Who You've Met"
-        };
-        if controls::button(ui, label, controls::Tone::Danger, true).clicked() {
-            ui.data_mut(|d| {
-                if armed {
-                    d.remove::<f64>(armed_at);
-                    d.insert_temp(egui::Id::new(CLEAR_MET), true);
-                } else {
-                    d.insert_temp(armed_at, now);
-                }
-            });
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(ARMED));
-        }
-    });
+    if twice(
+        ui,
+        "clear-met-armed",
+        "Clear Who You've Met",
+        "Click Again to Clear",
+    ) {
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(CLEAR_MET), true));
+    }
     note(
         ui,
         "Overseer keeps everyone you've played with or against, with how your games went and \
          the last one you shared, up to 50 MB. Past that, whoever you saw longest ago goes first.",
     );
+}
+
+fn uninstall(ui: &mut Ui, root: &std::path::Path) {
+    section(ui, "Uninstall", "Take Overseer off this PC.");
+    if root.join(".git").exists() {
+        note(
+            ui,
+            "This is a copy of the source, so there's nothing to uninstall.",
+        );
+        return;
+    }
+    if twice(
+        ui,
+        "uninstall-armed",
+        "Uninstall Overseer",
+        "Click Again to Uninstall",
+    ) {
+        let windows = std::env::var_os("SystemRoot")
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\Windows"),
+                std::path::PathBuf::from,
+            )
+            .join("System32");
+        // Through start, so the uninstaller's parent is cmd and not this
+        // window: it spares its parent, which would keep overseer.exe locked.
+        let started = overseer_native::launch(
+            std::process::Command::new(windows.join("cmd.exe"))
+                .args(["/d", "/c", "start", "Uninstall Valorant Overseer"])
+                .arg(windows.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(root.join("scripts").join("uninstall.ps1")),
+        );
+        if started.is_ok() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+    note(
+        ui,
+        "Opens the uninstaller in its own window and closes Overseer. It asks whether to delete \
+         your notes, lineups and match history too, and keeps them unless you say yes.",
+    );
+}
+
+fn twice(ui: &mut Ui, id: &str, label: &str, again: &str) -> bool {
+    let armed_at = egui::Id::new(id);
+    let now = ui.input(|i| i.time);
+    let armed = ui
+        .data(|d| d.get_temp::<f64>(armed_at))
+        .is_some_and(|at| now - at < ARMED);
+    let mut confirmed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(space::XL);
+        let label = if armed { again } else { label };
+        if controls::button(ui, label, controls::Tone::Danger, true).clicked() {
+            ui.data_mut(|d| {
+                if armed {
+                    d.remove::<f64>(armed_at);
+                } else {
+                    d.insert_temp(armed_at, now);
+                }
+            });
+            confirmed = armed;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(ARMED));
+        }
+    });
+    confirmed
 }
 
 pub(crate) const CLEAR_MET: &str = "clear-met";
@@ -1077,7 +1128,14 @@ const SECTIONS: [(&str, &[&str]); 4] = [
     ("Lineups", &["Lineup Clips", "Lineup Maps"]),
     (
         "App",
-        &["System Tray", "Your PC", "Graphics", "Updates", "Your Data"],
+        &[
+            "System Tray",
+            "Your PC",
+            "Graphics",
+            "Updates",
+            "Your Data",
+            "Uninstall",
+        ],
     ),
 ];
 

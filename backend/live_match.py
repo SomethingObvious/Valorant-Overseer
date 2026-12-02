@@ -581,6 +581,9 @@ def _gun_of(finish: dict[str, Any], agent: str) -> str | None:
     if not item:
         return None
     if finish.get("damageType") == "Ability":
+        # Blade Storm's knives are aimed and can headshot, so they get a row like a gun.
+        if agent == "Jett" and item == "Ultimate":
+            return "Blade Storm"
         return f"{agent} Abilities" if agent else "Abilities"
     named = valapi.weapon_name(item)
     if named:
@@ -2927,6 +2930,9 @@ def _self_check() -> None:
         _MATCH_DETAIL_CACHE.clear()
         check(played(mine, mid) == first and len(riot_asked) == 2, "not read from disk")
         _MATCH_DETAIL_CACHE.clear()
+
+    check(_gun_of({"damageType": "Ability", "damageItem": "Ultimate"}, "Jett") == "Blade Storm")
+    check(_gun_of({"damageType": "Ability", "damageItem": "Ultimate"}, "Raze") == "Raze Abilities")
 
     _kill = {
         "victim": "b",

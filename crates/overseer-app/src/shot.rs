@@ -591,7 +591,7 @@ const A_HISTORY: &str = r#"{
           {"name":"Vandal","kills":92,"share":46,"hsPct":24},
           {"name":"Headhunter","kills":31,"share":16,"hsPct":38},
           {"name":"Tour De Force","kills":24,"share":12,"hsPct":11},
-          {"name":"Jett Abilities","kills":18,"share":9,"hsPct":31},
+          {"name":"Blade Storm","kills":18,"share":9,"hsPct":31},
           {"name":"Sheriff","kills":12,"share":6,"hsPct":29},
           {"name":"Phantom","kills":9,"share":5,"hsPct":19},
           {"name":"Ghost","kills":7,"share":4,"hsPct":22},

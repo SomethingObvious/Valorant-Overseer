@@ -63,9 +63,9 @@ play with most. Reads sum up their habits from recent matches, and an account
 that looks like a smurf is flagged Worth a Look with the reasons beside it.
 Further down, their recent games give a rating line, their K/D per match and
 their kills by weapon, each with its headshot rate. Abilities count together
-per agent, with Chamber's Headhunter and Tour De Force kept apart, and Top
-Weapons opens the list to ten. If you've met them before in Competitive,
-Unrated, Swiftplay or Premier, it counts how those games went and shows the
+per agent, with Chamber's Headhunter and Tour De Force and Jett's Blade Storm
+kept apart, and Top Weapons opens the list to ten. If you've met them before
+in Competitive, Unrated, Swiftplay or Premier, it counts how those games went and shows the
 last one: when, the mode and map, which side they were on, their score and
 who won. Notes and tags you leave on a player come back the next time you
 meet them.

@@ -166,7 +166,7 @@ impl Overseer {
                         self.settings.clip(),
                         crate::lineups::Look {
                             turn: self.settings.lineups.map_turn,
-                            names: self.settings.lineups.lineup_names,
+                            names: self.settings.lineups.names_on_map,
                             area: self.settings.lineups.area_colour.as_deref(),
                             agent: &self.settings.lineups.default_agent,
                             slow: self.slow_pc(),

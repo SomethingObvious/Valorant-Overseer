@@ -895,11 +895,11 @@ fn lineup_maps(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
         ui,
         "Lineup Names",
         "Start with every lineup's name on the map. T switches it until you leave Lineups",
-        settings.lineups.lineup_names,
+        settings.lineups.names_on_map,
         false,
         still,
     ) {
-        settings.lineups.lineup_names = !settings.lineups.lineup_names;
+        settings.lineups.names_on_map = !settings.lineups.names_on_map;
         changed = true;
     }
     if switch(

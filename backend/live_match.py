@@ -542,6 +542,7 @@ def _standard(md: Any, puuid: str) -> bool:
 
 
 def _shots_by_player(md: dict[str, Any]) -> dict[Any, tuple[int, int]]:
+    md = brief.cleaned(md)[0]
     heads: Counter[Any] = Counter()
     hits: Counter[Any] = Counter()
     for rnd in md.get("roundResults", []):
@@ -606,11 +607,16 @@ def _kills_by_gun(md: dict[str, Any], puuid: str) -> list[dict[str, Any]]:
                 continue
             by_victim: dict[str, str] = {}
             for kill in stats.get("kills") or []:
-                gun = _gun_of(kill.get("finishingDamage") or {}, agent)
+                finish = kill.get("finishingDamage") or {}
+                gun = _gun_of(finish, agent)
                 if gun:
                     guns.setdefault(gun, [0, 0, 0])[0] += 1
-                by_victim[str(kill.get("victim") or "")] = gun or ""
+                    by_victim[str(kill.get("victim") or "")] = gun
+                elif finish.get("damageType") == "Melee":
+                    by_victim[str(kill.get("victim") or "")] = ""
             held = valapi.weapon_name(str((stats.get("economy") or {}).get("weapon") or ""))
+            if held == "Melee":
+                held = None
             for hit in stats.get("damage") or []:
                 gun = by_victim.get(str(hit.get("receiver") or ""), held)
                 if not gun:
@@ -859,10 +865,18 @@ def _history_parties(puuids: list[str], team_of: dict[str, Any]) -> dict[str, li
 
 
 def _remember(mid: str, md: dict[str, Any]) -> dict[str, Any]:
+    clean: dict[str, Any] | None = None
     for player in md.get("players") or []:
         sub = str(player.get("subject") or "") if isinstance(player, dict) else ""
         if sub and _standard(md, sub):
-            _measure(mid, md, sub)
+            if clean is None:
+                # Cleaned once, so all ten players share one reading of the rounds.
+                try:
+                    clean = brief.cleaned(md)[0]
+                except Exception as e:
+                    _log(f"brief could not clean {mid[:8]}: {type(e).__name__}: {e}")
+                    clean = md
+            _measure(mid, clean, sub)
     lean = _unplaced(md)
     _MATCH_DETAIL_CACHE.put(mid, lean)
     return lean
@@ -909,8 +923,11 @@ def played(auth: Any, mid: str, *, retries: int = 0) -> Any:
 
 def _measure(mid: str, md: dict[str, Any], puuid: str) -> dict[str, Any] | None:
     key = f"{mid}:{puuid}"
-    if key in _READS_CACHE:
-        return _READS_CACHE[key]
+    with _CACHE_WRITE_LOCK:
+        if key in _READS_CACHE:
+            # Used again, so it goes to the back of the line to be dropped.
+            _READS_CACHE[key] = _READS_CACHE.pop(key)
+            return _READS_CACHE[key]
     try:
         read = brief.match_reads(md, puuid)
     except Exception as e:

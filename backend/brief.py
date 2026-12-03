@@ -141,8 +141,7 @@ def _listed(kill: dict[str, Any]) -> dict[str, tuple[float, float]]:
     return out
 
 
-def _distance(kill: dict[str, Any], killer: str) -> float | None:
-    at = _listed(kill).get(killer)
+def _distance(kill: dict[str, Any], at: tuple[float, float] | None) -> float | None:
     to = _xy(kill.get("victimLocation"))
     if at is None or to is None:
         return None
@@ -185,6 +184,43 @@ def _opening(
         return enemy[0][1]
     named = [kill for _, kill in enemy if kill.get("killer") == rr.get("firstBloodPlayer")]
     return named[0] if len(named) == 1 else None
+
+
+Round = tuple[
+    dict[str, Any],
+    list[tuple[float, dict[str, Any]]],
+    dict[int, dict[str, tuple[float, float]]],
+    dict[str, Any] | None,
+    dict[str, dict[str, Any]],
+]
+
+
+def rounds_of(md: dict[str, Any]) -> list[Round]:
+    """Each round in order with its kills, where everyone stood at each, its opening and its stats.
+
+    The match is read once and kept on the cleaned match, so every player's
+    reads from it share the work. Spots are keyed by the kill's id.
+    """
+    if "_rounds" not in md:
+        teams = {
+            str(p["subject"]): str(p.get("teamId") or "")
+            for p in md.get("players") or []
+            if isinstance(p, dict) and p.get("subject")
+        }
+        out: list[Round] = []
+        for rr in sorted(
+            (r for r in md.get("roundResults") or [] if isinstance(r, dict)),
+            key=lambda r: int(r.get("roundNum") or 0),
+        ):
+            kills = _round_kills(rr)
+            stats: dict[str, dict[str, Any]] = {}
+            for ps in rr.get("playerStats") or []:
+                if isinstance(ps, dict):
+                    stats.setdefault(str(ps.get("subject") or ""), ps)
+            spots = {id(kill): _listed(kill) for _, kill in kills}
+            out.append((rr, kills, spots, _opening(rr, kills, teams), stats))
+        md["_rounds"] = out
+    return md["_rounds"]
 
 
 def _traded(kills: list[tuple[float, dict[str, Any]]], index: int, teams: dict[str, str]) -> bool:
@@ -264,8 +300,9 @@ def _knifed(kill: Any) -> bool:
 def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
     """Take every knife kill out of the match, since nearly all of them are for show.
 
-    Each victim counts as alive afterwards, and the players' kill and death
-    totals drop to match.
+    Each victim counts as alive afterwards, the killer's hits on them go too,
+    and the players' kill and death totals drop to match. Score and assists
+    stay as Riot gave them.
     """
     teams = {
         p.get("subject"): p.get("teamId") for p in md.get("players") or [] if isinstance(p, dict)
@@ -275,6 +312,7 @@ def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
     rounds = []
     for r in md.get("roundResults") or []:
         if not isinstance(r, dict):
+            rounds.append(r)
             continue
         stats = []
         for ps in r.get("playerStats") or []:
@@ -285,8 +323,20 @@ def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
                 killer, victim = k.get("killer"), k.get("victim")
                 deaths[victim] += 1
                 kills[killer] += teams.get(killer) != teams.get(victim)
+            if not knives:
+                stats.append(ps)
+                continue
+            victims = {k.get("victim") for k in knives}
             stats.append(
-                {**ps, "kills": [k for k in ps["kills"] if not _knifed(k)]} if knives else ps
+                {
+                    **ps,
+                    "kills": [k for k in ps["kills"] if not _knifed(k)],
+                    "damage": [
+                        d
+                        for d in ps.get("damage") or []
+                        if not isinstance(d, dict) or d.get("receiver") not in victims
+                    ],
+                }
             )
         rounds.append({**r, "playerStats": stats})
     if not deaths:
@@ -314,18 +364,17 @@ def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
     The live reads measure every match this way, and so does the research
     pipeline that will rebuild the norms they are compared against.
     """
+    if "_filler" in md:
+        return md, int(md["_filler"])
     filler = {
         i
         for i, r in enumerate(md.get("roundResults") or [])
-        if not isinstance(r, dict)
-        or (r.get("roundResult") == "Surrendered" and not _round_kills(r))
+        if isinstance(r, dict) and r.get("roundResult") == "Surrendered" and not _round_kills(r)
     }
     md = _unknifed(md)
-    if not filler:
-        return md, 0
     rounds = md.get("roundResults") or []
     real = [r for i, r in enumerate(rounds) if i not in filler and isinstance(r, dict)]
-    return {**md, "roundResults": real}, len(rounds) - len(real)
+    return {**md, "roundResults": real, "_filler": len(filler)}, len(filler)
 
 
 def match_reads(
@@ -374,20 +423,11 @@ def match_reads(
     unresolved = 0
     rounds_seen = 0
     shots: list[dict[str, int]] = []
-    for rr in sorted(rounds, key=lambda r: int(r.get("roundNum") or 0)):
+    for rr, kills, spots, opening, by_player in rounds_of(md):
         n = int(rr.get("roundNum") or 0)
-        stats = next(
-            (
-                p
-                for p in rr.get("playerStats") or []
-                if isinstance(p, dict) and p.get("subject") == puuid
-            ),
-            None,
-        )
+        stats = by_player.get(puuid)
         side = _side(team, rr)
         winner = str(rr.get("winningTeam") or "")
-        kills = _round_kills(rr)
-        opening = _opening(rr, kills, teams)
         opened = bool(opening and puuid in (opening.get("killer"), opening.get("victim")))
 
         if side:
@@ -402,7 +442,7 @@ def match_reads(
             if opening is not None and places is not None:
                 # Where they stood at the opening kill: listed among the
                 # living, or as the victim, whose spot Riot writes apart.
-                at = _listed(opening).get(puuid)
+                at = spots[id(opening)].get(puuid)
                 if at is None and opening.get("victim") == puuid:
                     at = _xy(opening.get("victimLocation"))
                 far = places.to_spawn(side, at) if at is not None else None
@@ -410,7 +450,7 @@ def match_reads(
                     figs.setdefault("forward", []).append(far)
             seps = []
             for _, kill in kills:
-                listed = _listed(kill)
+                listed = spots[id(kill)]
                 mine = listed.get(puuid)
                 if mine is None:
                     continue
@@ -441,7 +481,7 @@ def match_reads(
                     add("death_t", when, 1.0)
                     add("traded_death", float(_traded(kills, index, teams)), 1.0)
             elif (kill.get("finishingDamage") or {}).get("damageType") == "Weapon":
-                dist = _distance(kill, killer)
+                dist = _distance(kill, spots[id(kill)].get(killer))
                 if dist is not None:
                     add("kill_dist_mean", dist, 1.0)
 
@@ -2537,7 +2577,7 @@ def _self_check() -> None:
         clean,
     )
     check(
-        cleaned(clean) == (clean, 0) and knifed["players"][0]["stats"]["kills"] == 2,
+        cleaned(clean) == (clean, 1) and knifed["players"][0]["stats"]["kills"] == 2,
         "idempotent, input untouched",
     )
     vote = {"roundResult": "Surrendered", "playerStats": [{"subject": "a", "kills": [knife]}]}
@@ -2545,6 +2585,24 @@ def _self_check() -> None:
     check(
         filler == 0 and kept["roundResults"][0]["playerStats"][0]["kills"] == [],
         "a knifed vote round is real",
+    )
+    check(cleaned(kept) == (kept, 0), "a second pass changes nothing")
+    junk = {**knifed, "roundResults": [None, *knifed["roundResults"]]}
+    kept, filler = cleaned(junk)
+    check(filler == 1 and kept["roundResults"][0]["roundResult"] == "Eliminated", kept)
+    hit = {"receiver": "b", "headshots": 1, "bodyshots": 0, "legshots": 0}
+    other = {"receiver": "c", "headshots": 0, "bodyshots": 1, "legshots": 0}
+    stab = {
+        **knifed,
+        "roundResults": [
+            {
+                "roundResult": "Eliminated",
+                "playerStats": [{"subject": "a", "kills": [knife, gun], "damage": [hit, other]}],
+            }
+        ],
+    }
+    check(
+        cleaned(stab)[0]["roundResults"][0]["playerStats"][0]["damage"] == [other], "knifed hits go"
     )
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
 

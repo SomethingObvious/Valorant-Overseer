@@ -405,20 +405,20 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
                         why = "This player has no recent games in a standard mode."
                 except Exception:
                     LOG.exception("transport profile failed")
+            if data is None and client.source_pref != "demo":
+                return {"error": why}
+            now = _board_player(puuid)
             if data is None:
-                if client.source_pref != "demo":
-                    return {"error": why}
-                now = _board_player(puuid)
                 data = sample_match.career(puuid, now.get("rankTier"), now.get("rr"))
             out = dict(data)
-            out["weapons"] = _board_player(puuid).get("weapons") or []
+            out["weapons"] = now.get("weapons") or []
             owner = _current_puuid()
             if owner and puuid == owner:
                 mates = encounter_log.teammates(owner)
                 if mates:
                     out["coPlayers"], out["coPlayersFrom"] = mates, "log"
             try:
-                out["encounter"] = encounter_log.get_one(_current_puuid(), puuid)
+                out["encounter"] = encounter_log.get_one(owner, puuid)
             except Exception as e:
                 LOG.warning("encounter lookup for %s failed: %r", puuid, e)
                 out["encounter"] = None

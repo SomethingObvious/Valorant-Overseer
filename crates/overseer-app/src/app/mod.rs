@@ -132,7 +132,7 @@ pub(crate) struct Overseer {
     lineups: Lineups,
     offline: Offline,
     update: crate::update::Update,
-    art_asks: Vec<u64>,
+    art_asks: Vec<(u64, overseer_ui::art::Asked)>,
     hovered: Option<String>,
     hovered_at: f64,
     wheel: Wheel,
@@ -586,8 +586,16 @@ impl Overseer {
             self.lineups.answered(id, result);
         } else if self.offline.waiting_on(id) {
             self.offline.answered(result);
-        } else if let Some(at) = self.art_asks.iter().position(|asked| *asked == id) {
-            self.art_asks.swap_remove(at);
+        } else if let Some(at) = self.art_asks.iter().position(|(asked, _)| *asked == id) {
+            let (_, art) = self.art_asks.swap_remove(at);
+            let got = result.as_ref().is_ok_and(|value| {
+                value
+                    .get("ok")
+                    .is_some_and(|ok| ok.as_bool() != Some(false))
+            });
+            if !got {
+                overseer_ui::art::failed(art, ctx.input(|i| i.time));
+            }
         } else if self.update.waiting_on(id) {
             let now = crate::update::now();
             self.update
@@ -598,6 +606,13 @@ impl Overseer {
         }
     }
 
+    /// Art asks that went out before the backend restarted get no answer.
+    fn art_lost(&mut self, now: f64) {
+        for (_, art) in self.art_asks.drain(..) {
+            overseer_ui::art::failed(art, now);
+        }
+    }
+
     fn pump(&mut self, ctx: &egui::Context) {
         self.overlay_key(ctx.input(|i| i.time));
         self.reach(ctx);
@@ -605,6 +620,7 @@ impl Overseer {
             match event {
                 Event::Status(status) => {
                     if status == Status::Live {
+                        self.art_lost(ctx.input(|i| i.time));
                         self.career.reconnected();
                         self.history.reconnected();
                         self.lineups.reconnected(&self.bridge);
@@ -1426,9 +1442,9 @@ impl Overseer {
         if self.status == Status::Live {
             self.update
                 .ask(&self.bridge, &self.settings.updates, crate::update::now());
-            for (kind, name) in overseer_ui::art::wanted() {
-                let asked = serde_json::json!({ "kind": kind.label(), "name": name });
-                self.art_asks.push(self.bridge.ask("art", asked));
+            for art in overseer_ui::art::wanted() {
+                let asked = serde_json::json!({ "kind": art.0.label(), "name": art.1 });
+                self.art_asks.push((self.bridge.ask("art", asked), art));
             }
         }
         self.closing(ctx);

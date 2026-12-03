@@ -4,7 +4,7 @@
 //! An agent or a map newer than the build is drawn from Riot's art the
 //! backend fetches, cut to the same sizes and frames the bound art was.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -87,9 +87,18 @@ impl Kind {
 
 static FETCHED: OnceLock<PathBuf> = OnceLock::new();
 
-type Asked = (Kind, String);
+/// A kind of art and its name, as the backend is asked for it.
+pub type Asked = (Kind, String);
 
-static WANTED: Mutex<(Vec<Asked>, BTreeSet<Asked>)> = Mutex::new((Vec::new(), BTreeSet::new()));
+/// When each name may be asked for again: never while an ask is out or
+/// after one worked.
+type Again = BTreeMap<Asked, f64>;
+
+/// What is waiting to be handed over, and when each name may be asked for again.
+static WANTED: Mutex<(Vec<Asked>, Again)> = Mutex::new((Vec::new(), BTreeMap::new()));
+
+/// How long a failed ask waits before the same art is asked for again.
+const ASK_AGAIN: f64 = 60.0;
 
 const LOOK_AGAIN: f64 = 3.0;
 
@@ -106,6 +115,14 @@ pub fn wanted() -> Vec<Asked> {
         .lock()
         .map(|mut wanted| std::mem::take(&mut wanted.0))
         .unwrap_or_default()
+}
+
+/// The backend couldn't get this art, or its answer was lost, so it may be
+/// asked for again a minute after `now`.
+pub fn failed(asked: Asked, now: f64) {
+    if let Ok(mut wanted) = WANTED.lock() {
+        wanted.1.insert(asked, now + ASK_AGAIN);
+    }
 }
 
 fn fetched(
@@ -127,10 +144,12 @@ fn fetched(
     });
     if found.is_none() && due {
         ctx.data_mut(|store| store.insert_temp(looked, now));
-        if let Ok(mut wanted) = WANTED.lock()
-            && wanted.1.insert((kind, key.clone()))
-        {
-            wanted.0.push((kind, key));
+        if let Ok(mut wanted) = WANTED.lock() {
+            let asked = (kind, key);
+            if wanted.1.get(&asked).is_none_or(|again| now >= *again) {
+                wanted.1.insert(asked.clone(), f64::INFINITY);
+                wanted.0.push(asked);
+            }
         }
     }
     found

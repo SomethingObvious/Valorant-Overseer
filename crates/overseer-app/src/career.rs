@@ -30,8 +30,13 @@ pub(crate) enum Career {
     Refused {
         puuid: String,
         why: String,
+        at: std::time::Instant,
     },
 }
+
+/// How long a refused profile stays up before it's asked for again, since
+/// the usual reason is Riot throttling for about a minute.
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Career {
     fn about(&self) -> Option<&str> {
@@ -54,7 +59,8 @@ impl Career {
             *self = Self::Nothing;
             return;
         };
-        if self.about() == Some(puuid) {
+        let stale = matches!(self, Self::Refused { at, .. } if at.elapsed() >= ASK_AGAIN);
+        if self.about() == Some(puuid) && !(stale && live) {
             return;
         }
         if let Some(profile) = seen.get(puuid) {
@@ -75,7 +81,7 @@ impl Career {
     }
 
     pub(crate) fn reconnected(&mut self) {
-        if matches!(self, Self::Asking { .. }) {
+        if matches!(self, Self::Asking { .. } | Self::Refused { .. }) {
             *self = Self::Nothing;
         }
     }
@@ -94,7 +100,11 @@ impl Career {
         }
         let puuid = puuid.clone();
         *self = match result {
-            Err(why) => Self::Refused { puuid, why },
+            Err(why) => Self::Refused {
+                puuid,
+                why,
+                at: std::time::Instant::now(),
+            },
             Ok(value) => match serde_json::from_value::<Profile>(value) {
                 Ok(profile) => {
                     let profile = Box::new(profile);
@@ -103,6 +113,7 @@ impl Career {
                 }
                 Err(_) => Self::Refused {
                     puuid,
+                    at: std::time::Instant::now(),
                     why: "Their history came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned(),
                 },
             },
@@ -121,7 +132,9 @@ pub(crate) fn show(ui: &mut Ui, career: &Career, puuid: &str, side: Side) {
                 size::MICRO,
             );
         }
-        Career::Refused { puuid: who, why } if who == puuid => {
+        Career::Refused {
+            puuid: who, why, ..
+        } if who == puuid => {
             heading(ui, "Career");
             line(ui, why, colour::TEXT_DIM, size::MICRO);
         }

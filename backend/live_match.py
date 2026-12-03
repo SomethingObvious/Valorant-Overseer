@@ -606,12 +606,13 @@ def _kills_by_gun(md: dict[str, Any], puuid: str) -> list[dict[str, Any]]:
                 continue
             by_victim: dict[str, str] = {}
             for kill in stats.get("kills") or []:
-                if gun := _gun_of(kill.get("finishingDamage") or {}, agent):
+                gun = _gun_of(kill.get("finishingDamage") or {}, agent)
+                if gun:
                     guns.setdefault(gun, [0, 0, 0])[0] += 1
-                    by_victim[str(kill.get("victim") or "")] = gun
+                by_victim[str(kill.get("victim") or "")] = gun or ""
             held = valapi.weapon_name(str((stats.get("economy") or {}).get("weapon") or ""))
             for hit in stats.get("damage") or []:
-                gun = by_victim.get(str(hit.get("receiver") or "")) or held
+                gun = by_victim.get(str(hit.get("receiver") or ""), held)
                 if not gun:
                     continue
                 heads = int(hit.get("headshots") or 0)

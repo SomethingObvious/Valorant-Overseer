@@ -597,7 +597,7 @@ const A_HISTORY: &str = r#"{
           {"name":"Ghost","kills":7,"share":4,"hsPct":22},
           {"name":"Clove Abilities","kills":4,"share":2,"hsPct":null},
           {"name":"Spectre","kills":2,"share":1,"hsPct":14},
-          {"name":"Melee","kills":1,"share":1,"hsPct":0}
+          {"name":"Classic","kills":1,"share":1,"hsPct":33}
         ],
         "forceHabit": {"forced":5,"chances":7,"pct":71},
         "bonusBuys": [{"name":"Spectre","rounds":4,"share":57}],

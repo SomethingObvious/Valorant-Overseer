@@ -255,6 +255,73 @@ def _option(weapon: str | None) -> str:
     return weapon.lower() if weapon in norms()["weapons"] else "other"
 
 
+def _knifed(kill: Any) -> bool:
+    return (
+        isinstance(kill, dict) and (kill.get("finishingDamage") or {}).get("damageType") == "Melee"
+    )
+
+
+def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
+    """Take every knife kill out of the match, since nearly all of them are for show.
+
+    Each victim counts as alive afterwards, and the players' kill and death
+    totals drop to match.
+    """
+    teams = {
+        p.get("subject"): p.get("teamId") for p in md.get("players") or [] if isinstance(p, dict)
+    }
+    kills: Counter[Any] = Counter()
+    deaths: Counter[Any] = Counter()
+    rounds = []
+    for r in md.get("roundResults") or []:
+        if not isinstance(r, dict):
+            continue
+        stats = []
+        for ps in r.get("playerStats") or []:
+            knives = (
+                [k for k in ps.get("kills") or [] if _knifed(k)] if isinstance(ps, dict) else []
+            )
+            for k in knives:
+                killer, victim = k.get("killer"), k.get("victim")
+                deaths[victim] += 1
+                kills[killer] += teams.get(killer) != teams.get(victim)
+            stats.append(
+                {**ps, "kills": [k for k in ps["kills"] if not _knifed(k)]} if knives else ps
+            )
+        rounds.append({**r, "playerStats": stats})
+    if not deaths:
+        return md
+    players = []
+    for pl in md.get("players") or []:
+        sub = pl.get("subject") if isinstance(pl, dict) else None
+        if sub not in kills and sub not in deaths:
+            players.append(pl)
+            continue
+        st = dict(pl.get("stats") or {})
+        for key, cut in (("kills", kills[sub]), ("deaths", deaths[sub])):
+            if isinstance(st.get(key), int):
+                st[key] -= cut
+        players.append({**pl, "stats": st})
+    out = {**md, "roundResults": rounds, "players": players}
+    if isinstance(md.get("kills"), list):
+        out["kills"] = [k for k in md["kills"] if not _knifed(k)]
+    return out
+
+
+def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Drop knife kills and a surrender's filler rounds, and count the filler rounds.
+
+    The live reads and the norms built from crawled matches both measure the
+    match this way, so a player is always compared like for like.
+    """
+    md = _unknifed(md)
+    rounds = [r for r in md.get("roundResults") or [] if isinstance(r, dict)]
+    real = [r for r in rounds if r.get("roundResult") != "Surrendered" or _round_kills(r)]
+    if len(real) == len(rounds):
+        return md, 0
+    return {**md, "roundResults": real}, len(rounds) - len(real)
+
+
 def match_reads(
     md: dict[str, Any],
     puuid: str,
@@ -264,6 +331,7 @@ def match_reads(
     map_name: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any] | None:
     """One player's reads from one match detail, as sums with their denominators."""
+    md, _ = cleaned(md)
     info = md.get("matchInfo")
     if not isinstance(info, dict):
         return None
@@ -2440,6 +2508,30 @@ def _self_check() -> None:
         "xy",
     )
     check(match_reads({"matchInfo": {}, "players": [], "roundResults": []}, "a") is None, "empty")
+    knife = {"killer": "a", "victim": "b", "finishingDamage": {"damageType": "Melee"}}
+    gun = {"killer": "a", "victim": "c", "finishingDamage": {"damageType": "Weapon"}}
+    knifed: dict[str, Any] = {
+        "players": [
+            {"subject": "a", "teamId": "Red", "stats": {"kills": 2, "deaths": 0}},
+            {"subject": "b", "teamId": "Blue", "stats": {"kills": 0, "deaths": 1}},
+        ],
+        "roundResults": [
+            {"roundResult": "Eliminated", "playerStats": [{"subject": "a", "kills": [knife, gun]}]},
+            {"roundResult": "Surrendered", "playerStats": [{"subject": "a", "kills": []}]},
+        ],
+    }
+    clean, filler = cleaned(knifed)
+    check(filler == 1 and len(clean["roundResults"]) == 1, clean)
+    check(clean["roundResults"][0]["playerStats"][0]["kills"] == [gun], clean)
+    check(
+        [p["stats"] for p in clean["players"]]
+        == [{"kills": 1, "deaths": 0}, {"kills": 0, "deaths": 0}],
+        clean,
+    )
+    check(
+        cleaned(clean) == (clean, 0) and knifed["players"][0]["stats"]["kills"] == 2,
+        "idempotent, input untouched",
+    )
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
 
     guns = {"finishingDamage": {"damageType": "Weapon"}}

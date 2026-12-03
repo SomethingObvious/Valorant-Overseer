@@ -578,7 +578,7 @@ _ABILITY_GUNS = {
 
 def _gun_of(finish: dict[str, Any], agent: str) -> str | None:
     item = str(finish.get("damageItem") or "")
-    if not item:
+    if not item or finish.get("damageType") == "Melee":
         return None
     if finish.get("damageType") == "Ability":
         # Blade Storm's knives are aimed and can headshot, so they get a row like a gun.
@@ -2933,6 +2933,12 @@ def _self_check() -> None:
 
     check(_gun_of({"damageType": "Ability", "damageItem": "Ultimate"}, "Jett") == "Blade Storm")
     check(_gun_of({"damageType": "Ability", "damageItem": "Ultimate"}, "Raze") == "Raze Abilities")
+    check(
+        _gun_of(
+            {"damageType": "Melee", "damageItem": "2F59173C-4BED-B6C3-2191-DEA9B58BE9C7"}, "Jett"
+        )
+        is None
+    )
 
     _kill = {
         "victim": "b",

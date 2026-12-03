@@ -311,14 +311,20 @@ def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
 def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """Drop knife kills and a surrender's filler rounds, and count the filler rounds.
 
-    The live reads and the norms built from crawled matches both measure the
-    match this way, so a player is always compared like for like.
+    The live reads measure every match this way, and so does the research
+    pipeline that will rebuild the norms they are compared against.
     """
+    filler = {
+        i
+        for i, r in enumerate(md.get("roundResults") or [])
+        if not isinstance(r, dict)
+        or (r.get("roundResult") == "Surrendered" and not _round_kills(r))
+    }
     md = _unknifed(md)
-    rounds = [r for r in md.get("roundResults") or [] if isinstance(r, dict)]
-    real = [r for r in rounds if r.get("roundResult") != "Surrendered" or _round_kills(r)]
-    if len(real) == len(rounds):
+    if not filler:
         return md, 0
+    rounds = md.get("roundResults") or []
+    real = [r for i, r in enumerate(rounds) if i not in filler and isinstance(r, dict)]
     return {**md, "roundResults": real}, len(rounds) - len(real)
 
 
@@ -331,7 +337,7 @@ def match_reads(
     map_name: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any] | None:
     """One player's reads from one match detail, as sums with their denominators."""
-    md, _ = cleaned(md)
+    md, filler = cleaned(md)
     info = md.get("matchInfo")
     if not isinstance(info, dict):
         return None
@@ -506,7 +512,9 @@ def match_reads(
         "agent": UUID_TO_NAME.get(str(me.get("characterId") or "").lower()),
         "tier": me.get("competitiveTier"),
         "party_size": parties[str(party)] if party else None,
-        "rounds": int((me.get("stats") or {}).get("roundsPlayed") or rounds_seen),
+        "rounds": rounds_seen
+        if filler
+        else int((me.get("stats") or {}).get("roundsPlayed") or rounds_seen),
         "carried": dict(carried),
         "unresolved_weapons": unresolved,
         "sums": sums,
@@ -2531,6 +2539,12 @@ def _self_check() -> None:
     check(
         cleaned(clean) == (clean, 0) and knifed["players"][0]["stats"]["kills"] == 2,
         "idempotent, input untouched",
+    )
+    vote = {"roundResult": "Surrendered", "playerStats": [{"subject": "a", "kills": [knife]}]}
+    kept, filler = cleaned({**knifed, "roundResults": [vote]})
+    check(
+        filler == 0 and kept["roundResults"][0]["playerStats"][0]["kills"] == [],
+        "a knifed vote round is real",
     )
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
 

@@ -1,0 +1,114 @@
+{
+ "/Game/Maps/Duality/Duality|Blue|0": [
+  14900,
+  -999
+ ],
+ "/Game/Maps/Duality/Duality|Blue|1": [
+  1050,
+  225
+ ],
+ "/Game/Maps/Duality/Duality|Red|0": [
+  1050,
+  225
+ ],
+ "/Game/Maps/Duality/Duality|Red|1": [
+  14900,
+  -999
+ ],
+ "/Game/Maps/Infinity/Infinity|Blue|0": [
+  849,
+  -5200
+ ],
+ "/Game/Maps/Infinity/Infinity|Blue|1": [
+  791,
+  5397
+ ],
+ "/Game/Maps/Infinity/Infinity|Red|0": [
+  752,
+  5397
+ ],
+ "/Game/Maps/Infinity/Infinity|Red|1": [
+  749,
+  -5399
+ ],
+ "/Game/Maps/Jam/Jam|Blue|0": [
+  10699,
+  1817
+ ],
+ "/Game/Maps/Jam/Jam|Blue|1": [
+  749,
+  512
+ ],
+ "/Game/Maps/Jam/Jam|Red|0": [
+  749,
+  795
+ ],
+ "/Game/Maps/Jam/Jam|Red|1": [
+  10699,
+  1843
+ ],
+ "/Game/Maps/Juliett/Juliett|Blue|0": [
+  5700,
+  0
+ ],
+ "/Game/Maps/Juliett/Juliett|Blue|1": [
+  -5583,
+  500
+ ],
+ "/Game/Maps/Juliett/Juliett|Red|0": [
+  -5537,
+  500
+ ],
+ "/Game/Maps/Juliett/Juliett|Red|1": [
+  5700,
+  -200
+ ],
+ "/Game/Maps/Plummet/Plummet|Blue|0": [
+  12599,
+  6249
+ ],
+ "/Game/Maps/Plummet/Plummet|Blue|1": [
+  299,
+  5900
+ ],
+ "/Game/Maps/Plummet/Plummet|Red|0": [
+  299,
+  5900
+ ],
+ "/Game/Maps/Plummet/Plummet|Red|1": [
+  12499,
+  6378
+ ],
+ "/Game/Maps/Rook/Rook|Blue|0": [
+  84,
+  -5999
+ ],
+ "/Game/Maps/Rook/Rook|Blue|1": [
+  0,
+  5994
+ ],
+ "/Game/Maps/Rook/Rook|Red|0": [
+  0,
+  5994
+ ],
+ "/Game/Maps/Rook/Rook|Red|1": [
+  0,
+  -5999
+ ],
+ "/Game/Maps/Triad/Triad|Blue|0": [
+  3156,
+  -13281
+ ],
+ "/Game/Maps/Triad/Triad|Blue|1": [
+  1669,
+  -1934
+ ],
+ "/Game/Maps/Triad/Triad|Red|0": [
+  1499,
+  -2099
+ ],
+ "/Game/Maps/Triad/Triad|Red|1": [
+  3156,
+  -13281
+ ]
+}

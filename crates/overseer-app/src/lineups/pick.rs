@@ -1,15 +1,21 @@
-use egui::{Align2, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use overseer_core::{Ability, Atlas, Kit};
-use overseer_ui::{Face, art, caps_text, colour, space};
+use overseer_ui::{Face, art, caps_text, colour, size, space};
 
 use super::{Draft, face, side::words};
 use crate::controls::{self, Tone};
 
 pub(super) const ANY: &str = "Any Agent";
 pub(super) const SPIKE: &str = "Spike";
+/// Who a wallbang is for. Its ability is the gun's class.
+pub(super) const GUNS: &str = "Guns";
+/// The classes a wallbang can be for, and the gun drawn for each.
+pub(super) const CLASSES: [(&str, &str); 3] =
+    [("Sniper", "Operator"), ("LMG", "Odin"), ("Rifle", "Vandal")];
 
 const TILE: f32 = 38.0;
 const FOUND: usize = 12;
+const GUN_TILE: egui::Vec2 = vec2(112.0, 64.0);
 
 pub(super) fn agent(
     ui: &mut Ui,
@@ -29,7 +35,7 @@ pub(super) fn agent(
             format!("Agent, {}", draft.lineup.agent),
         )
     });
-    let portrait = egui::Rect::from_min_size(rect.min + vec2(0.0, 2.0), vec2(40.0, 40.0));
+    let portrait = Rect::from_min_size(rect.min + vec2(0.0, 2.0), vec2(40.0, 40.0));
     face(ui.painter(), portrait, &draft.lineup.agent, 1.0, main);
     let _name = caps_text(
         ui.painter(),
@@ -39,7 +45,7 @@ pub(super) fn agent(
         Face::Heavy.at(18.0),
         colour::TEXT_STRONG,
     );
-    let button = egui::Rect::from_min_size(
+    let button = Rect::from_min_size(
         pos2(rect.right() - 86.0, rect.center().y - 12.0),
         vec2(86.0, 24.0),
     );
@@ -53,7 +59,7 @@ pub(super) fn agent(
         draft.find.clear();
     }
     if draft.lineup.agent != default.0 {
-        let make = egui::Rect::from_min_size(button.min - vec2(126.0, 0.0), vec2(118.0, 24.0));
+        let make = Rect::from_min_size(button.min - vec2(126.0, 0.0), vec2(118.0, 24.0));
         if ui
             .put(make, |ui: &mut Ui| {
                 controls::button(ui, "Make Default", Tone::Plain, true)
@@ -74,7 +80,7 @@ fn choose(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft, main: Option<&str>) {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-        let names = [ANY, SPIKE]
+        let names = [ANY, SPIKE, GUNS]
             .into_iter()
             .chain(atlas.agents.iter().map(|k| k.name.as_str()));
         for name in names.filter(|n| find.is_empty() || n.to_lowercase().contains(&find)) {
@@ -84,13 +90,12 @@ fn choose(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft, main: Option<&str>) {
         }
     });
     if let Some(name) = picked {
-        let keeps = name == ANY
-            || draft
-                .lineup
-                .ability
-                .as_deref()
-                .and_then(|a| owner_of(atlas, a))
-                .is_some_and(|(k, _)| k.name == name);
+        let keeps = draft
+            .lineup
+            .ability
+            .as_deref()
+            .and_then(|a| owner_of(atlas, a))
+            .is_some_and(|(k, _)| name == ANY || k.name == name);
         if !keeps {
             draft.lineup.ability = None;
         }
@@ -180,6 +185,63 @@ pub(super) fn utility(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft) {
             let on = draft.lineup.ability.as_deref() == Some(name.as_str());
             if controls::chip_with(ui, icon.as_ref(), &label, on).clicked() {
                 draft.lineup.ability = if on { None } else { Some(name) };
+            }
+        }
+    });
+}
+
+/// The three guns a wallbang can be for, each a tile with its picture.
+pub(super) fn gun(ui: &mut Ui, draft: &mut Draft) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for (class, weapon) in CLASSES {
+            let on = draft.lineup.ability.as_deref() == Some(class);
+            let (rect, response) = ui.allocate_exact_size(GUN_TILE, Sense::click());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let fill = if on {
+                    colour::BG_SELECTED
+                } else if response.hovered() {
+                    colour::BG_HOVER
+                } else {
+                    colour::BG_INSET
+                };
+                painter.rect_filled(rect, 0, fill);
+                let ink = if on || response.hovered() {
+                    colour::TEXT_STRONG
+                } else {
+                    colour::TEXT_DIM
+                };
+                let picture = Rect::from_min_max(
+                    rect.min + vec2(space::MD, space::SM),
+                    pos2(rect.right() - space::MD, rect.bottom() - 22.0),
+                );
+                super::gun(painter, picture, (weapon, false), (ink, 0.0));
+                let _class = caps_text(
+                    painter,
+                    pos2(rect.center().x, rect.bottom() - 12.0),
+                    Align2::CENTER_CENTER,
+                    class,
+                    Face::Display.at(size::LABEL),
+                    ink,
+                );
+                if on {
+                    painter.rect_stroke(
+                        rect,
+                        0,
+                        Stroke::new(2.0, colour::TEXT_STRONG),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            let response = response
+                .on_hover_text(weapon)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, class)
+            });
+            if response.clicked() {
+                draft.lineup.ability = (!on).then(|| class.to_owned());
             }
         }
     });

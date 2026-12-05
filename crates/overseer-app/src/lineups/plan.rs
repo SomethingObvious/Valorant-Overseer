@@ -4,9 +4,12 @@ use overseer_ui::{Face, art, caps_text, caps_width, colour, motion, size, space}
 
 use super::areas::Reach;
 use super::shapes::{self, KINDS, Square};
-use super::{Mode, Place, SPIKE, View, ability, areas, face, sight, spike};
+use super::{
+    GUNS, Mode, Place, ROOM, SPIKE, TILT, View, ability, areas, bullet, gun, portrait, sight,
+    spike, weapon,
+};
 use crate::controls;
-use crate::settings::MapTurn;
+use crate::settings::{MapTurn, Showing};
 
 const NAMED: f32 = 440.0;
 const MOST_POINTS: usize = 4000;
@@ -175,7 +178,10 @@ fn redrawn_words(map: &str, old: &[&str]) -> Option<String> {
 
 fn maps(ui: &mut Ui, atlas: &Atlas, view: &mut View) {
     let (names, turn) = ("Names (T)", "Turn (R)");
-    let tools = controls::chip_width(ui, names) + controls::chip_width(ui, turn) + space::SM;
+    let chips = controls::chip_width(ui, names)
+        + controls::chip_width(ui, turn)
+        + controls::chip_width(ui, Showing::Wallbangs.chip().0);
+    let tools = space::SM.mul_add(2.0, chips);
     let room = space::XL.mul_add(-2.0, ui.available_width() - tools);
     if room < TOOLS_BESIDE {
         let wide = ui.available_width();
@@ -223,6 +229,14 @@ fn map_tools(ui: &mut Ui, view: &mut View, (names, turn): (&str, &str)) {
     }
     if controls::chip(ui, turn, view.turned != 0).clicked() {
         view.turned = (view.turned + 1) % 4;
+    }
+    let showing = view.showing();
+    let (label, hover) = showing.chip();
+    if controls::chip(ui, label, showing != Showing::Both)
+        .on_hover_text(hover)
+        .clicked()
+    {
+        view.showing = Some(showing.next());
     }
 }
 
@@ -1253,6 +1267,10 @@ pub(super) fn land_mark(
     }
     painter.circle_filled(at, radius, colour::VOID.gamma_multiply(0.85));
     painter.circle_stroke(at, radius, Stroke::new(2.0, ink));
+    if lineup.agent == GUNS {
+        bullet(painter, at, radius * 1.3, ink);
+        return;
+    }
     let icon = lineup
         .ability
         .as_deref()
@@ -1279,13 +1297,21 @@ pub(super) fn stand_mark(
 ) {
     let square = Rect::from_center_size(at, vec2(half * 2.0, half * 2.0));
     painter.rect_filled(square, 0, colour::VOID);
-    face(
-        painter,
-        square.shrink(2.0),
-        &lineup.agent,
-        f32::from(ink.a()) / 255.0,
-        main,
-    );
+    let lit = f32::from(ink.a()) / 255.0;
+    if lineup.agent == GUNS {
+        // Solid, like an ability icon, since Riot's grey picture fades into
+        // the map this small.
+        let room = square.shrink(1.5).scale_from_center(ROOM);
+        let ink = Color32::WHITE.gamma_multiply(lit);
+        gun(
+            painter,
+            room,
+            (weapon(lineup.ability.as_deref()), true),
+            (ink, TILT),
+        );
+    } else {
+        portrait(painter, square.shrink(2.0), lineup, lit, main);
+    }
     painter.rect_stroke(square, 0, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
 }
 

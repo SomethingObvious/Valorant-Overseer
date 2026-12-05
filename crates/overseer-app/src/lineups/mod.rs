@@ -25,10 +25,10 @@ use overseer_core::{Ability, Atlas, Bridge, Clip, Drawing, Kit, Lineup};
 use overseer_ui::{art, colour};
 use serde::Deserialize;
 
-use crate::settings::{MapTurn, RedrawSettings};
+use crate::settings::{MapTurn, RedrawSettings, Showing};
 use crate::view;
 
-use pick::{ANY, SPIKE};
+use pick::{ANY, GUNS, SPIKE};
 pub(crate) use player::{Prefs, SIZES, SPEEDS, speed_name};
 pub(crate) use shapes::COLOURS;
 pub(crate) use sketch::swatch;
@@ -274,6 +274,11 @@ impl Draft {
     fn named(&self) -> String {
         let what = if self.lineup.agent == SPIKE {
             "Spike Plant".to_owned()
+        } else if self.lineup.agent == GUNS {
+            self.lineup
+                .ability
+                .as_ref()
+                .map_or_else(|| "Wallbang".to_owned(), |gun| format!("{gun} Wallbang"))
         } else {
             self.lineup
                 .ability
@@ -473,6 +478,10 @@ struct View {
     names_by_default: bool,
     area: Option<Color32>,
     names: Option<bool>,
+    showing_by_default: Showing,
+    /// Whether wallbangs, other lineups or both are shown, asked for since
+    /// Lineups opened, over the setting.
+    showing: Option<Showing>,
     /// Quarter turns clockwise asked for with Turn since Lineups opened, on
     /// top of the way the settings turn each map.
     turned: u8,
@@ -500,6 +509,7 @@ struct View {
 pub(crate) struct Look<'a> {
     pub(crate) turn: MapTurn,
     pub(crate) names: bool,
+    pub(crate) showing: Showing,
     pub(crate) area: Option<&'a str>,
     pub(crate) agent: &'a str,
     pub(crate) slow: bool,
@@ -510,6 +520,16 @@ pub(crate) struct Look<'a> {
 pub(crate) struct Lineups {
     load: Load,
     view: View,
+    kept: Kept,
+}
+
+/// The last lineups the backend sent, kept on disk so the screen shows at
+/// once next time while the backend starts. Saving still waits for it.
+#[derive(Debug, Default)]
+struct Kept {
+    looked: bool,
+    write: Option<String>,
+    written: String,
 }
 
 impl Lineups {
@@ -574,6 +594,7 @@ impl Lineups {
     fn take_look(&mut self, prefs: Prefs, look: Look<'_>) {
         (self.view.prefs, self.view.turn_to) = (prefs, look.turn);
         self.view.names_by_default = look.names;
+        self.view.showing_by_default = look.showing;
         self.view.area = look.area.map(shapes::ink);
         look.agent.clone_into(&mut self.view.default_agent);
         self.view.slow = look.slow;
@@ -641,9 +662,11 @@ impl Lineups {
             && waiting == id
         {
             let read = result.and_then(|value| {
-                serde_json::from_value::<Atlas>(value).map_err(|_| {
+                let atlas = serde_json::from_value::<Atlas>(value.clone()).map_err(|_| {
                     "The lineups came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned()
-                })
+                })?;
+                self.kept.write = Some(value.to_string());
+                Ok(atlas)
             });
             if let (Err(why), Load::Asking { kept: Some(_), .. }) = (&read, &self.load) {
                 self.view.said = Some((format!("Couldn't refresh the lineups. {why}"), true));
@@ -793,6 +816,7 @@ impl Lineups {
         Self {
             load: Load::Have(Box::new(atlas)),
             view,
+            kept: Kept::default(),
         }
     }
 
@@ -824,6 +848,7 @@ impl Lineups {
         // engine and its drivers took.
         overseer_native::let_go();
         self.view.names = None;
+        self.view.showing = None;
         self.view.turned = 0;
     }
 
@@ -849,6 +874,43 @@ impl Lineups {
             ));
         }
         self.ask(bridge);
+    }
+
+    fn keep(&mut self, root: &Path) {
+        let file = root.join(".overseer").join("lineups.json");
+        if let Some(text) = self.kept.write.take()
+            && text != self.kept.written
+            && file
+                .parent()
+                .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && crate::settings::write_whole(&file, &text)
+        {
+            self.kept.written = text;
+        }
+        if std::mem::replace(&mut self.kept.looked, true) {
+            return;
+        }
+        let read = || {
+            let raw = std::fs::read(&file).ok()?;
+            serde_json::from_slice::<Atlas>(&raw).ok().map(Box::new)
+        };
+        match &mut self.load {
+            Load::Idle => {
+                if let Some(atlas) = read() {
+                    self.view.settle(&atlas);
+                    self.load = Load::Have(atlas);
+                }
+            }
+            Load::Asking {
+                kept: kept @ None, ..
+            } => {
+                *kept = read();
+                if let Some(atlas) = kept.as_deref() {
+                    self.view.settle(atlas);
+                }
+            }
+            Load::Asking { .. } | Load::Have(_) | Load::Refused(_) => {}
+        }
     }
 
     fn done(&mut self, job: Job, value: &serde_json::Value) {
@@ -933,6 +995,7 @@ impl Lineups {
         (opacity, prefs, look): (f32, Prefs, Look<'_>),
     ) {
         self.take_look(prefs, look);
+        self.keep(root);
         self.view.reopen_failed();
         if let Some((shown, at)) = &self.view.viewing {
             self.view.viewing =
@@ -1199,6 +1262,10 @@ impl View {
         self.names.unwrap_or(self.names_by_default)
     }
 
+    fn showing(&self) -> Showing {
+        self.showing.unwrap_or(self.showing_by_default)
+    }
+
     fn side_panel(&mut self, ui: &Ui) -> Panel {
         let room = ui.available_width();
         let (least, default, most) = if room < NARROW {
@@ -1372,6 +1439,7 @@ impl View {
             .iter()
             .filter(|l| Some(&l.map) == self.map.as_ref())
             .filter(|l| self.agent.as_ref().is_none_or(|a| &l.agent == a))
+            .filter(|l| self.showing().keeps(l.agent == GUNS))
             .filter(|l| matches(l, &self.looking_for))
             .collect();
         shown.sort_by(|a, b| self.order.compare(a, b).then_with(|| a.title.cmp(&b.title)));
@@ -1426,6 +1494,14 @@ fn face(painter: &egui::Painter, rect: Rect, agent: &str, lit: f32, main: Option
             rect.height() * 0.4,
             Color32::WHITE.gamma_multiply(lit),
         );
+    } else if agent == GUNS {
+        painter.rect_filled(rect, 0, colour::BG_INSET.gamma_multiply(lit));
+        gun(
+            painter,
+            rect.scale_from_center(ROOM),
+            ("Vandal", false),
+            (Color32::WHITE.gamma_multiply(lit), TILT),
+        );
     } else if agent == ANY {
         painter.rect_filled(rect, 0, colour::BG_INSET.gamma_multiply(lit));
         let figure = main
@@ -1452,6 +1528,20 @@ fn face(painter: &egui::Painter, rect: Rect, agent: &str, lit: f32, main: Option
     }
 }
 
+/// Who throws a lineup, or for a wallbang the gun it is for.
+fn portrait(painter: &egui::Painter, rect: Rect, lineup: &Lineup, lit: f32, main: Option<&str>) {
+    if lineup.agent == GUNS {
+        gun(
+            painter,
+            rect.scale_from_center(ROOM),
+            (weapon(lineup.ability.as_deref()), false),
+            (Color32::WHITE.gamma_multiply(lit), TILT),
+        );
+    } else {
+        face(painter, rect, &lineup.agent, lit, main);
+    }
+}
+
 fn spike(painter: &egui::Painter, at: egui::Pos2, half: f32, ink: Color32) {
     if let Some(icon) = art::spike(painter.ctx()) {
         let [x, y] = art::SPIKE_CORE;
@@ -1463,6 +1553,96 @@ fn spike(painter: &egui::Painter, at: egui::Pos2, half: f32, ink: Color32) {
             ink,
         );
     }
+}
+
+/// How far a gun in a square is turned, muzzle up and to the left, which
+/// fits it along the diagonal about two fifths longer than lying flat.
+const TILT: f32 = std::f32::consts::FRAC_PI_4;
+
+/// How much of a square a gun gets, so it keeps clear of the edges.
+const ROOM: f32 = 0.95;
+
+/// A gun turned `angle` clockwise and balanced in the middle of `rect`,
+/// as big as fits whole. `solid` draws it as a white shape, like an
+/// ability icon.
+fn gun(
+    painter: &egui::Painter,
+    rect: Rect,
+    (weapon, solid): (&str, bool),
+    (ink, angle): (Color32, f32),
+) {
+    let picture = if solid {
+        art::weapon_shape(painter.ctx(), weapon)
+    } else {
+        art::weapon(painter.ctx(), weapon)
+    };
+    let Some(texture) = picture else {
+        return;
+    };
+    let size = texture.size_vec2().max(egui::vec2(1.0, 1.0));
+    // Halfway between its middle and its weight looks balanced, and keeps
+    // it about a fifth bigger than centring on the weight alone.
+    let core = (egui::Vec2::from(art::weapon_core(weapon)) + egui::vec2(0.5, 0.5)) / 2.0 * size;
+    let turn = egui::emath::Rot2::from_angle(angle);
+    let reach = [
+        egui::vec2(0.0, 0.0),
+        egui::vec2(size.x, 0.0),
+        egui::vec2(0.0, size.y),
+        size,
+    ]
+    .map(|corner| turn * (corner - core))
+    .iter()
+    .fold(egui::vec2(1e-3, 1e-3), |most, c| most.max(c.abs()));
+    let scale = (rect.width() / reach.x).min(rect.height() / reach.y) / 2.0;
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    mesh.add_rect_with_uv(
+        Rect::from_min_size(rect.center() - core * scale, size * scale),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        ink,
+    );
+    mesh.rotate(turn, rect.center());
+    painter.add(mesh);
+}
+
+/// A round standing on its base, where a wallbang's shot ends.
+fn bullet(painter: &egui::Painter, at: egui::Pos2, tall: f32, ink: Color32) {
+    let half = tall * 0.17;
+    let (top, bottom) = (at.y - tall / 2.0, at.y + tall / 2.0);
+    let shoulder = tall.mul_add(0.42, top);
+    let mut outline = vec![pos2(at.x - half, bottom), pos2(at.x + half, bottom)];
+    outline.extend((0..=8u8).map(|step| {
+        let turn = std::f32::consts::FRAC_PI_2 * f32::from(step) / 8.0;
+        pos2(
+            half.mul_add(turn.cos(), at.x),
+            (shoulder - top).mul_add(-turn.sin(), shoulder),
+        )
+    }));
+    outline.extend((1..=8u8).rev().map(|step| {
+        let turn = std::f32::consts::FRAC_PI_2 * f32::from(step) / 8.0;
+        pos2(
+            half.mul_add(-turn.cos(), at.x),
+            (shoulder - top).mul_add(-turn.sin(), shoulder),
+        )
+    }));
+    painter.add(egui::Shape::convex_polygon(
+        outline,
+        ink,
+        egui::Stroke::NONE,
+    ));
+    let rim = tall.mul_add(-0.2, bottom);
+    painter.hline(
+        at.x - half..=at.x + half,
+        rim,
+        egui::Stroke::new((tall * 0.07).max(1.0), colour::VOID),
+    );
+}
+
+/// The gun that stands for a wallbang's class, the Vandal when it has none.
+fn weapon(class: Option<&str>) -> &'static str {
+    pick::CLASSES
+        .iter()
+        .find(|(c, _)| Some(*c) == class)
+        .map_or("Vandal", |(_, w)| w)
 }
 
 fn ability<'a>(atlas: &'a Atlas, agent: &str, name: &str) -> Option<(&'a Kit, &'a Ability)> {
@@ -1641,6 +1821,71 @@ mod tests {
         screen.view.pending = Some((9, super::Job::Save));
         screen.answered(9, Err("yt-dlp couldn't download that video.".to_owned()));
         assert!(matches!(screen.view.mode, Mode::Edit(_)));
+    }
+
+    #[test]
+    fn the_showing_button_picks_wallbangs_or_lineups() {
+        let lineup = |agent: &str, ability: &str| Lineup {
+            id: Some(format!("{agent}-{ability}")),
+            map: "Ascent".to_owned(),
+            agent: agent.to_owned(),
+            ability: Some(ability.to_owned()),
+            title: ability.to_owned(),
+            ..Lineup::default()
+        };
+        let atlas = overseer_core::Atlas {
+            lineups: vec![lineup("Viper", "Snake Bite"), lineup(super::GUNS, "Rifle")],
+            ..overseer_core::Atlas::default()
+        };
+        let mut view = super::View {
+            map: Some("Ascent".to_owned()),
+            ..super::View::default()
+        };
+        let titles = |view: &super::View| -> Vec<String> {
+            view.shown(&atlas).iter().map(|l| l.title.clone()).collect()
+        };
+        assert_eq!(titles(&view), ["Rifle", "Snake Bite"]);
+        view.showing = Some(view.showing().next());
+        assert_eq!(titles(&view), ["Snake Bite"]);
+        view.showing = Some(view.showing().next());
+        assert_eq!(titles(&view), ["Rifle"]);
+        view.showing = None;
+        view.showing_by_default = crate::settings::Showing::Wallbangs;
+        assert_eq!(titles(&view), ["Rifle"]);
+
+        let mut draft = Draft::new("Ascent", Some(super::GUNS));
+        draft.lineup.site = Some("A".to_owned());
+        assert_eq!(draft.named(), "A Site Wallbang");
+        draft.lineup.ability = Some("Sniper".to_owned());
+        assert_eq!(draft.named(), "A Site Sniper Wallbang");
+    }
+
+    #[test]
+    fn the_last_lineups_show_before_the_backend_answers() {
+        let root = std::env::temp_dir().join("overseer-kept-lineups-test");
+        drop(std::fs::remove_dir_all(&root));
+        let mut first = Lineups {
+            load: Load::Asking { id: 3, kept: None },
+            ..Lineups::default()
+        };
+        first.answered(
+            3,
+            Ok(serde_json::json!({ "lineups": [{ "id": "b-1", "map": "Ascent", "agent": "Brimstone", "title": "A Main" }] })),
+        );
+        first.keep(&root);
+        let mut next = Lineups::default();
+        next.keep(&root);
+        let Load::Have(atlas) = &next.load else {
+            panic!("nothing kept from last time");
+        };
+        assert_eq!(atlas.lineups.len(), 1);
+        let mut asking = Lineups {
+            load: Load::Asking { id: 4, kept: None },
+            ..Lineups::default()
+        };
+        asking.keep(&root);
+        assert!(matches!(asking.load, Load::Asking { kept: Some(_), .. }));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

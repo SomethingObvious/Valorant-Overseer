@@ -924,6 +924,7 @@ fn show_lineups(ui: &mut Ui, lineups: &mut Lineups, bridge: &Bridge, turn: MapTu
             crate::lineups::Look {
                 turn,
                 names: false,
+                showing: crate::settings::Showing::Both,
                 area: None,
                 agent: "Brimstone",
                 slow: false,

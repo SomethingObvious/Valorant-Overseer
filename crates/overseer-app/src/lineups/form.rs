@@ -4,7 +4,9 @@ use overseer_ui::{Face, caps_text, colour, size, space};
 
 use super::player::{self, Player, Prefs};
 use super::side::{notice, title, words};
-use super::{Draft, Job, Measure, Mode, Place, Request, SPIKE, View, areas, pick, pictures, plan};
+use super::{
+    Draft, GUNS, Job, Measure, Mode, Place, Request, SPIKE, View, areas, pick, pictures, plan,
+};
 use crate::controls::{self, Tone};
 
 /// The page above the footer. Returns a request when the clip's source
@@ -36,6 +38,9 @@ pub(super) fn body(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
     section(ui, "Agent", !draft.lineup.agent.is_empty(), false);
     pick::agent(ui, atlas, draft, (main.as_deref(), default));
     if planted {
+    } else if draft.lineup.agent == GUNS {
+        section(ui, "Gun", draft.lineup.ability.is_some(), true);
+        pick::gun(ui, draft);
     } else if draft.lineup.agent.is_empty() {
         section(ui, "Utility", false, true);
         words(ui, "Pick the agent first.", colour::TEXT_FAINT);

@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 LOG = overseerlog.get_logger("brief")
 NORMS_PATH = Path(__file__).resolve().parent / "norms.json"
+SHIELDS_PATH = Path(__file__).resolve().parent / "shields.json"
+SPAWNS_PATH = Path(__file__).resolve().parent / "spawns.json"
 # A match detail numbers its rounds from 0.
 PISTOLS = (0, 12)
 OVERTIME = 24
@@ -86,6 +88,32 @@ def norms() -> dict[str, Any]:
     if not _NORMS:
         _NORMS.update(json.loads(NORMS_PATH.read_text(encoding="utf-8")))
     return _NORMS
+
+
+_SHIELDS: dict[str, Any] = {}
+
+
+def shields() -> dict[str, Any]:
+    """Return the shipped shield values, read once, or nothing when the file is missing."""
+    if not _SHIELDS:
+        try:
+            _SHIELDS.update(json.loads(SHIELDS_PATH.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            LOG.warning("no shield values in %s", SHIELDS_PATH.name)
+    return _SHIELDS
+
+
+_SPAWNS: dict[str, list[float]] = {}
+
+
+def spawns() -> dict[str, list[float]]:
+    """Return where each team spawns, by map, team and half, read once."""
+    if not _SPAWNS:
+        try:
+            _SPAWNS.update(json.loads(SPAWNS_PATH.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            LOG.warning("no spawns in %s", SPAWNS_PATH.name)
+    return _SPAWNS
 
 
 def band(tier: float | None) -> str | None:
@@ -192,21 +220,54 @@ Round = tuple[
     dict[int, dict[str, tuple[float, float]]],
     dict[str, Any] | None,
     dict[str, dict[str, Any]],
+    dict[str, float],
+    set[int],
 ]
 
 
+# A round's damage total is not one life's for these agents: Riot counts
+# damage they shrug off without a recorded death (Phoenix and KAY/O
+# ultimates, shots on Omen's ultimate, Iso's shield and duel), damage dealt to
+# a second life (Clove's ultimate), and damage they heal back
+# (Reyna, Sage, Miks, Veto).
+NO_DAMAGE_TEST = frozenset(
+    {"Phoenix", "KAY/O", "Clove", "Iso", "Omen", "Reyna", "Sage", "Miks", "Veto"}
+)
+
+
+# Kills a bigger shield could not have changed: mollies burn until the victim
+# dies, and Deadlock's ultimate records exactly the damage that kills.
+PAST_ANY_SHIELD = frozenset(
+    {
+        ("Brimstone", "Ability1"),
+        ("Phoenix", "Ability1"),
+        ("Killjoy", "GrenadeAbility"),
+        ("Viper", "GrenadeAbility"),
+        ("Gekko", "GrenadeAbility"),
+        ("KAY/O", "GrenadeAbility"),
+        ("Deadlock", "Ultimate"),
+    }
+)
+
+
 def rounds_of(md: dict[str, Any]) -> list[Round]:
-    """Each round in order with its kills, where everyone stood at each, its opening and its stats.
+    """Each round in order with its kills, spots, opening, stats and damage taken.
 
     The match is read once and kept on the cleaned match, so every player's
-    reads from it share the work. Spots are keyed by the kill's id.
+    reads from it share the work. Spots are keyed by the kill's id, and the
+    damage each player took counts overkill, as Riot does. It is left out for
+    anyone killed twice in the round, after a revive, and for the agents whose
+    kits heal, revive or soak damage. The last part names the kills, by id,
+    that no shield could have changed.
     """
     if "_rounds" not in md:
-        teams = {
-            str(p["subject"]): str(p.get("teamId") or "")
-            for p in md.get("players") or []
-            if isinstance(p, dict) and p.get("subject")
+        players = [p for p in md.get("players") or [] if isinstance(p, dict) and p.get("subject")]
+        teams = {str(p["subject"]): str(p.get("teamId") or "") for p in players}
+        agent = {
+            str(p["subject"]): UUID_TO_NAME.get(str(p.get("characterId") or "").lower())
+            for p in players
         }
+        lives = {who for who, name in agent.items() if name in NO_DAMAGE_TEST}
         out: list[Round] = []
         for rr in sorted(
             (r for r in md.get("roundResults") or [] if isinstance(r, dict)),
@@ -214,13 +275,299 @@ def rounds_of(md: dict[str, Any]) -> list[Round]:
         ):
             kills = _round_kills(rr)
             stats: dict[str, dict[str, Any]] = {}
+            hurt: dict[str, float] = defaultdict(float)
             for ps in rr.get("playerStats") or []:
                 if isinstance(ps, dict):
                     stats.setdefault(str(ps.get("subject") or ""), ps)
+                    for d in ps.get("damage") or []:
+                        if isinstance(d, dict) and math.isfinite(_number(d.get("damage"))):
+                            hurt[str(d.get("receiver") or "")] += _number(d.get("damage"))
+            twice = Counter(str(kill["victim"]) for _, kill in kills)
+            kept = {w: d for w, d in hurt.items() if w not in lives and twice[w] < 2}
             spots = {id(kill): _listed(kill) for _, kill in kills}
-            out.append((rr, kills, spots, _opening(rr, kills, teams), stats))
+            past = {
+                id(kill)
+                for _, kill in kills
+                if (
+                    agent.get(str(kill.get("killer") or "")),
+                    (kill.get("finishingDamage") or {}).get("damageItem"),
+                )
+                in PAST_ANY_SHIELD
+            }
+            out.append((rr, kills, spots, _opening(rr, kills, teams), stats, kept, past))
         md["_rounds"] = out
     return md["_rounds"]
+
+
+def _shield_margin(
+    add: Callable[[str, float, float], None],
+    kill: dict[str, Any],
+    *,
+    victim: str,
+    puuid: str,
+    by_player: dict[str, dict[str, Any]],
+    hurt: dict[str, float],
+    gun: str = "",
+) -> None:
+    """Count whether a gun or ability kill's hits fit inside a bigger shield's margin.
+
+    A light or regen death under 150 damage taken, or a bare one under 125,
+    is a death the next shield up would have lived through, for those hits.
+    A death on less damage than the shield needs is missing some, to decay or
+    a fall, and says nothing either way. A killer's count is kept again by
+    the buy their gun belongs to, since one player's pistol and rifle land
+    different hits.
+    """
+    if (kill.get("finishingDamage") or {}).get("damageType") not in ("Weapon", "Ability"):
+        return
+    econ = (by_player.get(victim) or {}).get("economy") or {}
+    shield = _shield(str(econ.get("armor") or "").lower()) if econ else "unknown"
+    if victim not in hurt:
+        return
+    taken = hurt[victim]
+    whose = "death" if victim == puuid else "kill"
+    buy = KILL_BUY.get(gun, KILL_BUY.get(GUN_CLASS.get(gun, ""))) if whose == "kill" else None
+    names = [f"{{}}_margin_{whose}", *([f"{{}}_margin_kill_{buy}"] if buy else [])]
+    if shield in ("light", "regen") and taken >= 125:
+        for name in names:
+            add(name.format("heavy"), float(taken < 150), 1.0)
+    elif shield == "none" and taken >= 100:
+        for name in names:
+            add(name.format("light"), float(taken < 125), 1.0)
+
+
+SHIELD_PRICE = {"none": 0, "light": 400, "regen": 650, "heavy": 1000}
+GUN_CLASS = {
+    "Vandal": "rifle",
+    "Phantom": "rifle",
+    "Bulldog": "burst rifle",
+    "Guardian": "burst rifle",
+    "Operator": "sniper",
+    "Outlaw": "sniper",
+    "Marshal": "sniper",
+    "Spectre": "smg",
+    "Stinger": "smg",
+    "Judge": "shotgun",
+    "Bucky": "shotgun",
+    "Shorty": "shotgun",
+    "Ares": "lmg",
+    "Odin": "lmg",
+    "Sheriff": "sheriff",
+    "Ghost": "pistol",
+    "Classic": "pistol",
+    "Frenzy": "pistol",
+    "Bandit": "pistol",
+}
+# The enemy buy a killer's gun belongs to. Shotguns are left out, since
+# their pellets land unlike anything else bought beside them.
+KILL_BUY = {
+    "pistol": "eco",
+    "sheriff": "eco",
+    "smg": "half",
+    "burst rifle": "half",
+    "Marshal": "half",
+    "rifle": "full",
+    "lmg": "full",
+    "Operator": "full",
+    "Outlaw": "full",
+}
+# Guns held because nothing better was affordable. Advice is for what a
+# player buys, so these never count as the gun they play.
+SAVE_GUNS = frozenset({"pistol", "sheriff"})
+GUN_WORD = {
+    "rifle": "a rifle",
+    "burst rifle": "a Bulldog or Guardian",
+    "sniper": "a sniper",
+    "smg": "an SMG",
+    "shotgun": "a shotgun",
+    "lmg": "an Odin or Ares",
+    "sheriff": "a Sheriff",
+    "pistol": "a pistol",
+}
+# How many kills of the usual share a player's own count is weighed against,
+# so a handful of kills only nudges the advice.
+SHIELD_PRIOR = 40.0
+
+
+def _margin(lists: list[list[dict[str, Any]]], read: str, usual: float) -> tuple[float, int]:
+    num = den = 0.0
+    for reads in lists:
+        for r in reads:
+            pair = (r.get("sums") or {}).get(read) if isinstance(r, dict) else None
+            if pair:
+                num, den = num + float(pair[0]), den + float(pair[1])
+    return (num + SHIELD_PRIOR * usual) / (den + SHIELD_PRIOR), int(den)
+
+
+def _shield_worth(wins: list[float], heavy_x: float, light_x: float) -> dict[str, float]:
+    light = wins[0] * light_x
+    return {
+        "none": 0.0,
+        "light": light,
+        "regen": light + wins[1] - wins[0],
+        "heavy": light + (wins[2] - wins[0]) * heavy_x,
+    }
+
+
+def _price(shield: str, carry: dict[str, float]) -> float:
+    # A shield that comes back free next round costs less than its sticker.
+    return SHIELD_PRICE[shield] * (1 - float(carry.get(shield, 0.0)))
+
+
+def _net(worth: dict[str, float], rate: float, carry: dict[str, float]) -> dict[str, float]:
+    return {s: w - rate * _price(s, carry) / 1000 for s, w in worth.items()}
+
+
+def _best_shield(worth: dict[str, float], rate: float, carry: dict[str, float]) -> str:
+    net = _net(worth, rate, carry)
+    return max(net, key=lambda s: net[s])
+
+
+# Agents whose kits heal teammates. Heavy's worth against regen moves with
+# the agent played and with a healer on either team, by the measured shifts
+# in the shield table's "adjust".
+HEALERS = frozenset({"Sage", "Skye", "Miks"})
+
+
+# A ranked game runs about this many rounds, to put a share of a round in games.
+GAME_ROUNDS = 22
+
+
+def _every(share: float) -> str:
+    games = 1 / (share * GAME_ROUNDS) if share > 0 else math.inf
+    if games > 50:
+        return "less than once in 50 games"
+    return f"about every {max(round(games), 1)} games"
+
+
+def shield_advice(
+    own: list[dict[str, Any]],
+    enemies: list[list[dict[str, Any]]],
+    agent: str = "",
+    *,
+    allies: tuple[str, ...] = (),
+    foes: tuple[str, ...] = (),
+    money: float = 1.0,
+    you: bool = True,
+) -> dict[str, Any] | None:
+    """Pick the shield to buy with each gun you play, for you against this team.
+
+    With you False it is for a teammate, and the words say them and their.
+
+    Shields are worth what they win in rounds, less their price at the going
+    rate for credits. Heavy's edge over light is its 25 extra health, so it
+    scales with how often kills land inside that margin: this team's kills,
+    and your own deaths, against everyone's. A bare player's edge from light
+    scales the same way. A shield's price is less the share of rounds it
+    comes back free in the next, and the bars are what each one is worth
+    after that price, in rounds per ten games. Money is the chance credits
+    kept now get spent in a later round, so near the end of a half the price
+    counts for less.
+    """
+    table = shields()
+    wins_by = table.get("wins") or {}
+    if not table or not own:
+        return None
+    rate = float(table["going_rate"]) * money
+    carry = table.get("carry") or {}
+    usual_h, usual_l = float(table["save_heavy"]), float(table["save_light"])
+    you_h, you_n = _margin([own], "heavy_margin_death", usual_h)
+    them_h, them_n = _margin(enemies, "heavy_margin_kill", usual_h)
+    you_l, _ = _margin([own], "light_margin_death", usual_l)
+    them_l, _ = _margin(enemies, "light_margin_kill", usual_l)
+    by_buy_usual = table.get("save_by_buy") or {}
+    adjust = table.get("adjust") or {}
+    mine = float((adjust.get("agent") or {}).get(agent, 0.0))
+    shift = mine
+    for key, team in (("healer on your team", allies), ("healer on theirs", foes)):
+        shift += float((adjust.get(key) or {}).get("yes" if HEALERS & set(team) else "no", 0.0))
+
+    def scale(buy: str) -> tuple[float, float]:
+        # An enemy's kills with this buy's guns, against everyone's with them,
+        # leaning on their kills with every gun where they have few.
+        usual = by_buy_usual.get(buy) or {}
+        uh, ul = float(usual.get("heavy", usual_h)), float(usual.get("light", usual_l))
+        bh = _margin(enemies, f"heavy_margin_kill_{buy}", them_h / usual_h * uh)[0]
+        bl = _margin(enemies, f"light_margin_kill_{buy}", them_l / usual_l * ul)[0]
+        return (
+            math.sqrt(you_h / usual_h * bh / uh),
+            math.sqrt(you_l / usual_l * bl / ul),
+        )
+
+    played: Counter[str] = Counter()
+    for r in own:
+        for gun, n in (r.get("carried") or {}).items():
+            if GUN_CLASS.get(gun) and GUN_CLASS[gun] not in SAVE_GUNS:
+                played[GUN_CLASS[gun]] += int(n)
+    picks: list[tuple[str, dict[str, str]]] = []
+    worth_full: dict[str, float] = {}
+    for cls, _ in played.most_common(2):
+        by_buy = {}
+        for buy in ("full", "half", "eco"):
+            wins = wins_by.get(f"{cls} vs {buy}") or wins_by.get(cls)
+            if wins:
+                worth = _shield_worth(wins, *scale(buy))
+                worth["heavy"] += shift
+                by_buy[buy] = _best_shield(worth, rate, carry)
+                if buy == "full" and not picks:
+                    worth_full = worth
+        if "full" in by_buy:
+            picks.append((cls, by_buy))
+    if not picks:
+        return None
+    by_shield: dict[str, list[str]] = {}
+    for cls, by_buy in picks:
+        by_shield.setdefault(by_buy["full"], []).append(GUN_WORD[cls])
+    headline = ", ".join(f"{shield} with {' or '.join(guns)}" for shield, guns in by_shield.items())
+    cls, by_buy = picks[0]
+    best = by_buy["full"]
+    more, less = ("regen", "light") if best == "light" else ("heavy", "regen")
+    gain = worth_full[more] - worth_full[less]
+    kept = rate * (_price(more, carry) - _price(less, carry)) / 1000
+    cost = SHIELD_PRICE[more] - SHIELD_PRICE[less]
+    without = {**worth_full, "heavy": worth_full["heavy"] - mine}
+    if money == 0:
+        reason = "Credits don't carry past this round, so this is the shield that wins the most."
+    elif mine < 0 and best == "regen" and _best_shield(without, rate, carry) == "heavy":
+        reason = f"Playing {agent}, heavy has won fewer rounds than regen and costs {cost} more."
+    elif best == "heavy":
+        reason = (
+            f"Heavy wins {'you' if you else 'them'} an extra round {_every(gain)}"
+            " against this team,"
+            f" and the {cost} it costs over regen is only worth a round {_every(kept)}."
+        )
+    elif gain <= 0:
+        reason = (
+            f"{more.capitalize()} wouldn't win you any more rounds here,"
+            f" and {less} is {cost} cheaper."
+        )
+    else:
+        reason = (
+            f"{more.capitalize()} would win {'you' if you else 'them'} an extra round"
+            f" {_every(gain)}"
+            f" against this team, but the {cost} {'you' if you else 'they'} keep"
+            f" is worth a round {_every(kept)}."
+        )
+    other = [
+        f"Against {'an' if buy == 'eco' else 'a'} {buy} buy, {shield}."
+        for buy, shield in by_buy.items()
+        if buy != "full" and shield != by_buy["full"]
+    ]
+    evidence = f"{'Your' if you else 'Their'} deaths {you_h:.0%}"
+    if them_n:
+        evidence += f" · this team {them_h:.0%}"
+    evidence += f" · usually {usual_h:.0%} · {you_n + them_n} kills read"
+    net = _net(worth_full, rate, carry)
+    return {
+        "headline": headline[:1].upper() + headline[1:],
+        "evidence": evidence,
+        "suggest": " ".join([reason, *other]).strip(),
+        "pick": best,
+        "worth": [
+            {"name": s, "rounds": round(net[s] * GAME_ROUNDS * 10, 1)}
+            for s in ("light", "regen", "heavy")
+        ],
+    }
 
 
 def _traded(kills: list[tuple[float, dict[str, Any]]], index: int, teams: dict[str, str]) -> bool:
@@ -358,23 +705,97 @@ def _unknifed(md: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Drop knife kills and a surrender's filler rounds, and count the filler rounds.
+def spawn_key(map_id: str, team: str, rr: dict[str, Any]) -> str:
+    """Name a team's spawn on a map for the round's half, as spawns.json keys it."""
+    n = int(rr.get("roundNum") or 0)
+    half = 0 if n < 12 else 1 if n < OVERTIME else 2 + n % 2
+    return f"{map_id}|{team}|{half}"
 
+
+# Kill snapshots spanning this long with the player inside this distance mean
+# they never moved, in Riot's map units (100 is about a metre).
+STILL_MS, STILL_UNITS, SPAWN_UNITS = 20000, 100, 1000
+
+
+def stood_still(rr: dict[str, Any], sub: str) -> tuple[float, float] | None:
+    """Where a player stood all round, if every kill's snapshot has them in one spot."""
+    seen = []
+    for when, kill in _round_kills(rr):
+        at = (
+            _xy(kill.get("victimLocation")) if kill.get("victim") == sub else _listed(kill).get(sub)
+        )
+        if at is not None and math.isfinite(when):
+            seen.append((when, at))
+    if len(seen) < 3 or seen[-1][0] - seen[0][0] < STILL_MS:
+        return None
+    first = seen[0][1]
+    if any(math.dist(first, at) >= STILL_UNITS for _, at in seen):
+        return None
+    return first
+
+
+def _uneven_round(rr: dict[str, Any], teams: dict[str, str], map_id: str) -> bool:
+    stats = [ps for ps in rr.get("playerStats") or [] if isinstance(ps, dict)]
+    if any(ps.get("wasAfk") or ps.get("stayedInSpawn") for ps in stats):
+        return True
+    # Every kill lists where each living player stood, so somebody in none of
+    # them who never killed or died was not in the game.
+    snaps = [kill for _, kill in _round_kills(rr) if kill.get("playerLocations")]
+    if len(snaps) >= 3:
+        seen = set()
+        for kill in snaps:
+            seen |= set(_listed(kill)) | {
+                str(kill.get("killer") or ""),
+                str(kill.get("victim") or ""),
+            }
+        if set(teams) - seen:
+            return True
+    for ps in stats:
+        sub = str(ps.get("subject") or "")
+        spot = spawns().get(spawn_key(map_id, teams.get(sub, ""), rr))
+        if not spot or any(
+            _number(d.get("damage")) > 0 for d in ps.get("damage") or [] if isinstance(d, dict)
+        ):
+            continue
+        still = stood_still(rr, sub)
+        if still and math.dist(still, (spot[0], spot[1])) < SPAWN_UNITS:
+            return True
+    return False
+
+
+def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Drop knife kills, a surrender's filler rounds and rounds that were not five against five.
+
+    A round goes when Riot flags anybody in it as AFK, when somebody stood in
+    spawn all round without doing damage, which Riot misses about one time in
+    four, or when somebody was in none of the round's kill snapshots, which is
+    how a disconnect looks. Four against five skews everybody's numbers.
     The live reads measure every match this way, and so does the research
     pipeline that will rebuild the norms they are compared against.
     """
     if "_filler" in md:
         return md, int(md["_filler"])
+    rounds = md.get("roundResults") or []
     filler = {
         i
-        for i, r in enumerate(md.get("roundResults") or [])
+        for i, r in enumerate(rounds)
         if isinstance(r, dict) and r.get("roundResult") == "Surrendered" and not _round_kills(r)
+    }
+    teams = {
+        str(p.get("subject")): str(p.get("teamId") or "")
+        for p in md.get("players") or []
+        if isinstance(p, dict)
+    }
+    map_id = str((md.get("matchInfo") or {}).get("mapId") or "")
+    uneven = {
+        i
+        for i, r in enumerate(rounds)
+        if i not in filler and isinstance(r, dict) and _uneven_round(r, teams, map_id)
     }
     md = _unknifed(md)
     rounds = md.get("roundResults") or []
-    real = [r for i, r in enumerate(rounds) if i not in filler and isinstance(r, dict)]
-    return {**md, "roundResults": real, "_filler": len(filler)}, len(filler)
+    real = [r for i, r in enumerate(rounds) if i not in filler | uneven and isinstance(r, dict)]
+    return {**md, "roundResults": real, "_filler": len(filler), "_uneven": len(uneven)}, len(filler)
 
 
 def match_reads(
@@ -423,7 +844,7 @@ def match_reads(
     unresolved = 0
     rounds_seen = 0
     shots: list[dict[str, int]] = []
-    for rr, kills, spots, opening, by_player in rounds_of(md):
+    for rr, kills, spots, opening, by_player, hurt, past in rounds_of(md):
         n = int(rr.get("roundNum") or 0)
         stats = by_player.get(puuid)
         side = _side(team, rr)
@@ -476,6 +897,18 @@ def match_reads(
             when = _number(kill.get("roundTime"))
             if math.isfinite(when) and (first is None or when < first):
                 first = when
+            if id(kill) not in past:
+                item = str((kill.get("finishingDamage") or {}).get("damageItem") or "")
+                gun = name_of(item) if item else None
+                _shield_margin(
+                    add,
+                    kill,
+                    victim=victim,
+                    puuid=puuid,
+                    by_player=by_player,
+                    hurt=hurt,
+                    gun=gun or "",
+                )
             if victim == puuid:
                 if math.isfinite(when):
                     add("death_t", when, 1.0)
@@ -553,7 +986,7 @@ def match_reads(
         "tier": me.get("competitiveTier"),
         "party_size": parties[str(party)] if party else None,
         "rounds": rounds_seen
-        if filler
+        if filler or md.get("_uneven")
         else int((me.get("stats") or {}).get("roundsPlayed") or rounds_seen),
         "carried": dict(carried),
         "unresolved_weapons": unresolved,
@@ -1585,6 +2018,55 @@ def round_context(board: dict[str, Any]) -> tuple[int | None, str | None]:
     return n, None
 
 
+MATCH_POINT = 12
+
+
+def _streak(results: list[bool | None]) -> str:
+    """Your team's last result and losing streak this half, as the shield table names it."""
+    if not results:
+        return "start"
+    lost = 0
+    for won in reversed(results):
+        if won is None:
+            return "?"
+        if won or lost == 3:
+            break
+        lost += 1
+    return f"L{lost}" if lost else "W"
+
+
+# Modes with competitive's economy: halftime after 12, overtime after 24.
+TWELVE_ROUND_HALVES = frozenset({"Competitive", "Unrated", "Premier"})
+# Modes where you buy a shield each round. The Range comes through as a match too.
+SHIELD_MODES = TWELVE_ROUND_HALVES | {"Swiftplay", "Custom"}
+
+
+def money_carries(
+    score: dict[str, Any], seen: dict[int, tuple[int, int]], mode: str = "Competitive"
+) -> float:
+    """Return what credits kept this round are worth, against the going rate.
+
+    The shield table measured it at each score and losing streak, from how
+    much more often teams that kept more won the match, put in rounds of this
+    round by how much this round decides the match. The round before
+    halftime, round 24 and every overtime round reset everyone's credits, so
+    keeping is worth nothing there. A pistol round has nothing to measure it
+    by and keeps the going rate, and so does any mode with another economy.
+    """
+    n = score.get("round")
+    if not isinstance(n, int) or n <= 0 or mode not in TWELVE_ROUND_HALVES:
+        return 1.0
+    if n == PISTOL_ROUNDS[1] - 1 or n >= 2 * MATCH_POINT:
+        return 0.0
+    ally, enemy = int(score.get("ally") or 0), int(score.get("enemy") or 0)
+    streak = _streak(_results(seen, n, "ally"))
+    table = shields().get("money") or {}
+    for key in (f"{ally}-{enemy}|{streak}", f"{ally}-{enemy}|?", f"{n}|{streak}", f"{n}|?"):
+        if key in table:
+            return float(table[key])
+    return 1.0
+
+
 def _results(seen: dict[int, tuple[int, int]], n: int, who: str) -> list[bool | None]:
     idx = 0 if who == "ally" else 1
     start = PISTOL_ROUNDS[1] if n >= PISTOL_ROUNDS[1] else PISTOL_ROUNDS[0]
@@ -1661,6 +2143,11 @@ def attach(board: dict[str, Any]) -> dict[str, Any]:
     other_side = {"attack": "defense", "defense": "attack"}.get(my_side or "")
     n, pistol_lost_by = round_context(board)
     seen = _SCORES.get(str(board.get("matchId") or ""), {})
+    against = [
+        list(p.get("reads") or [])
+        for p in board.get("players") or []
+        if isinstance(p, dict) and mine and str(p.get("team") or "") not in ("", mine)
+    ]
     for p in board.get("players") or []:
         if not isinstance(p, dict):
             continue
@@ -1712,6 +2199,29 @@ def attach(board: dict[str, Any]) -> dict[str, Any]:
                 agents_known=bool(counted) and all(counted),
                 matches=len(counted),
             )
+            # A pistol buy is a few hundred credits with no real shield choice in it.
+            pistol = n in PISTOL_ROUNDS or (n is None and board.get("state") == "PREGAME")
+            buying = (
+                str(board.get("mode") or "Competitive") in SHIELD_MODES
+                and board.get("map") != "The Range"
+            )
+            if (teammate or p.get("isSelf")) and buying and not pistol:
+                teams = [
+                    (str(q.get("team") or "") == mine, str(q.get("agent") or ""))
+                    for q in board.get("players") or []
+                    if isinstance(q, dict) and q is not p
+                ]
+                p["tendencies"]["shields"] = shield_advice(
+                    reads,
+                    against,
+                    agent,
+                    allies=tuple(a for ours, a in teams if ours),
+                    foes=tuple(a for ours, a in teams if not ours),
+                    money=money_carries(
+                        board.get("score") or {}, seen, str(board.get("mode") or "Competitive")
+                    ),
+                    you=bool(p.get("isSelf")),
+                )
             for row in p["brief"]:
                 row["scope"] = scope
             p["autoTags"] = list(p.get("autoTags") or []) + card_tags(p["tendencies"])
@@ -2379,6 +2889,223 @@ def tendencies(
     return out
 
 
+def _check_uneven() -> None:
+    def snap(t: int, at: tuple[int, int], victim: str = "x") -> dict[str, Any]:
+        return {
+            "roundTime": t,
+            "victim": victim,
+            "victimLocation": {"x": 9000, "y": 9000},
+            "playerLocations": [{"subject": "p", "location": {"x": at[0], "y": at[1]}}],
+        }
+
+    def round_with(n: int, at: tuple[int, int], **flags: bool) -> dict[str, Any]:
+        kills = [snap(t, at) for t in (5000, 15000, 40000)]
+        return {
+            "roundNum": n,
+            "playerStats": [
+                {"subject": "p", "kills": [], **flags},
+                {"subject": "x", "kills": kills},
+            ],
+        }
+
+    md = {
+        "matchInfo": {"mapId": "/Game/Maps/Test"},
+        "players": [{"subject": "p", "teamId": "Red"}, {"subject": "x", "teamId": "Blue"}],
+        "roundResults": [
+            round_with(0, (0, 0), wasAfk=True),
+            round_with(1, (50, 40)),
+            round_with(2, (5000, 5000)),
+            round_with(3, (5000, 5000), stayedInSpawn=True),
+            {
+                "roundNum": 4,
+                "playerStats": [
+                    {"subject": "p", "kills": []},
+                    {
+                        "subject": "x",
+                        "kills": [
+                            {
+                                "roundTime": t,
+                                "victim": "x",
+                                "victimLocation": {"x": 1, "y": 1},
+                                "playerLocations": [{"subject": "x", "location": {"x": 1, "y": 1}}],
+                            }
+                            for t in (5000, 15000, 40000)
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+    kept = dict(_SPAWNS)
+    _SPAWNS.clear()
+    _SPAWNS["/Game/Maps/Test|Red|0"] = [0.0, 0.0]
+    try:
+        clean, _ = cleaned(md)
+        left = [int(r["roundNum"]) for r in clean["roundResults"]]
+        check(left == [2] and clean["_uneven"] == 4, left)
+    finally:
+        _SPAWNS.clear()
+        _SPAWNS.update(kept)
+
+
+def _check_shields() -> None:
+    light = next(k for k, v in norms()["shields"].items() if v == "light")
+    by_player = {"v": {"economy": {"armor": light}}, "b": {"economy": {"armor": ""}}}
+    sums: dict[str, list[float]] = {}
+
+    def add(name: str, num: float, den: float) -> None:
+        cur = sums.setdefault(name, [0.0, 0.0])
+        cur[0], cur[1] = cur[0] + num, cur[1] + den
+
+    gun = {"finishingDamage": {"damageType": "Weapon"}}
+    bomb = {"finishingDamage": {"damageType": "Bomb"}}
+    for victim, kill, taken in (
+        ("v", gun, 140),
+        ("v", gun, 160),
+        ("b", gun, 110),
+        ("v", bomb, 100),
+        ("v", gun, 90),
+    ):
+        _shield_margin(
+            add, kill, victim=victim, puuid="me", by_player=by_player, hurt={victim: taken}
+        )
+    _shield_margin(add, gun, victim="v", puuid="v", by_player=by_player, hurt={"v": 130})
+    check(sums.get("heavy_margin_kill") == [1.0, 2.0], sums)
+    check(sums.get("light_margin_kill") == [1.0, 1.0], sums)
+    check(sums.get("heavy_margin_death") == [1.0, 1.0], sums)
+    sums.clear()
+    for weapon in ("Vandal", "Judge"):
+        _shield_margin(
+            add, gun, victim="v", puuid="me", by_player=by_player, hurt={"v": 140}, gun=weapon
+        )
+    check(sums.get("heavy_margin_kill_full") == [1.0, 1.0] and len(sums) == 2, sums)
+    hit = {"damage": 140, "receiver": "v"}
+    md = {
+        "players": [
+            {"subject": "p", "characterId": "eb93336a-449b-9c1b-0a54-a891f7921d69"},
+            {"subject": "v"},
+            {"subject": "k", "characterId": "cc8b64c8-4b25-4ff9-6e7f-37b4da43d235"},
+        ],
+        "roundResults": [
+            {
+                "roundNum": 0,
+                "playerStats": [
+                    {
+                        "subject": "k",
+                        "damage": [hit, {"damage": 90, "receiver": "p"}],
+                        "kills": [{"victim": "v"}],
+                    },
+                ],
+            },
+            {
+                "roundNum": 1,
+                "playerStats": [
+                    {
+                        "subject": "k",
+                        "damage": [hit],
+                        "kills": [
+                            {"victim": "v", "killer": "k"},
+                            {
+                                "victim": "v",
+                                "killer": "k",
+                                "finishingDamage": {
+                                    "damageType": "Ability",
+                                    "damageItem": "Ultimate",
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+    got = [r[5] for r in rounds_of(md)]
+    check(got == [{"v": 140.0}, {}], got)
+    named = [
+        [k.get("finishingDamage") is not None for _, k in r[1] if id(k) in r[6]]
+        for r in rounds_of(md)
+    ]
+    check(named == [[], [True]], named)
+
+    kept = dict(_SHIELDS)
+    _SHIELDS.clear()
+    _SHIELDS.update(
+        {
+            "going_rate": 0.017,
+            "save_heavy": 0.25,
+            "save_light": 0.45,
+            "wins": {
+                "rifle vs full": [0.019, 0.028, 0.031],
+                "rifle vs half": [0.019, 0.034, 0.05],
+                "smg vs full": [0.019, 0.028, 0.031],
+            },
+        }
+    )
+    try:
+        own = [{"carried": {"Vandal": 20}, "sums": {"heavy_margin_death": [5.0, 20.0]}}]
+        sprayers = [[{"sums": {"heavy_margin_kill": [40.0, 80.0]}}]]
+        tappers = [[{"sums": {"heavy_margin_kill": [5.0, 80.0]}}]]
+        spray = shield_advice(own, sprayers) or {}
+        tap = shield_advice(own, tappers) or {}
+        check(spray.get("headline") == "Heavy with a rifle", spray)
+        check(tap.get("headline") == "Regen with a rifle", tap)
+        check("Against a half buy, heavy." in str(tap.get("suggest")), tap)
+        check("Heavy wouldn't win you any more rounds here" in str(tap.get("suggest")), tap)
+        level = shield_advice(own, [[{"sums": {"heavy_margin_kill": [20.0, 80.0]}}]]) or {}
+        check("but the 350 you keep is worth a round about" in str(level.get("suggest")), level)
+        last = shield_advice(own, [[{"sums": {"heavy_margin_kill": [20.0, 80.0]}}]], money=0.0)
+        check((last or {}).get("pick") == "heavy", "no round after this one to save for")
+        check(money_carries({"round": 24, "ally": 12, "enemy": 11}, {}) == 0.0, "12-11")
+        check(money_carries({"round": 12, "ally": 6, "enemy": 5}, {}) == 0.0, "before halftime")
+        check(money_carries({"round": 27, "ally": 13, "enemy": 13}, {}) == 0.0, "overtime")
+        check(money_carries({"round": 18, "ally": 12, "enemy": 5}, {}) == 1.0, "nothing measured")
+        swift = money_carries({"round": 12, "ally": 6, "enemy": 5}, {}, "Swiftplay")
+        check(swift == 1.0, "swiftplay")
+        check(money_carries({"round": 23, "ally": 11, "enemy": 11}, {}) == 1.0, "11-11")
+        check(money_carries({}, {}) == 1.0, "before the match")
+        # Won rounds 1 and 2, lost 3 and 4: two losses running.
+        history = {1: (0, 0), 2: (1, 0), 3: (2, 0), 4: (2, 1), 5: (2, 2)}
+        check(_streak(_results(history, 5, "ally")) == "L2", _results(history, 5, "ally"))
+        check(_streak(_results({5: (1, 2)}, 5, "ally")) == "?", "missed rounds")
+        check(_streak(_results({}, 13, "ally")) == "start", "a new half")
+        _SHIELDS["money"] = {"2-2|L2": 1.8, "2-2|?": 1.2, "5|?": 0.9}
+        check(money_carries({"round": 5, "ally": 2, "enemy": 2}, history) == 1.8, "measured")
+        check(money_carries({"round": 5, "ally": 2, "enemy": 2}, {}) == 1.2, "streak unknown")
+        check(money_carries({"round": 5, "ally": 1, "enemy": 3}, {}) == 0.9, "score unmeasured")
+        del _SHIELDS["money"]
+        check("the 350 it costs over regen is only worth" in str(spray.get("suggest")), spray)
+        two = [{"carried": {"Vandal": 20, "Spectre": 9}}]
+        check(
+            (shield_advice(two, tappers) or {}).get("headline") == "Regen with a rifle or an SMG",
+            "one shield, two guns",
+        )
+        check(shield_advice([], sprayers) is None, "no history, no advice")
+        # Their rifle kills land inside heavy's margin even though their kills overall don't.
+        rifles = [
+            [{"sums": {"heavy_margin_kill": [5.0, 80.0], "heavy_margin_kill_full": [60.0, 80.0]}}]
+        ]
+        check((shield_advice(own, rifles) or {}).get("pick") == "heavy", "their rifle kills")
+        saving = [{"carried": {"Classic": 40, "Vandal": 10}}]
+        check(
+            (shield_advice(saving, tappers) or {}).get("headline") == "Regen with a rifle",
+            "a pistol held to save is not the gun they play",
+        )
+        check(spray.get("pick") == "heavy" and len(spray.get("worth") or []) == 3, spray)
+        _SHIELDS["adjust"] = {"agent": {"Clove": -0.01}, "healer on theirs": {"yes": 0.01}}
+        clove = shield_advice(own, sprayers, "Clove") or {}
+        check(clove.get("pick") == "regen" and "Playing Clove" in str(clove.get("suggest")), clove)
+        even = [[{"sums": {"heavy_margin_kill": [20.0, 80.0]}}]]
+        healed = shield_advice(own, even, "Jett", foes=("Sage",)) or {}
+        check(healed.get("pick") == "heavy", "a healer on their team")
+        del _SHIELDS["adjust"]
+        # A shield that always comes back free costs nothing, so it wins.
+        check(_best_shield({"none": 0.0, "regen": 0.01}, 0.017, {"regen": 1.0}) == "regen", "free")
+        check(_best_shield({"none": 0.0, "regen": 0.01}, 0.017, {}) == "none", "sticker price")
+    finally:
+        _SHIELDS.clear()
+        _SHIELDS.update(kept)
+
+
 def _fixture(rounds: list[dict[str, Any]], *, stats_for: dict[int, set[str]] | None = None) -> Any:
     subjects = [f"p{i}" for i in range(10)]
     players = [
@@ -2587,6 +3314,7 @@ def _self_check() -> None:
         "a knifed vote round is real",
     )
     check(cleaned(kept) == (kept, 0), "a second pass changes nothing")
+    _check_uneven()
     junk = {**knifed, "roundResults": [None, *knifed["roundResults"]]}
     kept, filler = cleaned(junk)
     check(filler == 1 and kept["roundResults"][0]["roundResult"] == "Eliminated", kept)
@@ -2604,6 +3332,7 @@ def _self_check() -> None:
     check(
         cleaned(stab)[0]["roundResults"][0]["playerStats"][0]["damage"] == [other], "knifed hits go"
     )
+    _check_shields()
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
 
     guns = {"finishingDamage": {"damageType": "Weapon"}}
@@ -2836,11 +3565,25 @@ def _self_check() -> None:
     sc = round_one["players"][0]["tendencies"]
     check(sc["title"] == "Your history" and sc["buy"]["label"] == "Pistol · 24 past rounds", sc)
     check(sc["buy"]["guns"] == "Ghost / Sheriff: 12/24 each" and sc["habits"], sc)
+    check("shields" not in sc, "no shield card on a pistol")
     round_five["players"] = [{"puuid": "p0", "team": "Red", "reads": rows_lost, "isSelf": True}]
     attach(round_five)
     sc = round_five["players"][0]["tendencies"]
     check(sc["buy"] is None and sc["empty"] == "" and sc["main"] is None, sc)
     check(sc["habits"] and all(not h["suggest"] for h in sc["habits"]), "no coaching on own card")
+    real = globals()["shield_advice"]
+    globals()["shield_advice"] = lambda *_a, **k: {"you": k["you"]}
+    for where, want in (({}, [True, False, None]), ({"map": "The Range"}, [None] * 3)):
+        lobby = {**round_five, **where, "selfTeam": "Red"}
+        lobby["players"] = [
+            {"puuid": "p0", "team": "Red", "reads": rows, "isSelf": True},
+            {"puuid": "p1", "team": "Red", "reads": rows},
+            {"puuid": "p2", "team": "Blue", "reads": rows},
+        ]
+        attach(lobby)
+        got = [(q["tendencies"].get("shields") or {}).get("you") for q in lobby["players"]]
+        check(got == want, (where, got))
+    globals()["shield_advice"] = real
     seen = {1: (0, 0), 2: (0, 1), 3: (0, 2), 4: (1, 2), 5: (1, 3)}
     check(round_ctx(seen, 1, "ally") == "pistol", "pistol ctx")
     check(round_ctx(seen, 2, "ally") == "second|lost", round_ctx(seen, 2, "ally"))

@@ -99,6 +99,62 @@ impl MapTurn {
     }
 }
 
+/// Which saved lineups the map shows: utility and plants, wallbangs, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Showing {
+    #[default]
+    Both,
+    Lineups,
+    Wallbangs,
+}
+
+impl Showing {
+    pub(crate) const ALL: [Self; 3] = [Self::Both, Self::Lineups, Self::Wallbangs];
+
+    pub(crate) const fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Both => (
+                "Lineups and Wallbangs",
+                "Start with both on the map. The button beside Turn switches it until you leave Lineups",
+            ),
+            Self::Lineups => (
+                "Lineups Only",
+                "Start with only utility lineups and Spike plants on the map",
+            ),
+            Self::Wallbangs => ("Wallbangs Only", "Start with only wallbangs on the map"),
+        }
+    }
+
+    /// The button on the map's words, and what it says on hover.
+    pub(crate) const fn chip(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Both => (
+                "Both",
+                "Showing lineups and wallbangs. Click for lineups only",
+            ),
+            Self::Lineups => ("Lineups", "Showing lineups only. Click for wallbangs only"),
+            Self::Wallbangs => ("Wallbangs", "Showing wallbangs only. Click for both"),
+        }
+    }
+
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Both => Self::Lineups,
+            Self::Lineups => Self::Wallbangs,
+            Self::Wallbangs => Self::Both,
+        }
+    }
+
+    pub(crate) const fn keeps(self, wallbang: bool) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Lineups => !wallbang,
+            Self::Wallbangs => wallbang,
+        }
+    }
+}
+
 pub(crate) const GAMES_READ: [u16; 3] = [5, 10, 20];
 /// The choices for how many days back those games may go, 0 for any age.
 pub(crate) const GAMES_WITHIN: [u16; 5] = [7, 14, 30, 90, 0];
@@ -338,6 +394,7 @@ pub(crate) struct LineupSettings {
     pub(crate) clip_size: f32,
     pub(crate) map_turn: MapTurn,
     pub(crate) names_on_map: bool,
+    pub(crate) shown_on_map: Showing,
     pub(crate) area_colour: Option<String>,
     pub(crate) default_agent: String,
     #[serde(flatten)]
@@ -370,6 +427,7 @@ impl Default for LineupSettings {
             clip_size: 0.63,
             map_turn: MapTurn::Attack,
             names_on_map: true,
+            shown_on_map: Showing::Both,
             area_colour: None,
             default_agent: "Brimstone".to_owned(),
             redraws: RedrawSettings::default(),

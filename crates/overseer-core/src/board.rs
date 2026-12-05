@@ -323,10 +323,40 @@ pub struct Tendencies {
     pub buy: Option<TendencyBuy>,
     /// Their spacing against peers, as a secondary line.
     pub style: Option<TendencyFinding>,
+    /// On your own card, the shield to buy with each gun you play, against
+    /// this team.
+    pub shields: Option<ShieldAdvice>,
     /// What to say when nothing earned a place, and empty otherwise.
     pub empty: Option<String>,
     /// The sample and how much of it was on this lobby's agent.
     pub footer: Option<String>,
+}
+
+/// The shield to buy on your own card, and what each one is worth.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShieldAdvice {
+    /// The shield with each gun you play.
+    pub headline: Option<String>,
+    /// The figures behind it, in a sentence.
+    pub evidence: Option<String>,
+    /// Why, in a sentence, and the eco or half buy pick when it differs.
+    pub suggest: Option<String>,
+    /// The shield to buy with your main gun against a full buy.
+    pub pick: Option<String>,
+    /// Light, regen and heavy, each with the rounds it wins per ten games
+    /// after its price.
+    pub worth: Vec<ShieldWorth>,
+}
+
+/// One shield's bar.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShieldWorth {
+    /// Light, regen or heavy.
+    pub name: String,
+    /// Rounds won per ten games after its price, which can be below zero.
+    pub rounds: f32,
 }
 
 /// A finding: the words, the figures under them, what to do about it.

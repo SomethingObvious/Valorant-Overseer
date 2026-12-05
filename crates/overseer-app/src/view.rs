@@ -9,7 +9,7 @@ use crate::hotkey;
 use crate::lineups::{COLOURS, SIZES, SPEEDS, speed_name, swatch};
 use crate::offline::Offline;
 use crate::overlay::Corner;
-use crate::settings::{Discord, MapTurn, Quality, Settings};
+use crate::settings::{Discord, MapTurn, Quality, Settings, Showing};
 #[cfg(test)]
 use crate::sort::Sort;
 #[cfg(test)]
@@ -963,6 +963,20 @@ fn lineup_maps(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
     ) {
         settings.lineups.redraws.mark_redrawn = !settings.lineups.redraws.mark_redrawn;
         changed = true;
+    }
+    for showing in Showing::ALL {
+        let (name, about) = showing.label();
+        if switch(
+            ui,
+            name,
+            about,
+            settings.lineups.shown_on_map == showing,
+            true,
+            still,
+        ) {
+            settings.lineups.shown_on_map = showing;
+            changed = true;
+        }
     }
     for turn in MapTurn::ALL {
         let (name, about) = turn.label();

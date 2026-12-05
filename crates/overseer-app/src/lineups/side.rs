@@ -2,9 +2,7 @@ use egui::{Align2, Color32, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use overseer_core::{Atlas, Lineup};
 use overseer_ui::{Face, caps_text, colour, motion, size, space};
 
-use super::{
-    Draft, Export, Job, Mode, Request, View, face, form, length, pictures, player, sketch,
-};
+use super::{Draft, Export, Job, Mode, Request, View, form, length, pictures, player, sketch};
 use crate::controls::{self, Tone};
 
 const ROW: f32 = 46.0;
@@ -393,7 +391,7 @@ fn row(
     };
     painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 0, rail);
     let portrait = Rect::from_min_size(rect.min + vec2(8.0, 5.0), vec2(36.0, 36.0));
-    face(painter, portrait, &lineup.agent, 1.0, main);
+    super::portrait(painter, portrait, lineup, 1.0, main);
     if marked {
         super::plan::badge(painter, portrait.right_top() + vec2(-2.0, 2.0));
     }

@@ -44,11 +44,58 @@ pub fn card(ctx: &Context, name: &str) -> Option<TextureHandle> {
     })
 }
 
-/// A weapon's picture, fetched from valorant-api through the backend.
+/// The guns a wallbang can be for, bound so they show at once, cut to
+/// their edges and 256 pixels wide.
+const GUNS: [(&str, &[u8]); 3] = [
+    ("odin", include_bytes!("../assets/guns/odin.png")),
+    ("operator", include_bytes!("../assets/guns/operator.png")),
+    ("vandal", include_bytes!("../assets/guns/vandal.png")),
+];
+
+/// Where each bound gun's weight sits in its picture, as a share of its
+/// width and height: the middle of its opacity, measured off the files.
+const GUN_CORES: [(&str, [f32; 2]); 3] = [
+    ("odin", [0.5818, 0.3873]),
+    ("operator", [0.647, 0.408]),
+    ("vandal", [0.5908, 0.3304]),
+];
+
+/// Where a gun's weight sits in its picture, the middle for one not bound.
+#[must_use]
+pub fn weapon_core(name: &str) -> [f32; 2] {
+    let key = slug(name);
+    GUN_CORES
+        .iter()
+        .find(|(known, _)| *known == key)
+        .map_or([0.5, 0.5], |(_, core)| *core)
+}
+
+/// A weapon's picture, bound or fetched from valorant-api through the
+/// backend. The bound ones keep mipmaps, since the map draws them small.
 #[must_use]
 pub fn weapon(ctx: &Context, name: &str) -> Option<TextureHandle> {
+    let key = slug(name);
+    if let Some((_, bytes)) = GUNS.iter().find(|(known, _)| *known == key) {
+        let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        return cached_with(ctx, &format!("weapon:{key}"), options, || decode(bytes));
+    }
     fetched(ctx, Kind::Weapon, "weapon", name, |dir, key| {
         raw(dir, "weapons", key)
+    })
+}
+
+/// A bound gun as a white shape on clear, for drawing small and tinted.
+#[must_use]
+pub fn weapon_shape(ctx: &Context, name: &str) -> Option<TextureHandle> {
+    let key = slug(name);
+    let (_, bytes) = GUNS.iter().find(|(known, _)| *known == key)?;
+    let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    cached_with(ctx, &format!("weapon-shape:{key}"), options, || {
+        let mut image = decode(bytes)?;
+        for pixel in &mut image.pixels {
+            *pixel = egui::Color32::from_white_alpha(pixel.a());
+        }
+        Some(image)
     })
 }
 
@@ -603,7 +650,7 @@ fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CARDS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, decode, save_png,
+        CARDS, GUNS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, decode, save_png,
         set_fetched_dir, wanted,
     };
 
@@ -653,5 +700,8 @@ mod tests {
             assert!(decode(bytes).is_some(), "tier {tier} did not decode");
         }
         assert!(decode(SPIKE).is_some(), "the Spike did not decode");
+        for (gun, bytes) in GUNS {
+            assert!(decode(bytes).is_some(), "the {gun} did not decode");
+        }
     }
 }

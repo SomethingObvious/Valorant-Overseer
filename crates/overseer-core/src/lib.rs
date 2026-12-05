@@ -10,8 +10,9 @@ pub mod profile;
 
 pub use board::{
     AutoTag, Board, BriefLine, Encounter, Evidence, LockProgress, MapWinRate, Meeting, Party,
-    Player, Reading, Saved, Score, Session, SessionPoint, Skin, StackGuess, Streak, TeamStats,
-    Tendencies, TendencyBuy, TendencyFinding, TendencyGun, TopAgent, WeaponSkin,
+    Player, Reading, Saved, Score, Session, SessionPoint, ShieldAdvice, ShieldWorth, Skin,
+    StackGuess, Streak, TeamStats, Tendencies, TendencyBuy, TendencyFinding, TendencyGun, TopAgent,
+    WeaponSkin,
 };
 pub use bridge::{Bridge, Event, Status};
 pub use games::{Game, Line, Recent, Usual};

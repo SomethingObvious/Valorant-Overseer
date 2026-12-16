@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "overseer-app"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "overseer-core"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "overseer-native"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "windows",
  "windows-core",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "overseer-setup"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "overseer-ui"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "egui",
  "image",

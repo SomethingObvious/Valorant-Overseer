@@ -90,6 +90,10 @@ pub struct SharedState {
     viewport_from_window: HashMap<WindowId, ViewportId>,
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
+
+    /// Overseer: seconds immediate viewports waited for the screen since the
+    /// last frame time was reported, which isn't time spent on the frame.
+    immediate_vsync_secs: f32,
 }
 
 pub type Viewports = egui::OrderedViewportIdMap<Viewport>;
@@ -329,6 +333,7 @@ impl<'app> WgpuWinitApp<'app> {
             painter,
             focused_viewport: Some(ViewportId::ROOT),
             resized_viewport: None,
+            immediate_vsync_secs: 0.0,
         }));
 
         {
@@ -674,6 +679,8 @@ impl WgpuWinitRunning<'_> {
                 } = integration.update_logic_only(app.as_mut(), raw_input);
 
                 let mut shared_mut = shared.borrow_mut();
+                // Overseer: no frame of this window was drawn to count it in.
+                shared_mut.immediate_vsync_secs = 0.0;
                 let SharedState { viewports, .. } = &mut *shared_mut;
 
                 if let Some(viewport) = viewports.get_mut(&viewport_id) {
@@ -729,8 +736,11 @@ impl WgpuWinitRunning<'_> {
             viewports,
             painter,
             viewport_from_window,
+            immediate_vsync_secs,
             ..
         } = &mut *shared_mut;
+        // Overseer: left out of the frame time that is reported below.
+        let immediate_vsync_secs = core::mem::take(immediate_vsync_secs);
 
         let FullOutput {
             platform_output,
@@ -835,7 +845,7 @@ impl WgpuWinitRunning<'_> {
             .and_then(|id| viewports.get(id))
             .and_then(|vp| vp.window.as_ref());
 
-        integration.report_frame_time(frame_timer.total_time_sec() - vsync_secs); // don't count auto-save time as part of regular frame time
+        integration.report_frame_time(frame_timer.total_time_sec() - vsync_secs - immediate_vsync_secs); // don't count auto-save time as part of regular frame time
 
         integration.maybe_autosave(app.as_mut(), window.map(|w| w.as_ref()));
 
@@ -1174,6 +1184,7 @@ fn render_immediate_viewport(
         viewports,
         painter,
         viewport_from_window,
+        immediate_vsync_secs,
         ..
     } = &mut *shared_mut;
 
@@ -1200,7 +1211,8 @@ fn render_immediate_viewport(
     }
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
-    painter.paint_and_update_textures(
+    // Overseer: added up, to leave it out of the frame time.
+    *immediate_vsync_secs += painter.paint_and_update_textures(
         ids.this,
         pixels_per_point,
         [0.0, 0.0, 0.0, 0.0],

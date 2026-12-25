@@ -5,6 +5,7 @@
 //! backend fetches, cut to the same sizes and frames the bound art was.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -24,13 +25,24 @@ pub fn agent(ctx: &Context, name: &str) -> Option<TextureHandle> {
 }
 
 /// The killfeed crop for an agent, two wide by one tall and tight on the face.
+/// It comes near the size it's drawn at, `wide` points.
 #[must_use]
-pub fn killfeed(ctx: &Context, name: &str) -> Option<TextureHandle> {
-    named(ctx, "killfeed", &KILLFEED, name).or_else(|| {
-        fetched(ctx, Kind::Agent, "killfeed", name, |dir, key| {
+pub fn killfeed(ctx: &Context, name: &str, wide: f32) -> Option<TextureHandle> {
+    let key = slug(name);
+    if let Some((_, bytes)) = KILLFEED.iter().find(|(known, _)| *known == key) {
+        return near(ctx, &format!("killfeed:{key}"), wide, || decode(bytes));
+    }
+    let step = step(ctx, wide);
+    fetched(
+        ctx,
+        Kind::Agent,
+        &format!("killfeed:{step}"),
+        name,
+        |dir, key| {
             killfeed_from(raw(dir, "killfeed", key), raw(dir, "agents", key))
-        })
-    })
+                .map(|face| shrunk(face, step))
+        },
+    )
 }
 
 /// An agent's card for the top of the panel, eyes to chin at 2.4 to 1, since
@@ -71,26 +83,29 @@ pub fn weapon_core(name: &str) -> [f32; 2] {
 }
 
 /// A weapon's picture, bound or fetched from valorant-api through the
-/// backend. The bound ones keep mipmaps, since the map draws them small.
+/// backend. It comes near the size it's drawn at, `wide` points.
 #[must_use]
-pub fn weapon(ctx: &Context, name: &str) -> Option<TextureHandle> {
+pub fn weapon(ctx: &Context, name: &str, wide: f32) -> Option<TextureHandle> {
     let key = slug(name);
     if let Some((_, bytes)) = GUNS.iter().find(|(known, _)| *known == key) {
-        let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-        return cached_with(ctx, &format!("weapon:{key}"), options, || decode(bytes));
+        return near(ctx, &format!("weapon:{key}"), wide, || decode(bytes));
     }
-    fetched(ctx, Kind::Weapon, "weapon", name, |dir, key| {
-        raw(dir, "weapons", key)
-    })
+    let step = step(ctx, wide);
+    fetched(
+        ctx,
+        Kind::Weapon,
+        &format!("weapon:{step}"),
+        name,
+        |dir, key| raw(dir, "weapons", key).map(|gun| shrunk(gun, step)),
+    )
 }
 
-/// A bound gun as a white shape on clear, for drawing small and tinted.
+/// A bound gun as a white shape on clear, for drawing tinted, `wide` points.
 #[must_use]
-pub fn weapon_shape(ctx: &Context, name: &str) -> Option<TextureHandle> {
+pub fn weapon_shape(ctx: &Context, name: &str, wide: f32) -> Option<TextureHandle> {
     let key = slug(name);
     let (_, bytes) = GUNS.iter().find(|(known, _)| *known == key)?;
-    let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-    cached_with(ctx, &format!("weapon-shape:{key}"), options, || {
+    near(ctx, &format!("weapon-shape:{key}"), wide, || {
         let mut image = decode(bytes)?;
         for pixel in &mut image.pixels {
             *pixel = egui::Color32::from_white_alpha(pixel.a());
@@ -172,6 +187,14 @@ pub fn failed(asked: Asked, now: f64) {
     }
 }
 
+/// Some art came, so what was missing is looked for again at once.
+pub fn arrived(ctx: &Context) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|store| store.insert_temp(egui::Id::new(ARRIVED), now));
+}
+
+const ARRIVED: &str = "art-arrived";
+
 fn fetched(
     ctx: &Context,
     kind: Kind,
@@ -183,9 +206,13 @@ fn fetched(
     let dir = FETCHED.get().filter(|_| !key.is_empty())?;
     let looked = egui::Id::new(("art-looked", use_, &key));
     let now = ctx.input(|i| i.time);
-    let due = ctx
-        .data(|store| store.get_temp::<f64>(looked))
-        .is_none_or(|at| now - at >= LOOK_AGAIN);
+    let (last, arrived) = ctx.data(|store| {
+        (
+            store.get_temp::<f64>(looked),
+            store.get_temp::<f64>(egui::Id::new(ARRIVED)),
+        )
+    });
+    let due = last.is_none_or(|at| now - at >= LOOK_AGAIN || arrived.is_some_and(|a| at < a));
     let found = cached(ctx, &format!("{use_}-fetched:{key}"), || {
         due.then(|| make(dir, &key)).flatten()
     });
@@ -196,6 +223,9 @@ fn fetched(
             if wanted.1.get(&asked).is_none_or(|again| now >= *again) {
                 wanted.1.insert(asked.clone(), f64::INFINITY);
                 wanted.0.push(asked);
+                // The app reads the list before it draws, so it takes one
+                // more frame to see this.
+                ctx.request_repaint();
             }
         }
     }
@@ -327,10 +357,12 @@ fn resized(picture: &egui::ColorImage, size: [usize; 2]) -> egui::ColorImage {
     egui::ColorImage::from_rgba_premultiplied(size, out.as_raw())
 }
 
-/// The emblem for a tier, if it is one Riot has an emblem for.
+/// The emblem for a tier, if it is one Riot has an emblem for, near the size
+/// it's drawn at, `wide` points.
 #[must_use]
-pub fn rank(ctx: &Context, tier: u32) -> Option<TextureHandle> {
-    texture(ctx, &format!("rank:{tier}"), emblem(tier)?)
+pub fn rank(ctx: &Context, tier: u32, wide: f32) -> Option<TextureHandle> {
+    let bytes = emblem(tier)?;
+    near(ctx, &format!("rank:{tier}"), wide, || decode(bytes))
 }
 
 /// A tier's emblem blurred and white with [`GLOW_PAD`] of room each side, for
@@ -358,7 +390,9 @@ pub fn warm(ctx: &Context) {
         .name("overseer-art".to_owned())
         .spawn(move || {
             for (tier, _bytes) in RANKS {
-                let _emblem = rank(&ctx, tier);
+                for wide in [32.0, 64.0] {
+                    let _emblem = rank(&ctx, tier, wide);
+                }
                 let _glow = rank_glow(&ctx, tier);
             }
         });
@@ -451,12 +485,52 @@ pub fn mark(ctx: &Context) -> Option<TextureHandle> {
 /// is only the Spike, planted.
 const SPIKE: &[u8] = include_bytes!("../assets/spike.png");
 
-/// The Spike's icon, white on clear, for the caller to tint. It is drawn far
-/// smaller than it is, so it keeps mipmaps to stay sharp.
+/// The Spike's icon, white on clear, for the caller to tint, near the size
+/// it's drawn at, `wide` points.
 #[must_use]
-pub fn spike(ctx: &Context) -> Option<TextureHandle> {
-    let options = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-    cached_with(ctx, "spike", options, || decode(SPIKE))
+pub fn spike(ctx: &Context, wide: f32) -> Option<TextureHandle> {
+    near(ctx, "spike", wide, || decode(SPIKE))
+}
+
+/// A picture shrunk near the width it's drawn at.
+// egui makes no mipmaps, and one drawn under half its size loses thin lines.
+fn near(
+    ctx: &Context,
+    key: &str,
+    wide: f32,
+    make: impl FnOnce() -> Option<egui::ColorImage>,
+) -> Option<TextureHandle> {
+    let step = step(ctx, wide);
+    cached(ctx, &format!("{key}:{step}"), || {
+        make().map(|image| shrunk(image, step))
+    })
+}
+
+const STEPS: std::ops::RangeInclusive<u32> = 3..=12;
+
+/// The power of two at or above how wide something is drawn, in pixels.
+fn step(ctx: &Context, wide: f32) -> u32 {
+    let drawn = (wide * ctx.pixels_per_point()).max(1.0);
+    (drawn.log2().ceil() as u32).clamp(*STEPS.start(), *STEPS.end())
+}
+
+fn shrunk(image: egui::ColorImage, step: u32) -> egui::ColorImage {
+    let most = 2_usize.pow(step);
+    let [wide, high] = image.size;
+    if wide <= most {
+        return image;
+    }
+    resized(&image, [most, (high * most).div_ceil(wide)])
+}
+
+/// A picture from a local file near the size it's drawn at, `wide` points,
+/// for the ability icons.
+#[must_use]
+pub fn file_near(ctx: &Context, path: &str, wide: f32) -> Option<TextureHandle> {
+    let whole = file_pixels(ctx, path)?;
+    near(ctx, &format!("file:{path}"), wide, || {
+        Some((*whole).clone())
+    })
 }
 
 /// Where the middle of the Spike's core is in its icon, as a share of its
@@ -472,38 +546,60 @@ fn named(ctx: &Context, kind: &str, table: &[(&str, &[u8])], name: &str) -> Opti
     texture(ctx, &format!("{kind}:{key}"), bytes)
 }
 
+fn failed_lately(ctx: &Context, failed: egui::Id) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|store| store.get_temp::<f64>(failed))
+        .is_some_and(|at| now - at < ASK_AGAIN)
+}
+
+fn note_failure(ctx: &Context, failed: egui::Id) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|store| store.insert_temp(failed, now));
+}
+
 /// A picture from a local file, for the player cards the backend fetches. A
-/// file that fails is remembered, or it would be read again every frame.
+/// file that fails is left alone for a minute, or it would be read again every
+/// frame.
 #[must_use]
 pub fn file(ctx: &Context, path: &str) -> Option<TextureHandle> {
     let failed = egui::Id::new(("art-failed", path));
-    if ctx.data(|store| store.get_temp::<bool>(failed)).is_some() {
+    if failed_lately(ctx, failed) {
         return None;
     }
     let found = cached(ctx, &format!("file:{path}"), || {
+        opened(ctx, path, "");
         std::fs::read(path).ok().and_then(|bytes| decode(&bytes))
     });
     if found.is_none() {
-        ctx.data_mut(|store| store.insert_temp(failed, true));
+        note_failure(ctx, failed);
     }
     found
 }
 
 /// The pixels of a local picture, for code that reads them rather than draws
-/// them. Decoded once and kept, a file that fails included.
+/// them. Decoded once and kept, and a file that fails is left alone for a
+/// minute.
 #[must_use]
 pub fn file_pixels(ctx: &Context, path: &str) -> Option<std::sync::Arc<egui::ColorImage>> {
     let id = egui::Id::new(("art-pixels", path));
-    if let Some(kept) =
-        ctx.data(|store| store.get_temp::<Option<std::sync::Arc<egui::ColorImage>>>(id))
-    {
-        return kept;
+    let failed = egui::Id::new(("art-pixels-failed", path));
+    if let Some(kept) = ctx.data(|store| store.get_temp::<std::sync::Arc<egui::ColorImage>>(id)) {
+        return Some(kept);
     }
+    if failed_lately(ctx, failed) {
+        return None;
+    }
+    opened(ctx, path, "");
     let image = std::fs::read(path)
         .ok()
         .and_then(|bytes| decode(&bytes))
         .map(std::sync::Arc::new);
-    ctx.data_mut(|store| store.insert_temp(id, image.clone()));
+    match &image {
+        Some(found) => {
+            ctx.data_mut(|store| store.insert_temp(id, found.clone()));
+        }
+        None => note_failure(ctx, failed),
+    }
     image
 }
 
@@ -518,10 +614,11 @@ pub fn file_where(
     keep: fn(egui::Color32) -> bool,
 ) -> Option<TextureHandle> {
     let failed = egui::Id::new(("art-failed", name, path));
-    if ctx.data(|store| store.get_temp::<bool>(failed)).is_some() {
+    if failed_lately(ctx, failed) {
         return None;
     }
     let found = cached(ctx, &format!("file-where:{name}:{path}"), || {
+        opened(ctx, path, name);
         let image = std::fs::read(path).ok().and_then(|bytes| decode(&bytes))?;
         let pixels = image
             .pixels
@@ -537,9 +634,52 @@ pub fn file_where(
         Some(egui::ColorImage::new(image.size, pixels))
     });
     if found.is_none() {
-        ctx.data_mut(|store| store.insert_temp(failed, true));
+        note_failure(ctx, failed);
     }
     found
+}
+
+/// Lets go of everything kept from a local picture, for one whose file has
+/// changed or that couldn't be read. `name` is the pick [`file_where`] made.
+pub fn forget(ctx: &Context, path: &str, name: &str) {
+    ctx.data_mut(|store| {
+        let near = STEPS.map(|step| format!("file:{path}:{step}"));
+        let whole = [format!("file:{path}"), format!("file-where:{name}:{path}")];
+        for key in near.chain(whole) {
+            store.remove::<TextureHandle>(egui::Id::new(("art", key.as_str())));
+        }
+        store.remove::<f64>(egui::Id::new(("art-failed", path)));
+        store.remove::<f64>(egui::Id::new(("art-pixels-failed", path)));
+        store.remove::<f64>(egui::Id::new(("art-failed", name, path)));
+        store.remove::<std::sync::Arc<egui::ColorImage>>(egui::Id::new(("art-pixels", path)));
+    });
+}
+
+/// The local pictures opened since the last [`forget_files`], as path and pick.
+type Opened = Vec<(String, String)>;
+
+const OPENED: &str = "art-opened";
+
+fn opened(ctx: &Context, path: &str, name: &str) {
+    ctx.data_mut(|store| {
+        store
+            .get_temp_mut_or_default::<Opened>(egui::Id::new(OPENED))
+            .push((path.to_owned(), name.to_owned()));
+    });
+}
+
+/// Lets go of every local picture but those in `keep`. One that's still drawn
+/// is read again.
+pub fn forget_files(ctx: &Context, keep: &[&str]) {
+    let id = egui::Id::new(OPENED);
+    let all = ctx.data_mut(|store| store.remove_temp::<Opened>(id).unwrap_or_default());
+    let (kept, gone): (Opened, Opened) = all
+        .into_iter()
+        .partition(|(path, _)| keep.contains(&path.as_str()));
+    for (path, name) in gone {
+        forget(ctx, &path, &name);
+    }
+    ctx.data_mut(|store| store.insert_temp(id, kept));
 }
 
 /// Writes a picture to a PNG file, for a map somebody exports.
@@ -549,9 +689,9 @@ pub fn file_where(
 /// When the file can't be created or written.
 pub fn save_png(path: &Path, image: &egui::ColorImage) -> std::io::Result<()> {
     let [width, height] = image.size;
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut encoder = png::Encoder::new(
-        file,
+        &mut file,
         u32::try_from(width).map_err(std::io::Error::other)?,
         u32::try_from(height).map_err(std::io::Error::other)?,
     );
@@ -564,8 +704,12 @@ pub fn save_png(path: &Path, image: &egui::ColorImage) -> std::io::Result<()> {
         .collect();
     encoder
         .write_header()
-        .and_then(|mut writer| writer.write_image_data(&bytes))
-        .map_err(std::io::Error::other)
+        .and_then(|mut writer| {
+            writer.write_image_data(&bytes)?;
+            writer.finish()
+        })
+        .map_err(std::io::Error::other)?;
+    file.flush()
 }
 
 /// Riot's default player card, for a row whose player has no card of their own.
@@ -607,51 +751,61 @@ fn cached(
     key: &str,
     make: impl FnOnce() -> Option<egui::ColorImage>,
 ) -> Option<TextureHandle> {
-    cached_with(ctx, key, TextureOptions::LINEAR, make)
-}
-
-fn cached_with(
-    ctx: &Context,
-    key: &str,
-    options: TextureOptions,
-    make: impl FnOnce() -> Option<egui::ColorImage>,
-) -> Option<TextureHandle> {
     let id = egui::Id::new(("art", key));
     if let Some(handle) = ctx.data(|store| store.get_temp::<TextureHandle>(id)) {
         return Some(handle);
     }
-    let handle = ctx.load_texture(key, make()?, options);
+    // The painter panics on a texture past the graphics card's limit.
+    let mut image = make()?;
+    let size = thumbnail_size(image.size, ctx.input(|i| i.max_texture_side));
+    if size != image.size {
+        image = resized(&image, size);
+    }
+    let handle = ctx.load_texture(key, image, TextureOptions::LINEAR);
     ctx.data_mut(|store| store.insert_temp(id, handle.clone()));
     Some(handle)
 }
 
-/// One PNG as RGBA, or `None` for anything but 8 bit RGB or RGBA, which
-/// callers draw as a fallback plate.
+/// Room for an 8K picture, and 256 MB once it's read.
+const MOST_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// One PNG as RGBA, or `None` for one too large to hold and for anything else.
 fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     // The map strips are 64 colour palette images, 9 KB each instead of 300
-    // as RGBA.
-    decoder.set_transformations(png::Transformations::EXPAND);
+    // as RGBA, and somebody's own picture can be 16 bit.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
-    let mut buffer = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buffer).ok()?;
-    if info.bit_depth != png::BitDepth::Eight {
+    let (wide, tall) = reader.info().size();
+    if u64::from(wide) * u64::from(tall) > MOST_PIXELS {
         return None;
     }
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
     buffer.truncate(info.buffer_size());
     let size = [info.width as usize, info.height as usize];
     match info.color_type {
         png::ColorType::Rgba => Some(egui::ColorImage::from_rgba_unmultiplied(size, &buffer)),
         png::ColorType::Rgb => Some(egui::ColorImage::from_rgb(size, &buffer)),
-        _ => None,
+        png::ColorType::Grayscale => Some(egui::ColorImage::from_gray(size, &buffer)),
+        png::ColorType::GrayscaleAlpha => {
+            let pixels = buffer
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[grey, a]| egui::Color32::from_rgba_unmultiplied(grey, grey, grey, a))
+                .collect();
+            Some(egui::ColorImage::new(size, pixels))
+        }
+        png::ColorType::Indexed => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CARDS, GUNS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, decode, save_png,
-        set_fetched_dir, wanted,
+        CARDS, GUNS, KILLFEED, Kind, MAPS, PORTRAITS, RANKS, SPIKE, agent, arrived, decode, file,
+        file_near, forget_files, save_png, set_fetched_dir, spike, wanted,
     };
 
     /// A stand-in for Riot's 1024 pixel portrait: clear, with an opaque
@@ -667,11 +821,41 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_too_large_to_hold_is_refused_by_its_header() {
+        let header = |side: u32| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, side, side);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            let mut writer = encoder.write_header().unwrap();
+            let row = usize::try_from(side.div_ceil(8) * side).unwrap();
+            writer.write_image_data(&vec![0; row]).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        assert!(decode(&header(9000)).is_none());
+        assert!(decode(&header(64)).is_some());
+    }
+
+    #[test]
     fn a_new_agent_is_asked_for_once_and_drawn_once_fetched() {
         let dir = std::env::temp_dir().join(format!("overseer-art-{}", std::process::id()));
         set_fetched_dir(dir.clone());
         let ctx = egui::Context::default();
-        assert!(agent(&ctx, "New/Comer").is_none());
+        for frame in 0..5 {
+            let drawn = frame == 4;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!drawn || agent(ui.ctx(), "New/Comer").is_none());
+            });
+            output.textures_delta.clear();
+            if frame > 2 {
+                assert_eq!(
+                    ctx.has_requested_repaint(),
+                    drawn,
+                    "for the frame that asks"
+                );
+            }
+        }
         assert_eq!(wanted(), vec![(Kind::Agent, "newcomer".to_owned())]);
         assert!(agent(&ctx, "New/Comer").is_none());
         assert!(wanted().is_empty(), "asked for once");
@@ -679,14 +863,89 @@ mod tests {
         std::fs::create_dir_all(dir.join("agents")).unwrap();
         save_png(&dir.join("agents").join("newcomer.png"), &a_portrait()).unwrap();
         let later = egui::RawInput {
-            time: Some(10.0),
+            time: Some(1.0),
             ..egui::RawInput::default()
         };
         let mut frame = ctx.run_ui(later, |_| {});
         frame.textures_delta.clear();
+        assert!(
+            agent(&ctx, "New/Comer").is_none(),
+            "looked for a second ago"
+        );
+        arrived(&ctx);
         let drawn = agent(&ctx, "New/Comer").map(|t| t.size());
         drop(std::fs::remove_dir_all(&dir));
         assert_eq!(drawn, Some([64, 64]));
+    }
+
+    #[test]
+    fn grey_and_16_bit_pictures_decode() {
+        for (colour, samples) in [
+            (png::ColorType::Grayscale, 1),
+            (png::ColorType::GrayscaleAlpha, 2),
+            (png::ColorType::Rgb, 3),
+            (png::ColorType::Rgba, 4),
+        ] {
+            for (depth, bytes) in [(png::BitDepth::Eight, 1), (png::BitDepth::Sixteen, 2)] {
+                let mut file = Vec::new();
+                let mut encoder = png::Encoder::new(&mut file, 2, 2);
+                encoder.set_color(colour);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header().unwrap();
+                writer
+                    .write_image_data(&vec![255; 4 * samples * bytes])
+                    .unwrap();
+                writer.finish().unwrap();
+                let image = decode(&file).map(|i| (i.size, i.pixels));
+                assert_eq!(
+                    image,
+                    Some(([2, 2], vec![egui::Color32::WHITE; 4])),
+                    "{colour:?} at {depth:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_past_the_limit_is_shrunk_and_let_go_of() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            max_texture_side: Some(2048),
+            ..egui::RawInput::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| {
+            let path =
+                std::env::temp_dir().join(format!("overseer-tall-{}.png", std::process::id()));
+            save_png(
+                &path,
+                &egui::ColorImage::filled([30, 3000], egui::Color32::WHITE),
+            )
+            .unwrap();
+            let name = path.to_string_lossy().into_owned();
+            let size = file(ui.ctx(), &name).map(|t| t.size());
+            let small = file_near(ui.ctx(), &name, 8.0).map(|t| t.size()[0]);
+            assert_eq!(small, Some(8));
+            drop(std::fs::remove_file(&path));
+            assert_eq!(size, Some([20, 2048]));
+            forget_files(ui.ctx(), &[name.as_str()]);
+            assert!(file(ui.ctx(), &name).is_some(), "still wanted");
+            forget_files(ui.ctx(), &[]);
+            assert!(file(ui.ctx(), &name).is_none(), "gone, like its file");
+            assert!(file_near(ui.ctx(), &name, 8.0).is_none());
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_small_mark_gets_a_small_picture() {
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let wide = |points| spike(ui.ctx(), points).map(|t| t.size()[0]);
+            assert_eq!(wide(20.0), Some(32));
+            assert_eq!(wide(100.0), Some(128));
+            assert_eq!(wide(400.0), Some(128), "never bigger than it is");
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]

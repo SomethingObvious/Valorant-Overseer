@@ -41,7 +41,7 @@
   "applicationSubCategory": "Match tracker",
   "operatingSystem": "Windows 10, Windows 11",
   "softwareVersion": "2.8.0",
-  "dateModified": "2026-12-15",
+  "dateModified": "2026-12-23",
   "inLanguage": "en-CA",
   "url": "https://somethingobvious.github.io/Valorant-Overseer/",
   "downloadUrl": "https://github.com/SomethingObvious/Valorant-Overseer/releases/latest",
@@ -84,7 +84,7 @@
   "@type": "FAQPage",
   "mainEntity": [
     { "@type": "Question", "name": "Is Valorant Overseer free?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. It is free for anything noncommercial under the PolyForm Strict License 1.0.0. You cannot sell it, use it in a business, share copies of it or publish a changed version." } },
-    { "@type": "Question", "name": "Does it need an account, or send my data anywhere?", "acceptedAnswer": { "@type": "Answer", "text": "There is no account, no server of its own and no tracking. Overseer talks to the Riot Client on your PC and to Riot's servers for match data, and fetches agent and map art from valorant-api.com without sending anything about you. Once a day it asks GitHub which version is newest, and Settings turns that off." } },
+    { "@type": "Question", "name": "Does it need an account, or send my data anywhere?", "acceptedAnswer": { "@type": "Answer", "text": "There is no account, no server of its own and no tracking. Overseer talks to the Riot Client on your PC and to Riot's servers for match data, and fetches agent and map art from valorant-api.com without sending anything about you. Appear Offline also gets a certificate from mln.cx and goes through Riot's config and chat servers, and a clip from a link downloads from that site. Discord Status is off until you turn it on, and then your Discord profile shows your mode, map, score and agent. Once a day it asks GitHub which version is newest, and Settings turns that off." } },
     { "@type": "Question", "name": "Does it read VALORANT's memory or play for me?", "acceptedAnswer": { "@type": "Answer", "text": "No. It reads your match from the Riot Client's own local API. It never reads the game's memory, and it never clicks, types or locks in an agent." } },
     { "@type": "Question", "name": "Can I get banned for using it?", "acceptedAnswer": { "@type": "Answer", "text": "Overseer never touches the game, but whether third-party tools are allowed is Riot's decision, so it cannot promise anything either way." } },
     { "@type": "Question", "name": "Does it work on Mac or Linux?", "acceptedAnswer": { "@type": "Answer", "text": "No. It only runs on Windows 10 and 11." } },
@@ -268,7 +268,7 @@ h3 { margin: 0 0 0.5em; font-weight: 850; font-stretch: 105%; font-size: clamp(1
 .hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--red); clip-path: polygon(0 97%, 100% 52.5%, 100% 54%, 0 98.8%); }
 .hwrap { position: relative; max-width: 1440px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 23rem) minmax(0, 1fr) minmax(0, 18.5rem); grid-template-rows: auto auto auto auto auto 1fr; grid-template-areas: "brand brand brand" "title title title" "say say menu" "lede board menu" "get board menu" ". board menu"; column-gap: clamp(24px, 2.6vw, 40px); padding: 18px var(--gut) clamp(80px, 9vw, 120px); }
 .brand { grid-area: brand; justify-self: start; display: flex; align-items: center; gap: 12px; font-weight: 850; font-stretch: 100%; font-size: 17px; letter-spacing: 0.02em; text-decoration: none; }
-h1 { grid-area: title; position: relative; isolation: isolate; justify-self: start; margin: 18px 0 26px; font-size: clamp(2.7rem, 11.2vw, 10.6rem); }
+h1 { grid-area: title; position: relative; isolation: isolate; justify-self: start; margin: 18px 0 26px; font-size: clamp(2.2rem, 11.2vw, 10.6rem); }
 h1 .rn { gap: 0.04em; }
 h1 .w { gap: 0.05em; }
 .say { grid-area: say; justify-self: start; margin: 0 0 26px; }
@@ -276,7 +276,7 @@ h1 .w { gap: 0.05em; }
 .lede { grid-area: lede; justify-self: start; margin: 0 0 22px; padding: 20px 22px; background: var(--void); color: var(--bone-dim); font-size: 1.0625rem; line-height: 1.55; }
 .get { grid-area: get; display: grid; justify-items: start; gap: 14px; }
 .get .dl { justify-self: stretch; --r: -1deg; transform: rotate(var(--r)); }
-.get .src { padding: 4px 8px; background: var(--void); font-weight: 700; font-size: 0.9375rem; }
+.get .src { --ring: var(--bone); outline-offset: 0; padding: 4px 8px; background: var(--void); font-weight: 700; font-size: 0.9375rem; }
 .hero .shot { grid-area: board; z-index: 1; align-self: start; margin: 8px -44px 0 0; --r: -2.2deg; }
 .hero .shot .call { top: -48px; right: 46px; width: 110px; height: 110px; padding: 20px; font-size: 15px; }
 
@@ -334,6 +334,7 @@ h1 .w { gap: 0.05em; }
 .key .hint svg { flex: none; width: 12px; height: 16px; fill: var(--void); }
 @media (hover: hover) { .key .hint .touch { display: none; } }
 @media (hover: none) { .key .hint .mouse { display: none; } }
+@media (scripting: none) { .key .hint { display: none; } }
 .key dl { margin: 0; display: grid; gap: 2px; font-size: 0.9375rem; line-height: 1.35; }
 /* A line under the pointer, or the one whose marks are on, gets the board's
    black cut behind it, and its swatch rides out on a bone chip. */
@@ -402,6 +403,7 @@ h1 .w { gap: 0.05em; }
 .faq-list summary .ico { width: 18px; height: 18px; color: var(--red); }
 .faq-list summary:hover .ico, .faq-list summary:focus-visible .ico { color: var(--void); }
 .faq-list details[open] summary { background: var(--red); color: var(--void); clip-path: polygon(0 10%, 46% 0, 100% 6%, 98.6% 100%, 1% 90%); }
+.faq-list details[open] summary:focus-visible { background: var(--bone); }
 .faq-list details[open] summary .ico { color: var(--void); }
 .faq-list details[open] summary .ico { transform: rotate(45deg); }
 .faq-list details p { max-width: 66ch; margin: 2px 0 24px; color: var(--bone-dim); }
@@ -457,11 +459,11 @@ h1 .w { gap: 0.05em; }
   body { font-size: 1rem; }
   .say span { padding: 13px 22px 12px 16px; }
   .menu a { padding: 11px 16px 12px 18px; }
-  .menu b { font-size: 17px; }
+  .menu b { font-size: min(17px, 4.5vw); }
   .dl { padding: 16px 22px 16px 20px; }
   .dl.big { padding: 20px 24px 20px 22px; }
   .mini { right: 10px; padding: 12px 16px 12px 14px; }
-  .mini .meta, .mini .long { display: none; }
+  .mini .meta, .mini .long, .card .dl .meta { display: none; }
   .shot { --r: -0.8deg !important; }
   .shot.back::before { inset: 16px -8px -12px 18px; }
   .call.star { width: 96px; height: 96px; padding: 18px; font-size: 13px; }
@@ -478,9 +480,9 @@ h1 .w { gap: 0.05em; }
   #between-games .offline-shot .call.swipe { top: -30px; right: 8px; }
   .has-split .px { display: none; }
   .split { display: flex; gap: 4px; padding: clamp(8px, 0.9vw, 14px) clamp(8px, 0.9vw, 14px) 0; background: var(--void); box-shadow: 0 0 0 2px var(--line); }
-  .split span { flex: none; height: 427px; background: url("assets/shots/rung-history-1400.webp") 0 0 / 1190px auto no-repeat; background-image: image-set("assets/shots/rung-history-1400.webp" 1x, "assets/shots/rung-history-3600.webp" 2x); }
-  .split .names { width: 208px; }
-  .split .stats { width: 128px; background-position: -875px 0; box-shadow: -4px 0 0 var(--red); }
+  .split span { flex: none; height: 303px; background: url("assets/shots/rung-history-1400.webp") 0 -124px / 1190px auto no-repeat; background-image: image-set("assets/shots/rung-history-1400.webp" 1x, "assets/shots/rung-history-3600.webp" 2x); }
+  .split .names { width: 190px; }
+  .split .stats { width: 146px; background-position: -857px -124px; box-shadow: -4px 0 0 var(--red); }
   .faq-list summary { margin-inline: -8px; padding-inline: 10px; }
   .card { transform: rotate(-1.2deg); }
   .card .sign { flex-wrap: wrap; }
@@ -572,7 +574,7 @@ h1 .w { gap: 0.05em; }
           <div class="line" data-mark="buy" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><path d="M3 1h27l-3 14H0Z" style="fill: var(--void)"/><path d="M5.5 3.5h21.6l-1.8 9H3.7Z" style="fill: none; stroke: #9ADEFF" stroke-width="1.4"/></svg></dt><dd><strong>Likely buy</strong>, the blue chip on an enemy row in the first two rounds of a half. Rest on it in the app for the rounds behind it</dd></div>
           <div class="line" data-mark="party" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><rect x="12" y="0" width="6" height="16" style="fill: var(--party)"/></svg></dt><dd><strong>Party tab</strong>, joining players who queued together. Dashed with a question mark is a guess</dd></div>
           <div class="line" data-mark="kd" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><path d="M2 2h12l-2 12H0Z" style="fill: var(--warn)"/><path d="M18 2h12l-2 12H16Z" style="fill: var(--red)"/></svg></dt><dd><strong>Number colours</strong>, running amber to red when an enemy plays well, and to green on your side</dd></div>
-          <div class="line" data-mark="games" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><path d="M8 8.5l4 4 10-10" style="fill: none; stroke: var(--void)" stroke-width="2.2"/></svg></dt><dd><strong>Games mark</strong>, a tick when Overseer found every recent game of theirs, and a cross when Riot stopped answering first</dd></div>
+          <div class="line" data-mark="games" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><path d="M8 8.5l4 4 10-10" style="fill: none; stroke: var(--void)" stroke-width="2.2"/></svg></dt><dd><strong>Games mark</strong>, a tick when Overseer found every recent game of theirs, and a cross when some couldn't be read</dd></div>
           <div class="line" data-mark="last" tabindex="0"><dt><svg viewBox="0 0 30 16" aria-hidden="true"><path d="M2 3h6l-1 10H1Z" style="fill: var(--void)"/><path d="M12 3h6l-1 10h-6Z" style="fill: var(--void)"/><path d="M22.6 3.7h5.3l-0.9 8.6h-5.3Z" style="fill: none; stroke: var(--void)" stroke-width="1.4"/></svg></dt><dd><strong>Last five games</strong>, newest at the left. Solid is a win and outlined a loss</dd></div>
         </dl>
         <p class="note">Vexlyn, flagged Worth a Look, is level 28 and peaked at Immortal 1 in V25 Act 2.</p>
@@ -589,7 +591,7 @@ h1 .w { gap: 0.05em; }
         <span class="call star warn" aria-hidden="true">Worth a Look</span>
       </figure>
       <div class="words">
-        <p>Rest the pointer on a player and the panel opens on their card, their rank with its RR, their form over recent games, the agents they main and a rating line across their last ten. Their kills by weapon each carry a headshot rate, with abilities counted together per agent, and Top Weapons opens the list to ten. It also lists who they play with most, and how often they win together.</p>
+        <p>Rest the pointer on a player and the panel opens on their card, their rank with its RR, their form over recent games, the agents they main and a rating line across their last twenty ranked games. Their kills by weapon each carry a headshot rate, with abilities counted together per agent, and Top Weapons opens the list to ten. It also lists who they play with most, and how often they win together.</p>
         <p>Reads sum up their habits from those matches, like whether they save or force on a bad round, or only ever play one agent. An account that looks like a smurf is flagged <strong>Worth a Look</strong>, with the reasons beside it. If you have met them before in a matchmade game, it shows the last one, with the mode and map, their side and score, and who won. Notes and tags you leave on a player come back the next time you meet them.</p>
         <h3>Likely Buy</h3>
         <p>For the first two rounds of each half, every enemy row leads with what they will likely hold. A pistol round leans on the agent they locked, because the kit decides the pistol, and falls back on every agent when they have not played that one lately. The round after is their bonus buy if their team won the pistol, or whether they force or save if it lost. Rest on the chip for the rounds behind it and the next most likely gun.</p>
@@ -674,7 +676,7 @@ h1 .w { gap: 0.05em; }
       <div class="get2">
         <span class="call star red" aria-hidden="true">No Admin Rights</span>
         <a class="dl big" href="https://github.com/SomethingObvious/Valorant-Overseer/releases/latest"><svg class="ico" aria-hidden="true"><use href="#i-down"/></svg><b>Download for Windows</b><span class="meta"><span>Free</span><span>2.8.0</span></span></a>
-        <p>Setup installs Overseer into AppData with its own copy of Python, so it needs no admin rights. It also installs yt-dlp and FFmpeg with winget for lineup clips. A new version's setup updates in place and keeps your region, lineups, notes and settings, and it uninstalls from Settings, then Apps.</p>
+        <p>Setup installs Overseer into AppData and needs no admin rights. Overseer runs on Python 3.13, which setup installs from python.org for your Windows account if needed, and which stays there after an uninstall. Setup also installs yt-dlp and FFmpeg with winget for lineup clips. A new version's setup updates in place and keeps your region, lineups, notes and settings, and it uninstalls from Settings, then Apps.</p>
       </div>
       <ol class="steps">
         <li><p>Download <strong>Valorant-Overseer-Setup.exe</strong> from the latest release on GitHub.</p></li>
@@ -689,7 +691,7 @@ h1 .w { gap: 0.05em; }
       <div class="head cutin"><h2 id="questions-h"><span class="vh">Questions</span><span class="rn" aria-hidden="true"><span class="w"><i class="t v5" style="--s:0.99;--r:2.8deg;--y:0.03em">Q</i><i class="t v3" style="--s:0.92;--r:-6.6deg;--y:-0.04em">U</i><i class="t v5" style="--s:0.88;--r:-2.9deg;--y:0.02em">E</i><i class="t v8" style="--s:0.96;--r:0.8deg;--y:0.02em">S</i><i class="t v3" style="--s:1.01;--r:-4.5deg;--y:-0.04em">T</i><i class="t v6" style="--s:1.09;--r:-3.5deg;--y:-0.03em">I</i><i class="t v1" style="--s:1.03;--r:0.6deg;--y:-0.01em">O</i><i class="t v5" style="--s:0.94;--r:0.9deg;--y:-0.02em">N</i><i class="t v7" style="--s:1.05;--r:2.7deg;--y:-0.02em">S</i></span></span></h2></div>
       <div class="faq-list">
         <details><summary>Is Valorant Overseer free?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>Yes. It is free for anything noncommercial under the PolyForm Strict License 1.0.0. You cannot sell it, use it in a business, share copies of it or publish a changed version.</p></details>
-        <details><summary>Does it need an account, or send my data anywhere?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>There is no account, no server of its own and no tracking. Overseer talks to the Riot Client on your PC and to Riot's servers for match data, and fetches agent and map art from valorant-api.com without sending anything about you. Once a day it asks GitHub which version is newest, and Settings turns that off.</p></details>
+        <details><summary>Does it need an account, or send my data anywhere?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>There is no account, no server of its own and no tracking. Overseer talks to the Riot Client on your PC and to Riot's servers for match data, and fetches agent and map art from valorant-api.com without sending anything about you. Appear Offline also gets a certificate from mln.cx and goes through Riot's config and chat servers, and a clip from a link downloads from that site. Discord Status is off until you turn it on, and then your Discord profile shows your mode, map, score and agent. Once a day it asks GitHub which version is newest, and Settings turns that off.</p></details>
         <details><summary>Does it read VALORANT's memory or play for me?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>No. It reads your match from the Riot Client's own local API. It never reads the game's memory, and it never clicks, types or locks in an agent.</p></details>
         <details><summary>Can I get banned for using it?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>Overseer never touches the game, but whether third-party tools are allowed is Riot's decision, so it cannot promise anything either way.</p></details>
         <details><summary>Does it work on Mac or Linux?<svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>No. It only runs on Windows 10 and 11.</p></details>
@@ -759,20 +761,32 @@ h1 .w { gap: 0.05em; }
     const first = board.querySelector(`.mark[data-mark="${mark}"]`);
     if (first && reveal) first.scrollIntoView({ block: "nearest", inline: "nearest", behavior: still ? "auto" : "smooth" });
   };
-  const enter = (e) => {
+  const enter = (e, reveal) => {
     const row = e.target.closest("[data-mark]");
-    if (row) point(row.dataset.mark, e.pointerType !== "mouse");
+    if (row) point(row.dataset.mark, reveal);
   };
-  key.addEventListener("pointerover", enter);
-  key.addEventListener("focusin", enter);
-  // A finger leaves as soon as the tap ends, and WebKit follows a tap with a
-  // pretend mouse leave, so only a mouse that wasn't just a tap clears the marks.
-  let tapped = false;
-  key.addEventListener("pointerdown", (e) => (tapped = e.pointerType !== "mouse"));
-  key.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && !tapped && point(null));
-  // A tap that scrolls the page to its mark loses focus without a click, which
-  // must not clear the marks it just set.
-  key.addEventListener("focusout", (e) => key.contains(e.relatedTarget) || tapped || point(null));
+  // A finger or a pen that swipes past the key also lands on its lines, so a
+  // touch waits for the click that only a tap ends in.
+  let touch = false;
+  let tapped = -Infinity;
+  const justTapped = (e) => e.timeStamp - tapped < 1000;
+  key.addEventListener("pointerdown", (e) => {
+    touch = e.pointerType !== "mouse";
+    if (touch) tapped = e.timeStamp;
+  });
+  key.addEventListener("click", (e) => {
+    if (!touch) return;
+    tapped = e.timeStamp;
+    enter(e, true);
+  });
+  // A pen held over the page points like a mouse until it touches down.
+  const points = (e) => (e.pointerType === "mouse" || (e.pointerType === "pen" && e.buttons === 0)) && !justTapped(e);
+  key.addEventListener("pointerover", (e) => points(e) && enter(e, false));
+  key.addEventListener("focusin", (e) => e.target.matches(":focus-visible") && enter(e, true));
+  // WebKit follows a tap with a pretend mouse leave, and a tap that scrolls the
+  // page to its mark loses focus, so neither clears the marks it just set.
+  key.addEventListener("pointerleave", (e) => points(e) && point(null));
+  key.addEventListener("focusout", (e) => key.contains(e.relatedTarget) || justTapped(e) || point(null));
 
   if (!("IntersectionObserver" in window)) return;
   const mini = document.querySelector(".mini");

@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import _winapi
 import io
 import json
+import msvcrt
 import os
 import struct
 import threading
@@ -27,6 +29,9 @@ _EVERY = 15
 _HANDSHAKE, _FRAME = 0, 1
 # Discord's replies are a few KB. Anything near this is not Discord.
 _LARGEST = 1 << 20
+_PATIENCE = 5.0
+# A match that nothing was heard of for this many seconds may be over.
+_LONGEST_HELD = 300
 
 _STATE: dict[str, Any] = {"on": False, "board": None, "thread": None}
 _LOCK = threading.Lock()
@@ -44,12 +49,20 @@ def set_on(*, on: bool) -> None:
 
 def observe(board: dict[str, Any]) -> None:
     """Keep the newest board, for the next tick to read."""
-    _STATE["board"] = board
+    # It says menus, but it stands in for a match that Riot didn't send.
+    if board.get("waiting") != "match":
+        _STATE["board"] = board
 
 
 def activity(board: dict[str, Any] | None) -> dict[str, Any] | None:
     """Return what Discord shows for a board, or None when VALORANT isn't up."""
     if not board or board.get("state") not in ("MENUS", "PREGAME", "INGAME"):
+        return None
+    # Signed in to the Riot Client, with the game itself closed.
+    if board.get("waiting") == "game":
+        return None
+    held = board.get("heldSince")
+    if held is not None and time.time() - held > _LONGEST_HELD:
         return None
     state = board["state"]
     if state == "MENUS":
@@ -74,9 +87,21 @@ def _frame(op: int, body: dict[str, Any]) -> bytes:
     return struct.pack("<II", op, len(data)) + data
 
 
+def _wait_for(pipe: io.FileIO) -> None:
+    # A read on a pipe has no time limit, and a Discord that hung would hold
+    # this thread for good.
+    until = time.monotonic() + _PATIENCE
+    while not _winapi.PeekNamedPipe(msvcrt.get_osfhandle(pipe.fileno()), 0)[0]:
+        if time.monotonic() >= until:
+            msg = "Discord didn't answer in time"
+            raise TimeoutError(msg)
+        time.sleep(0.02)
+
+
 def _exactly(pipe: io.FileIO, size: int) -> bytes:
     got = b""
     while len(got) < size:
+        _wait_for(pipe)
         piece = pipe.read(size - len(got))
         if not piece:
             msg = "Discord closed the pipe"
@@ -132,8 +157,7 @@ def _close(pipe: io.FileIO | None) -> None:
 
 def _run() -> None:
     pipe: io.FileIO | None = None
-    sent: dict[str, Any] | None = None
-    began: tuple[Any, float] = (None, time.time())
+    began: tuple[Any, float] = (None, 0.0)
     while True:
         on = _STATE["on"]
         shown = activity(_STATE["board"]) if on else None
@@ -144,26 +168,28 @@ def _run() -> None:
             if key != began[0]:
                 began = (key, time.time())
             shown = {**shown, "timestamps": {"start": int(began[1])}}
+        elif not (_STATE["board"] or {}).get("heldSince"):
+            began = (None, 0.0)
         try:
-            if shown != sent:
-                if pipe is None and shown is not None:
-                    pipe = _connect()
-                if pipe is not None:
-                    _send(pipe, shown)
-                    sent = shown
+            if pipe is None and shown is not None:
+                pipe = _connect()
+            # Sent on every tick, changed or not, since that is the only thing
+            # that shows Discord has restarted.
+            if pipe is not None:
+                _send(pipe, shown)
         except (OSError, ValueError) as e:
             LOG.info("lost Discord, trying again in a while: %r", e)
             _close(pipe)
-            pipe, sent = None, None
+            pipe = None
         except Exception:
             # Anything else would end the thread, and the status with it,
             # until the setting was turned off and on again.
             LOG.exception("the Discord status failed, trying again in a while")
             _close(pipe)
-            pipe, sent = None, None
+            pipe = None
         if not on:
             _close(pipe)
-            pipe, sent = None, None
+            pipe = None
             with _LOCK:
                 if not _STATE["on"]:
                     _STATE["thread"] = None
@@ -172,6 +198,8 @@ def _run() -> None:
 
 
 if __name__ == "__main__":
+    from unittest import mock
+
     board: dict[str, Any] = {
         "state": "INGAME",
         "mode": "Competitive",
@@ -183,7 +211,13 @@ if __name__ == "__main__":
     check(present(activity({**board, "state": "PREGAME"}))["state"] == "Agent Select")
     check(present(activity({**board, "score": None}))["state"] == "In a Match as Sova")
     check(activity({"state": "MENUS"}) == {"details": "In the Menus"})
+    check(activity({"state": "MENUS", "waiting": "game"}) is None, "the game isn't open")
     check(activity({"state": "OFFLINE"}) is None and activity(None) is None)
+    check(activity({**board, "heldSince": time.time() - 60}) is not None, "a short drop")
+    check(activity({**board, "heldSince": time.time() - 400}) is None, "a match long out of reach")
+    observe(board)
+    observe({"state": "MENUS", "waiting": "match"})
+    check(_STATE["board"] is board, "a match Riot didn't send read as the menus")
 
     class _Pieces:
         def __init__(self, data: bytes) -> None:
@@ -198,6 +232,7 @@ if __name__ == "__main__":
         return cast("io.FileIO", _Pieces(data))
 
     ready = _frame(_FRAME, {"evt": "READY", "data": {"v": 1, "user": {"id": "1"}}})
+    mock.patch(f"{__name__}._wait_for").start()
     check(_answer(pieces(ready))["evt"] == "READY", "a reply in pieces reads whole")
     for broken, why in (
         (ready[:20], "a reply cut short"),
@@ -208,4 +243,64 @@ if __name__ == "__main__":
         except (OSError, ValueError):
             continue
         check(read is None, f"{why} was read as {read!r}")
+    mock.patch.stopall()
+
+    name = rf"\\.\pipe\overseer-check-{uuid.uuid4().hex}"
+    server = _winapi.CreateNamedPipe(name, 3, 0, 1, 4096, 4096, 0, 0)
+    with io.FileIO(name, "r+") as hung, mock.patch(f"{__name__}._PATIENCE", 0.1):
+        try:
+            _send(hung, None)
+        except TimeoutError:
+            timed_out = True
+        else:
+            timed_out = False
+        check(timed_out, "a Discord that never answers held the thread")
+        _winapi.WriteFile(server, ready)
+        check(_answer(hung)["evt"] == "READY", "a real pipe's reply")
+    _winapi.CloseHandle(server)
+
+    class _DoneError(BaseException):
+        """Ends the loop under test."""
+
+    menus = {"state": "MENUS"}
+    ticks = iter([menus, menus, {"state": "OFFLINE"}, menus])
+    started: list[Any] = []
+
+    def _tick(_seconds: float) -> None:
+        following = next(ticks, None)
+        if following is None:
+            raise _DoneError
+        _STATE["board"] = following
+
+    def _keep(_pipe: Any, shown: dict[str, Any] | None) -> None:
+        started.append(shown and shown["timestamps"]["start"])
+
+    _STATE.update(on=True, board=None)
+    with (
+        mock.patch(f"{__name__}._connect"),
+        mock.patch(f"{__name__}._send", side_effect=_keep),
+        mock.patch("time.sleep", side_effect=_tick),
+        mock.patch("time.time", side_effect=[100, 7300]),
+    ):
+        try:
+            _run()
+        except _DoneError:
+            _STATE["on"] = False
+    check(started == [100, 100, None, 7300], started)
+
+    out_of_reach: dict[str, Any] = {**board, "heldSince": 100}
+    ticks = iter([board, out_of_reach, board])
+    started.clear()
+    _STATE.update(on=True, board=None)
+    with (
+        mock.patch(f"{__name__}._connect"),
+        mock.patch(f"{__name__}._send", side_effect=_keep),
+        mock.patch("time.sleep", side_effect=_tick),
+        mock.patch("time.time", side_effect=[100, 1000]),
+    ):
+        try:
+            _run()
+        except _DoneError:
+            _STATE["on"] = False
+    check(started == [100, None, 100], f"a match out of reach began again: {started}")
     print("presence self-check OK")

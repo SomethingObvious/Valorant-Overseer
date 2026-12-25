@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::payload;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Finding {
     pub(crate) what: String,
@@ -40,17 +42,10 @@ impl Survey {
 pub(crate) fn survey(root: &Path, carried: bool) -> Survey {
     let mut findings = Vec::new();
 
-    findings.push(if cfg!(target_os = "windows") {
-        Finding::ok(
-            "Windows",
-            "This is the only platform the Riot client has a local API on",
-        )
-    } else {
-        Finding::stop(
-            "Windows",
-            "Valorant Overseer reads the Riot client, which is Windows only",
-        )
-    });
+    findings.push(Finding::ok(
+        "Windows",
+        "This is the only platform the Riot client has a local API on",
+    ));
 
     let scripts = root.join("scripts").join("install.ps1");
     findings.push(if carried {
@@ -66,27 +61,32 @@ pub(crate) fn survey(root: &Path, carried: bool) -> Survey {
     } else {
         Finding::stop(
             "Installer",
-            "scripts\\install.ps1 is missing, so this copy is incomplete",
+            "scripts\\install.ps1 is missing, so this copy is incomplete. Download the setup again",
         )
     });
 
     let nearest = root.ancestors().find(|dir| dir.is_dir()).unwrap_or(root);
     findings.push(match writable(nearest) {
-        Ok(()) if carried && root.join(".git").exists() => Finding::stop(
-            "This folder",
-            "It's a copy of the source, and this setup would overwrite it. Set OVERSEER_ROOT to install somewhere else.",
+        Ok(()) => payload::taken(root).filter(|_| carried).map_or_else(
+            || Finding::ok("This folder", "Writable, so nothing needs admin rights"),
+            |why| Finding::stop("This folder", why),
         ),
-        Ok(()) => Finding::ok("This folder", "Writable, so nothing needs admin rights"),
         Err(why) => Finding::stop("This folder", why),
     });
 
     // The installer fetches a pinned Python when there is none, so this is
     // never a reason to stop.
     let venv = root.join(".venv").join("Scripts").join("python.exe");
-    findings.push(if venv.is_file() {
+    let same = installed(root, "version").as_deref() == Some(env!("CARGO_PKG_VERSION"));
+    findings.push(if venv.is_file() && same {
         Finding::ok(
             "Python",
             "Already set up here, so the install will be a quick repair",
+        )
+    } else if venv.is_file() {
+        Finding::ok(
+            "Python",
+            "Set up by another version, so the installer may download Python and its packages again",
         )
     } else {
         Finding::ok(
@@ -109,8 +109,11 @@ pub(crate) fn survey(root: &Path, carried: bool) -> Survey {
             )
         });
     }
-    let region = installed(root, "region")
-        .and_then(|saved| REGIONS.iter().position(|(key, _)| *key == saved));
+    // The backend reads backend\.env, and setup tells people to change it there.
+    // What isn't a region there, such as an empty value, is passed over.
+    let region = env_region(root)
+        .and_then(|saved| region(&saved))
+        .or_else(|| installed(root, "region").and_then(|saved| region(&saved)));
 
     Survey { findings, region }
 }
@@ -167,6 +170,25 @@ fn installed(root: &Path, field: &str) -> Option<String> {
     let quoted = tail.strip_prefix('"')?;
     let end = quoted.find('"')?;
     quoted.get(..end).map(str::to_owned)
+}
+
+/// What `RIOT_REGION` is set to in `backend\.env`, read as
+/// `backend/common/env.py` does.
+fn env_region(root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("backend").join(".env")).ok()?;
+    raw.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        // Notepad starts the file with a byte order mark, which goes with the spaces.
+        (key.trim_matches(|c: char| !c.is_ascii_graphic()) == "RIOT_REGION")
+            .then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+    })
+}
+
+/// Where a region code sits in [`REGIONS`].
+pub(crate) fn region(code: &str) -> Option<usize> {
+    REGIONS
+        .iter()
+        .position(|(key, _)| key.eq_ignore_ascii_case(code))
 }
 
 /// Whether version `a` is newer than `b`, both like 2.3.0. One that doesn't
@@ -239,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_version_is_read_out_of_a_marker() {
-        let dir = std::env::temp_dir().join("overseer-setup-test");
+        let dir = std::env::temp_dir().join(format!("overseer-setup-test-{}", std::process::id()));
         let overseer = dir.join(".overseer");
         std::fs::create_dir_all(&overseer).unwrap();
         let file = overseer.join("installed.json");
@@ -266,6 +288,26 @@ mod tests {
         assert_eq!(survey(&dir, false).region, Some(1));
         std::fs::write(&file, r#"{"version": "2.1.0", "region": "moon"}"#).unwrap();
         assert_eq!(survey(&dir, false).region, None);
+
+        let env = dir.join("backend").join(".env");
+        std::fs::create_dir_all(dir.join("backend")).unwrap();
+        std::fs::write(&file, r#"{"version": "2.1.0", "region": "eu"}"#).unwrap();
+        std::fs::write(&env, "WS_PORT=1\r\nRIOT_REGION = \"KR\"\r\n").unwrap();
+        assert_eq!(survey(&dir, false).region, Some(3), "the edit wins");
+        for blank in ["RIOT_REGION=\n", "RIOT_REGION=kr # Korea\n", "WS_PORT=1\n"] {
+            std::fs::write(&env, blank).unwrap();
+            assert_eq!(survey(&dir, false).region, Some(1), "{blank}");
+        }
+
+        let python = dir.join(".venv").join("Scripts");
+        std::fs::create_dir_all(&python).unwrap();
+        std::fs::write(python.join("python.exe"), "").unwrap();
+        for (version, quick) in [("2.1.0", false), (env!("CARGO_PKG_VERSION"), true)] {
+            std::fs::write(&file, format!(r#"{{"version": "{version}"}}"#)).unwrap();
+            let found = survey(&dir, true);
+            let python = found.findings.iter().find(|f| f.what == "Python").unwrap();
+            assert_eq!(python.detail.contains("quick repair"), quick, "{version}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

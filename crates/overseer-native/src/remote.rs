@@ -36,6 +36,8 @@ struct Slot {
     heard: Mutex<Heard>,
     wake: Box<dyn Fn() + Send + Sync>,
     on_screen: AtomicBool,
+    /// Whether it was ever up.
+    seen: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,10 @@ struct Heard {
     ended: bool,
     failed: bool,
 }
+
+/// The most a clip's clock runs on after the last report, which comes every
+/// 100 to 150 ms while it plays. A longer silence is the PC asleep.
+const RUNS_ON: f64 = 0.3;
 
 impl Heard {
     fn new() -> Self {
@@ -67,6 +73,7 @@ impl Heard {
             self.since
                 .elapsed()
                 .as_secs_f64()
+                .min(RUNS_ON)
                 .mul_add(self.rate, self.time)
         } else {
             self.time
@@ -122,6 +129,7 @@ impl Video {
             heard: Mutex::new(Heard::new()),
             wake: Box::new(wake),
             on_screen: AtomicBool::new(false),
+            seen: AtomicBool::new(false),
         });
         lock(&clips).insert(id, Arc::clone(&slot));
         let video = Self {
@@ -224,6 +232,13 @@ impl Video {
     #[must_use]
     pub fn on_screen(&self) -> bool {
         self.slot.on_screen.load(Ordering::Relaxed)
+    }
+
+    /// Whether any of its picture was ever up on screen. Its size can be known
+    /// and its clock can run before that.
+    #[must_use]
+    pub fn seen(&self) -> bool {
+        self.slot.seen.load(Ordering::Relaxed)
     }
 
     /// Whether the engine couldn't read or play the file, or the video
@@ -332,8 +347,9 @@ fn hear(clips: &Clips, line: &str) {
             if let Ok(time) = time.parse() {
                 heard.at(time);
             }
-            heard.playing = *playing == "1";
-            false
+            // The app may have drawn its last frame before this came.
+            let was = std::mem::replace(&mut heard.playing, *playing == "1");
+            was != heard.playing
         }
         ("size", [wide, tall]) => {
             heard.size = wide.parse().ok().zip(tall.parse().ok()).map(Into::into);
@@ -349,6 +365,7 @@ fn hear(clips: &Clips, line: &str) {
         }
         ("shown", [on]) => {
             slot.on_screen.store(*on == "1", Ordering::Relaxed);
+            slot.seen.fetch_or(*on == "1", Ordering::Relaxed);
             true
         }
         _ => false,
@@ -377,6 +394,16 @@ mod tests {
     use super::{Clips, Heard, Slot, hear, lock};
 
     #[test]
+    fn a_clip_doesnt_play_through_a_sleep() {
+        let mut heard = Heard::new();
+        (heard.time, heard.playing) = (2.0, true);
+        if let Some(then) = heard.since.checked_sub(std::time::Duration::from_secs(60)) {
+            heard.since = then;
+        }
+        assert!(heard.now() < 2.5, "{heard:?}");
+    }
+
+    #[test]
     fn what_the_video_process_says_is_kept() {
         let clips: Clips = Arc::default();
         let woken = Arc::new(AtomicU32::new(0));
@@ -387,10 +414,12 @@ mod tests {
                 counted.fetch_add(1, Ordering::Relaxed);
             }),
             on_screen: AtomicBool::new(false),
+            seen: AtomicBool::new(false),
         });
         lock(&clips).insert(7, Arc::clone(&slot));
         hear(&clips, "size	7	1080	1920");
         hear(&clips, "state	7	2.500	1");
+        hear(&clips, "state	7	2.600	1");
         hear(&clips, "state	8	9.000	0");
         hear(&clips, "not a line");
         let heard = lock(&slot.heard);
@@ -401,10 +430,37 @@ mod tests {
         let heard = lock(&slot.heard);
         assert!(heard.ended && !heard.playing, "{heard:?}");
         drop(heard);
-        assert_eq!(woken.load(Ordering::Relaxed), 2);
+        assert_eq!(woken.load(Ordering::Relaxed), 3);
         hear(&clips, "shown	7	1");
         assert!(slot.on_screen.load(Ordering::Relaxed));
         hear(&clips, "shown	7	0");
         assert!(!slot.on_screen.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_clip_is_seen_once_it_was_up_and_not_once_its_size_is_known() {
+        let clips: Clips = Arc::default();
+        let slot = Arc::new(Slot {
+            heard: Mutex::new(Heard::new()),
+            wake: Box::new(|| {}),
+            on_screen: AtomicBool::new(false),
+            seen: AtomicBool::new(false),
+        });
+        lock(&clips).insert(7, Arc::clone(&slot));
+        let (say, _orders) = std::sync::mpsc::channel();
+        let video = super::Video {
+            id: 7,
+            slot,
+            say,
+            clips: Arc::clone(&clips),
+            placed: None,
+            told: false,
+        };
+        hear(&clips, "size	7	1080	1920");
+        hear(&clips, "state	7	1.100	1");
+        assert!(!video.seen(), "its picture was never up");
+        hear(&clips, "shown	7	1");
+        hear(&clips, "shown	7	0");
+        assert!(video.seen(), "being hidden doesn't undo it");
     }
 }

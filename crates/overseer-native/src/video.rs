@@ -3,9 +3,9 @@
 //! Windows composites it, so neither the CPU nor the app's own frame touches
 //! its pixels.
 
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
@@ -24,9 +24,9 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_ENDED,
     MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
-    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_PLAYBACK_HWND,
-    MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MFCreateAttributes,
-    MFCreateDXGIDeviceManager,
+    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MFCreateAttributes, MFCreateDXGIDeviceManager,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -45,11 +45,15 @@ use crate::Area;
 /// try on the laptop this was tested on, and with 150 ms it never did.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// How long the first picture gets to come after a stream failed.
+const PICTURE: Duration = Duration::from_secs(1);
+
 thread_local! {
     /// The low-power GPU's device and the manager that shares it with the
     /// engine, made for the first clip and kept for every one after, since
     /// making them takes a moment on the window's thread.
-    static DEVICE: RefCell<Option<IMFDXGIDeviceManager>> = const { RefCell::new(None) };
+    static DEVICE: RefCell<Option<(ID3D11Device, IMFDXGIDeviceManager)>> =
+        const { RefCell::new(None) };
 }
 
 /// What the engine has said since the app last asked. Set on Media
@@ -59,6 +63,9 @@ struct Events {
     ready: AtomicBool,
     ended: AtomicBool,
     failed: AtomicBool,
+    /// When one stream failed. Nothing says which, but a picture that comes
+    /// anyway means it was the sound, and the clip plays on without it.
+    broke: OnceLock<Instant>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -76,6 +83,10 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
             &self.0.ended
         } else if is(MF_MEDIA_ENGINE_EVENT_ERROR.0) {
             &self.0.failed
+        } else if is(MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0) {
+            let _first = self.0.broke.get_or_init(Instant::now);
+            (self.0.wake)();
+            return Ok(());
         } else {
             return Ok(());
         };
@@ -93,6 +104,8 @@ pub(crate) struct Clip {
     fitted: Option<[i32; 2]>,
     shown_at: Option<Instant>,
     blank: bool,
+    /// Where the last scrub went while the one before was still going.
+    next: Cell<Option<f64>>,
 }
 
 impl std::fmt::Debug for Clip {
@@ -117,6 +130,7 @@ impl Clip {
             ready: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            broke: OnceLock::new(),
             wake: Box::new(wake),
         });
         open_in(parent, file, Arc::clone(&events))
@@ -128,6 +142,7 @@ impl Clip {
                 fitted: None,
                 shown_at: None,
                 blank: false,
+                next: Cell::new(None),
             })
             .map_err(|e| e.message())
     }
@@ -154,17 +169,34 @@ impl Clip {
     }
 
     pub(crate) fn seek(&self, at: f64) {
+        self.next.set(None);
         // SAFETY: as in `play`.
         let _sought = unsafe { self.engine.SetCurrentTime(at.max(0.0)) };
     }
 
     pub(crate) fn scrub(&self, at: f64) {
         // SAFETY: as in `play`.
-        unsafe {
-            if !self.engine.IsSeeking().as_bool() {
-                let _sought = self.engine.SetCurrentTime(at.max(0.0));
-            }
+        if unsafe { self.engine.IsSeeking().as_bool() } {
+            self.next.set(Some(at));
+        } else {
+            self.seek(at);
         }
+    }
+
+    /// Goes where the last scrub went, once the one before it is done.
+    pub(crate) fn catch_up(&self) {
+        if let Some(at) = self.next.get() {
+            self.scrub(at);
+        }
+    }
+
+    /// Whether it has to be looked at again although it isn't playing.
+    pub(crate) fn waiting(&self) -> bool {
+        self.next.get().is_some() || (self.pictureless() && !self.failed())
+    }
+
+    fn pictureless(&self) -> bool {
+        self.events.broke.get().is_some() && !self.events.ready.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_rate(&self, rate: f64) {
@@ -199,7 +231,9 @@ impl Clip {
     }
 
     pub(crate) fn failed(&self) -> bool {
+        let late = |at: &Instant| at.elapsed() >= PICTURE;
         self.events.failed.load(Ordering::Relaxed)
+            || (self.pictureless() && self.events.broke.get().is_some_and(late))
     }
 
     pub(crate) fn place(&mut self, shown: Option<(Area, Area)>) -> bool {
@@ -352,11 +386,14 @@ fn engine_for(
 }
 
 fn shared_device() -> windows_core::Result<IMFDXGIDeviceManager> {
-    if let Some(kept) = DEVICE.with_borrow(Clone::clone) {
-        return Ok(kept);
+    if let Some((device, manager)) = DEVICE.with_borrow(Clone::clone)
+        // SAFETY: `device` is a live device. A driver reset loses it for good.
+        && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+    {
+        return Ok(manager);
     }
     // SAFETY: as in `open_in`.
-    let manager = unsafe {
+    let made = unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
         let adapter: IDXGIAdapter1 =
             factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)?;
@@ -382,9 +419,8 @@ fn shared_device() -> windows_core::Result<IMFDXGIDeviceManager> {
         MFCreateDXGIDeviceManager(&raw mut token, &raw mut manager)?;
         let manager = manager.ok_or_else(windows_core::Error::empty)?;
         manager.ResetDevice(&device, token)?;
-
-        manager
+        (device, manager)
     };
-    DEVICE.with_borrow_mut(|kept| *kept = Some(manager.clone()));
-    Ok(manager)
+    DEVICE.with_borrow_mut(|kept| *kept = Some(made.clone()));
+    Ok(made.1)
 }

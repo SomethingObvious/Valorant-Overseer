@@ -1,8 +1,14 @@
 use egui::{Align2, Color32, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use overseer_core::{Atlas, Lineup};
-use overseer_ui::{Face, caps_text, colour, motion, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, motion, size, space};
 
-use super::{Draft, Export, Job, Mode, Request, View, form, length, pictures, player, sketch};
+use super::clip::length;
+use super::draft::Draft;
+use super::export::Export;
+use super::request::Request;
+use super::{Mode, View, form, pictures, player, sketch};
 use crate::controls::{self, Tone};
 
 const ROW: f32 = 46.0;
@@ -18,7 +24,7 @@ pub(super) fn show(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
             .frame(
                 egui::Frame::NONE
                     .fill(colour::BG_RAISED)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
+                    .inner_margin(egui::Margin::symmetric(space::XL as i8, space::LG as i8)),
             )
             .show(ui, |ui| {
                 ui.painter().hline(
@@ -33,9 +39,15 @@ pub(super) fn show(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
     let pinned = matches!(view.mode, Mode::Browse)
         && clip_shown(atlas, view)
         && ui.available_height() >= PINNED_FROM;
+    // The form says it in its footer, which is always in sight too.
+    if !pinned && !matches!(view.mode, Mode::Edit(_)) && view.said.is_some() {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(space::XL as i8, 0))
+            .show(ui, |ui| said(ui, view));
+    }
     let mut body = |ui: &mut Ui| {
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(16, 16))
+            .inner_margin(egui::Margin::same(space::XL as i8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(space::SM, space::SM);
                 let doing = match view.mode {
@@ -43,16 +55,30 @@ pub(super) fn show(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
                     Mode::Edit(_) => "edit",
                     Mode::Draw(_) => "draw",
                 };
+                let form = match &view.mode {
+                    Mode::Edit(draft) => draft.form,
+                    Mode::Browse | Mode::Draw(_) => 0,
+                };
                 let id = egui::Id::new(("lineups-side", doing, view.map.clone()));
-                asked = motion::arrive(ui, id, 0.0, |ui| match view.mode {
+                let wanted = motion::arrive(ui, id, 0.0, |ui| match view.mode {
                     Mode::Browse => browse(ui, atlas, view, pinned),
-                    Mode::Edit(_) => form::body(ui, atlas, view).or(asked),
+                    // An id of its own, or a new form's text boxes would undo
+                    // into what was typed in the last one.
+                    Mode::Edit(_) => {
+                        ui.push_id(("lineup-form", form), |ui| form::body(ui, atlas, view))
+                            .inner
+                    }
                     Mode::Draw(_) => {
                         sketch::show(ui, atlas, view);
                         None
                     }
                 });
-                said(ui, view);
+                // A press in the footer goes first, since the form asks for
+                // a video's length or its copy again by itself.
+                asked = asked.or(wanted);
+                if pinned {
+                    said(ui, view);
+                }
             });
     };
     if pinned {
@@ -90,8 +116,9 @@ pub(super) fn title(ui: &mut Ui, text: &str, under: &str) {
 }
 
 pub(super) fn words(ui: &mut Ui, text: &str, tint: Color32) {
-    let galley = ui.painter().layout(
-        text.to_owned(),
+    let galley = overseer_ui::text::prose(
+        ui.painter(),
+        text,
         Face::Body.at(size::MICRO + 1.0),
         tint,
         ui.available_width(),
@@ -192,6 +219,26 @@ fn browse(ui: &mut Ui, atlas: &Atlas, view: &mut View, pinned: bool) -> Option<R
     .or(shared)
 }
 
+/// Why the map can't be drawn on now, when it can't. Drawing saves every
+/// shape on it, so one that isn't here would be lost.
+fn no_drawing(atlas: &Atlas, view: &View) -> Option<String> {
+    if !view.fresh {
+        return Some(
+            if view.list_again.is_some() {
+                "Your drawings didn't load. Overseer asks for them again in a few seconds."
+            } else {
+                "Your drawings are still loading."
+            }
+            .to_owned(),
+        );
+    }
+    let map = view.map.as_ref().filter(|m| atlas.unread.contains(*m))?;
+    Some(format!(
+        "Overseer can't read all of lineups/{}/drawing.json, and drawing here would lose what's in it. Close any program that has it open, or fix the file if you edited it, then open Lineups again.",
+        map.to_lowercase()
+    ))
+}
+
 fn draw_menu(ui: &mut Ui, atlas: &Atlas, view: &mut View, wide: f32) {
     let button = controls::button_wide(ui, "Draw", (Tone::Plain, true), wide);
     let _menu = egui::Popup::menu(&button)
@@ -200,7 +247,10 @@ fn draw_menu(ui: &mut Ui, atlas: &Atlas, view: &mut View, wide: f32) {
         .frame(controls::menu_card())
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if controls::menu_row(ui, "Draw on the Map", false, 150.0).clicked() {
+            if let Some(why) = no_drawing(atlas, view) {
+                ui.set_max_width(180.0);
+                words(ui, &why, colour::TEXT_DIM);
+            } else if controls::menu_row(ui, "Draw on the Map", false, 150.0).clicked() {
                 view.mode = Mode::Draw(Box::new(view.sketch(atlas)));
                 view.said = None;
                 ui.close();
@@ -247,9 +297,7 @@ fn exports(ui: &mut Ui, view: &mut View, wide: f32) -> Option<Request> {
             if let Some(folder) = view.saved_to.as_ref()
                 && controls::menu_row(ui, "Open Folder", false, 150.0).clicked()
             {
-                drop(overseer_native::launch(
-                    std::process::Command::new("explorer").arg(folder),
-                ));
+                crate::open_folder(folder);
                 ui.close();
             }
         });
@@ -274,7 +322,7 @@ fn picker(ui: &mut Ui, atlas: &Atlas, (here, hint): (&[&Lineup], &str), view: &m
         return;
     }
     filter(ui, here, view);
-    if here.len() > 1 {
+    if here.len() > 1 || !view.looking_for.trim().is_empty() {
         ordering(ui, view);
     }
     let list = view.shown(atlas);
@@ -391,13 +439,13 @@ fn row(
     };
     painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW)), 0, rail);
     let portrait = Rect::from_min_size(rect.min + vec2(8.0, 5.0), vec2(36.0, 36.0));
-    super::portrait(painter, portrait, lineup, 1.0, main);
+    super::faces::portrait(painter, portrait, lineup, 1.0, main);
     if marked {
-        super::plan::badge(painter, portrait.right_top() + vec2(-2.0, 2.0));
+        super::plan::pins::badge(painter, portrait.right_top() + vec2(-2.0, 2.0));
     }
     let text_at = portrait.right() + space::LG;
     let font = Face::Display.at(size::TITLE);
-    let _title = overseer_ui::typed_text(
+    let _title = overseer_ui::text::typed_text(
         painter,
         pos2(text_at, rect.top() + 16.0),
         Align2::LEFT_CENTER,
@@ -445,7 +493,7 @@ fn make_room(ui: &Ui, lineup: &Lineup, view: &mut View, clip: f32) {
 pub(super) fn about(atlas: &Atlas, lineup: &Lineup) -> String {
     let mut parts = Vec::new();
     if let Some(name) = lineup.ability.as_deref() {
-        let key = super::ability(atlas, &lineup.agent, name).map(|(_, a)| a.key.clone());
+        let key = super::faces::ability(atlas, &lineup.agent, name).map(|(_, a)| a.key.clone());
         parts.push(key.map_or_else(|| name.to_owned(), |k| format!("{k} {name}")));
     }
     match lineup.side.as_deref() {
@@ -460,20 +508,14 @@ pub(super) fn about(atlas: &Atlas, lineup: &Lineup) -> String {
 }
 
 fn delete(ui: &mut Ui, view: &mut View, busy: bool) -> bool {
-    let now = ui.input(|i| i.time);
-    let armed = view.confirm.is_some_and(|at| now - at < super::ARMED);
+    let armed = controls::is_armed(ui.ctx(), &mut view.confirm);
     let label = if armed {
         "Click Again to Delete"
     } else {
         "Delete"
     };
-    if !controls::button(ui, label, Tone::Danger, !busy).clicked() {
-        return false;
-    }
-    view.confirm = (!armed).then_some(now);
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs_f64(super::ARMED));
-    armed
+    controls::button(ui, label, Tone::Danger, !busy).clicked()
+        && controls::pressed_twice(ui.ctx(), &mut view.confirm)
 }
 
 fn details(
@@ -486,7 +528,7 @@ fn details(
     let mut asked = None;
     ui.add_space(space::SM);
     ui.horizontal_wrapped(|ui| {
-        if controls::button(ui, "Edit", Tone::Plain, !busy).clicked() {
+        if controls::button(ui, "Edit", Tone::Plain, !busy && view.fresh).clicked() {
             view.mode = Mode::Edit(Box::new(Draft::of(lineup)));
             view.said = None;
         }
@@ -497,6 +539,10 @@ fn details(
             asked = Some(Request::Delete);
         }
     });
+    if !view.fresh {
+        let why = "You can edit it once your lineups have loaded.";
+        words(ui, why, colour::TEXT_FAINT);
+    }
     ui.add_space(space::SM);
     if marked && still_lands(ui, lineup, busy) {
         asked = Some(Request::Confirm);
@@ -505,21 +551,22 @@ fn details(
     // The cut clip already has its volume in it, so it plays as it is.
     // Windows won't let the backend replace or delete a file a player has
     // open, so the clip stays off while it is cut again or thrown away.
-    let cutting = view
+    let saving = view
         .saving
         .as_ref()
-        .is_some_and(|d| d.lineup.id == lineup.id);
-    let deleting = matches!(view.pending, Some((_, Job::Delete)));
+        .filter(|d| d.id() == lineup.id.as_ref());
+    let deleting = view.deleting.is_some() && view.deleting == lineup.id;
     let file = clip
         .and_then(|c| c.file.as_deref())
-        .filter(|_| !cutting && !deleting);
+        .filter(|_| saving.is_none() && !deleting);
     let queued = lineup
         .id
         .as_ref()
         .is_some_and(|id| view.cutting.contains(id));
-    let coming = (cutting || queued) && !deleting;
+    let coming = (queued || saving.is_some_and(|d| d.cuts_anew(lineup))) && !deleting;
+    let idle = !coming && saving.is_none();
     let runs = clip.and_then(length).unwrap_or(form::LONGEST);
-    let mut shape = (!coming).then_some(0.0);
+    let mut shape = idle.then_some(0.0);
     if let Some(file) = file {
         let said = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
         let under = !lineup.images.is_empty() || said(&lineup.notes) || said(&lineup.description);
@@ -545,7 +592,7 @@ fn details(
         on_its_way(ui);
         ui.add_space(space::SM);
     }
-    let quiet = file.is_none() && !coming;
+    let quiet = file.is_none() && idle;
     if pinned {
         // Only what is under the clip scrolls, so the clip never moves.
         // Windows' engine draws it from another process a frame behind, and a

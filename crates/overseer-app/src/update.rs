@@ -30,7 +30,8 @@ impl Update {
     }
 
     /// Keeps what came back. A failed answer still counts as asked, so a PC
-    /// that can't reach GitHub asks once a day and no more.
+    /// that can't reach GitHub asks once a day and no more. It also takes
+    /// back that this version is the newest, but not that a newer one is out.
     pub(crate) fn answered(
         &mut self,
         result: &Result<serde_json::Value, String>,
@@ -47,6 +48,8 @@ impl Update {
             .filter(|v| parse(v).is_some())
         {
             settings.newest_release = Some(newest.to_owned());
+        } else if newer(settings, VERSION).is_none() {
+            settings.newest_release = None;
         }
     }
 }
@@ -85,12 +88,14 @@ fn parse(version: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(found)
 }
 
-pub(crate) fn now() -> i64 {
+pub(crate) fn since_epoch() -> std::time::Duration {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn now() -> i64 {
+    i64::try_from(since_epoch().as_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -156,7 +161,10 @@ mod tests {
             &mut settings,
             1_000_000 + 2 * DAY,
         );
-        assert_eq!(settings.newest_release.as_deref(), Some("2.2.0"), "kept");
+        assert_eq!(settings.newest_release, None, "no longer known");
+        settings.newest_release = Some("9999.0.0".to_owned());
+        update.answered(&Err("offline".to_owned()), &mut settings, 1_000_000);
+        assert_eq!(settings.newest_release.as_deref(), Some("9999.0.0"));
         settings.check_updates = false;
         assert!(!due(&settings, 1_000_000 + 9 * DAY));
     }

@@ -23,6 +23,10 @@ Thumbs.db
 
 # The Rust build tree.
 target/
+# What the picture tests leave beside a snapshot that changed.
+/crates/*/tests/snapshots/*.diff.png
+/crates/*/tests/snapshots/*.new.png
+/crates/*/tests/snapshots/*.old.png
 # The window and the wizard, placed beside the launcher from target/release
 # by install.ps1 on a source tree.
 /overseer.exe

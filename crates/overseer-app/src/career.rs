@@ -7,10 +7,12 @@ use std::collections::HashMap;
 
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::{Bridge, CareerMatch, Profile};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, size, space};
 
 use crate::board::{self, Side};
-use crate::panel::{self, heading, line, stat};
-use overseer_ui::{Face, caps_text, colour, size, space};
+use crate::panel::{self, count, heading, line, stat};
 
 const CHART: f32 = 44.0;
 const LISTED: usize = 5;
@@ -23,9 +25,12 @@ pub(crate) enum Career {
         id: u64,
         puuid: String,
     },
+    /// `due` is when to ask for a newer one, and `again` is that question.
     Have {
         puuid: String,
         profile: Box<Profile>,
+        due: std::time::Instant,
+        again: Option<u64>,
     },
     Refused {
         puuid: String,
@@ -36,7 +41,29 @@ pub(crate) enum Career {
 
 /// How long a refused profile stays up before it's asked for again, since
 /// the usual reason is Riot throttling for about a minute.
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+// Riot lists a match a little after it ends, so one read as it ended misses it.
+pub(crate) const FRESH: std::time::Duration = std::time::Duration::from_mins(5);
+
+// What's missing may never come, so it's asked for early only once.
+const fn lasts(profile: &Profile, was_partial: bool) -> std::time::Duration {
+    if profile.partial && !was_partial {
+        ASK_AGAIN
+    } else {
+        FRESH
+    }
+}
+
+/// Whether Riot refused more of the `newer` read than of the one on screen.
+const fn lost_some(shown: &Profile, newer: &Profile) -> bool {
+    newer.partial
+        && (newer.matches.len() < shown.matches.len()
+            || (newer.rating.is_empty() && !shown.rating.is_empty()))
+}
+
+/// The profiles read in this lobby, with when to ask for each again.
+pub(crate) type Seen = HashMap<String, (std::time::Instant, Box<Profile>)>;
 
 impl Career {
     fn about(&self) -> Option<&str> {
@@ -53,21 +80,37 @@ impl Career {
         bridge: &Bridge,
         selected: Option<&str>,
         live: bool,
-        seen: &HashMap<String, Box<Profile>>,
+        seen: &Seen,
     ) {
         let Some(puuid) = selected else {
             *self = Self::Nothing;
             return;
         };
         let stale = matches!(self, Self::Refused { at, .. } if at.elapsed() >= ASK_AGAIN);
-        if self.about() == Some(puuid) && !(stale && live) {
-            return;
-        }
-        if let Some(profile) = seen.get(puuid) {
+        if self.about() != Some(puuid)
+            && let Some((due, profile)) = seen.get(puuid)
+        {
             *self = Self::Have {
                 puuid: puuid.to_owned(),
                 profile: profile.clone(),
+                due: *due,
+                again: None,
             };
+        }
+        if let Self::Have {
+            puuid: who,
+            due,
+            again,
+            ..
+        } = self
+            && who == puuid
+        {
+            if live && again.is_none() && std::time::Instant::now() >= *due {
+                *again = Some(bridge.ask("profile", serde_json::json!({ "puuid": puuid })));
+            }
+            return;
+        }
+        if self.about() == Some(puuid) && !(stale && live) {
             return;
         }
         if !live {
@@ -80,9 +123,24 @@ impl Career {
         };
     }
 
+    /// How long until this is worth asking for again, or `None` while a question is out.
+    pub(crate) fn asks_again(&self) -> Option<std::time::Duration> {
+        let due = match self {
+            Self::Have {
+                due, again: None, ..
+            } => *due,
+            Self::Refused { at, .. } => *at + ASK_AGAIN,
+            Self::Nothing | Self::Asking { .. } | Self::Have { .. } => return None,
+        };
+        Some(due.saturating_duration_since(std::time::Instant::now()))
+    }
+
     pub(crate) fn reconnected(&mut self) {
         if matches!(self, Self::Asking { .. } | Self::Refused { .. }) {
             *self = Self::Nothing;
+        }
+        if let Self::Have { again, .. } = self {
+            *again = None;
         }
     }
 
@@ -90,30 +148,52 @@ impl Career {
         &mut self,
         id: u64,
         result: Result<serde_json::Value, String>,
-        seen: &mut HashMap<String, Box<Profile>>,
+        seen: &mut Seen,
     ) {
-        let Self::Asking { id: waiting, puuid } = self else {
-            return;
+        let now = std::time::Instant::now();
+        let puuid = match self {
+            Self::Asking { id: waiting, puuid } if *waiting == id => puuid.clone(),
+            Self::Have {
+                puuid,
+                profile,
+                due,
+                again,
+            } if *again == Some(id) => {
+                (*due, *again) = (now + ASK_AGAIN, None);
+                if let Some(Ok(newer)) = result.ok().map(serde_json::from_value::<Profile>) {
+                    *due = now + lasts(&newer, profile.partial);
+                    if lost_some(profile, &newer) {
+                        profile.partial = true;
+                    } else {
+                        **profile = newer;
+                    }
+                }
+                seen.insert(puuid.clone(), (*due, profile.clone()));
+                return;
+            }
+            _ => return,
         };
-        if *waiting != id {
-            return;
-        }
-        let puuid = puuid.clone();
         *self = match result {
             Err(why) => Self::Refused {
                 puuid,
                 why,
-                at: std::time::Instant::now(),
+                at: now,
             },
             Ok(value) => match serde_json::from_value::<Profile>(value) {
                 Ok(profile) => {
                     let profile = Box::new(profile);
-                    seen.insert(puuid.clone(), profile.clone());
-                    Self::Have { puuid, profile }
+                    let due = now + lasts(&profile, false);
+                    seen.insert(puuid.clone(), (due, profile.clone()));
+                    Self::Have {
+                        puuid,
+                        profile,
+                        due,
+                        again: None,
+                    }
                 }
                 Err(_) => Self::Refused {
                     puuid,
-                    at: std::time::Instant::now(),
+                    at: now,
                     why: "Their history came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned(),
                 },
             },
@@ -141,6 +221,7 @@ pub(crate) fn show(ui: &mut Ui, career: &Career, puuid: &str, side: Side) {
         Career::Have {
             puuid: who,
             profile,
+            ..
         } if who == puuid => {
             let id = egui::Id::new(("career-in", who));
             overseer_ui::motion::arrive(ui, id, 0.0, |ui| history(ui, profile, side));
@@ -152,7 +233,12 @@ pub(crate) fn show(ui: &mut Ui, career: &Career, puuid: &str, side: Side) {
 fn history(ui: &mut Ui, profile: &Profile, side: Side) {
     if profile.matches.is_empty() {
         heading(ui, "Career");
-        line(ui, "No matches on record.", colour::TEXT_DIM, size::MICRO);
+        line(
+            ui,
+            "They have no recent games of competitive, unrated, swiftplay or premier.",
+            colour::TEXT_DIM,
+            size::MICRO,
+        );
         return;
     }
     averages(ui, profile);
@@ -164,18 +250,42 @@ fn history(ui: &mut Ui, profile: &Profile, side: Side) {
     habits(ui, profile);
 }
 
+/// How many games Riot was asked for, when fewer than that came back.
+fn short_of(profile: &Profile, games: u32) -> Option<u32> {
+    profile.asked.filter(|asked| *asked > games)
+}
+
+fn span(profile: &Profile, games: u32) -> String {
+    short_of(profile, games).map_or_else(
+        || format!("Last {games}"),
+        |asked| format!("{games} of Last {asked}"),
+    )
+}
+
 fn averages(ui: &mut Ui, profile: &Profile) {
     let a = &profile.averages;
     let games = a.games.unwrap_or(profile.matches.len() as u32);
-    heading(ui, &format!("Career, Last {games}"));
+    heading(ui, &format!("Career, {}", span(profile, games)));
+    let short = short_of(profile, games);
+    let last = short.map_or_else(
+        || format!("their last {}", count(games, "game")),
+        |asked| format!("{games} of their last {asked} games"),
+    );
+    if let Some(asked) = short {
+        line(
+            ui,
+            &format!("Riot didn't send all of their last {asked} games."),
+            colour::TEXT_FAINT,
+            size::MICRO,
+        );
+    }
     let [kills, deaths, assists] =
         [a.kills, a.deaths, a.assists].map(|v| format!("{:.1}", v.unwrap_or(0.0)));
-    let over = format!(
-        "a game, averaged over their last {games} games of competitive, unrated, swiftplay and premier."
-    );
+    let over =
+        format!("a game, averaged over {last} of competitive, unrated, swiftplay and premier.");
     let [kills_are, deaths_are, assists_are] =
         ["Kills", "Deaths", "Assists"].map(|what| format!("{what} {over}"));
-    panel::figures(
+    panel::numbers::figures(
         ui,
         &[
             (&kills, colour::TEXT, "Kills a game", &kills_are),
@@ -199,28 +309,43 @@ fn rating(ui: &mut Ui, profile: &Profile, side: Side) {
         rating_chart(ui, &run, &points);
     }
 
-    let first = run.first().and_then(|m| m.rank_after.as_deref());
+    let (start, moved, games) = climb(&run, &points);
     let last = run.last().and_then(|m| m.rank_after.as_deref());
-    let moved = points
-        .last()
-        .zip(points.first())
-        .map_or(0.0, |(end, start)| end - start);
-    let path = match (first, last) {
+    let path = match (start, last) {
         (Some(a), Some(b)) if a != b => format!("{a} to {b}"),
         (_, Some(b)) => b.to_owned(),
         _ => String::new(),
     };
-    let change = if flat {
+    let change = if moved.abs() < 0.5 {
         "Unchanged".to_owned()
     } else {
         format!("{moved:+.0} RR")
     };
-    let tint = if moved > 0.0 {
+    let tint = if moved >= 0.5 {
         board::paint::win(side)
     } else {
         colour::TEXT_DIM
     };
-    rating_summary(ui, &path, (&change, tint), run.len());
+    rating_summary(ui, &path, (&change, tint), games);
+}
+
+/// The rank a run began at, how far the rating has moved since, and over how many games.
+// A point is where a game left it, so the oldest game only counts when it's
+// known where they stood before it.
+fn climb<'a>(run: &[&'a CareerMatch], points: &[f32]) -> (Option<&'a str>, f32, usize) {
+    let between = points
+        .last()
+        .zip(points.first())
+        .map_or(0.0, |(b, a)| b - a);
+    let oldest = run.first();
+    match oldest.and_then(|m| m.rank_before.as_deref().zip(m.rr_moved)) {
+        Some((rank, moved)) => (Some(rank), between + moved as f32, run.len()),
+        None => (
+            oldest.and_then(|m| m.rank_after.as_deref()),
+            between,
+            run.len().saturating_sub(1),
+        ),
+    }
 }
 
 fn rating_summary(ui: &mut Ui, path: &str, (change, tint): (&str, egui::Color32), games: usize) {
@@ -237,7 +362,7 @@ fn rating_summary(ui: &mut Ui, path: &str, (change, tint): (&str, egui::Color32)
         &painter,
         pos2(rect.right() - space::LG, y + 1.0),
         Align2::RIGHT_CENTER,
-        &format!("over {games} games"),
+        &format!("over {}", count(games as u64, "game")),
         Face::Display.at(size::MICRO),
         colour::TEXT_FAINT,
     );
@@ -386,7 +511,7 @@ fn readout(painter: &egui::Painter, inner: Rect, spot: egui::Pos2, m: &CareerMat
     let said = [
         m.rank_after.clone(),
         m.rr_after.map(|rr| format!("{rr} RR")),
-        m.rr_delta.map(|d| format!("{d:+}")),
+        m.rr_delta.map(panel::signed),
         m.map.clone(),
     ]
     .into_iter()
@@ -497,7 +622,7 @@ fn guns(ui: &mut Ui, profile: &Profile) {
             .top_guns
             .iter()
             .take(shown)
-            .map(|gun| overseer_ui::caps_width(&painter, &text(gun), small.clone()))
+            .map(|gun| overseer_ui::text::caps_width(&painter, &text(gun), small.clone()))
             .fold(0.0_f32, f32::max)
     };
     // Both columns are as wide as their widest entry, so the figures line up
@@ -594,10 +719,7 @@ fn gun_row(
 }
 
 fn gun_kills(gun: &overseer_core::profile::Gun) -> String {
-    match gun.kills.unwrap_or(0) {
-        1 => "1 kill".to_owned(),
-        kills => format!("{kills} kills"),
-    }
+    count(gun.kills.unwrap_or(0), "kill")
 }
 
 fn gun_hs(gun: &overseer_core::profile::Gun) -> String {
@@ -644,13 +766,14 @@ fn matches(ui: &mut Ui, profile: &Profile, side: Side) {
             colour::TEXT_FAINT,
         );
         let mut right = rect.right() - space::LG;
-        if let Some(delta) = m.rr_delta {
+        let placing = m.tier_after.is_some_and(|t| t < 3);
+        if let Some(delta) = m.rr_delta.filter(|_| !placing) {
             let drawn = painter.text(
                 pos2(right, rect.center().y),
                 Align2::RIGHT_CENTER,
-                format!("{delta:+}"),
+                panel::signed(delta),
                 Face::Number.at(size::MICRO),
-                if delta >= 0 {
+                if delta > 0 {
                     board::paint::win(side)
                 } else {
                     colour::TEXT_DIM
@@ -688,14 +811,17 @@ fn together(ui: &mut Ui, profile: &Profile) {
     } else {
         panel::subheading(
             ui,
-            &format!("Played With, Last {}", profile.matches.len()),
+            &format!(
+                "Played With, {}",
+                span(profile, profile.matches.len() as u32)
+            ),
             colour::TEXT_DIM,
         );
     }
     for mate in named {
         stat(
             ui,
-            &format!("{} games", mate.shared_matches.unwrap_or(0)),
+            &count(mate.shared_matches.unwrap_or(0), "game"),
             mate.name.as_deref().unwrap_or("-"),
             colour::TEXT,
             &mate
@@ -722,7 +848,7 @@ fn habits(ui: &mut Ui, profile: &Profile) {
             } else {
                 colour::TEXT
             },
-            &format!("of {chances} lost pistols"),
+            &format!("of {}", count(chances, "lost pistol")),
         );
     }
     if let Some(buy) = bonus {
@@ -732,9 +858,9 @@ fn habits(ui: &mut Ui, profile: &Profile) {
             buy.name.as_deref().unwrap_or("-"),
             colour::TEXT,
             &format!(
-                "{}% of {} bonus rounds",
+                "{}% of {}",
                 buy.share.unwrap_or(0),
-                profile.bonus_rounds.unwrap_or(0)
+                count(profile.bonus_rounds.unwrap_or(0), "bonus round")
             ),
         );
     }
@@ -796,7 +922,7 @@ fn bounds(values: &[f32], rule: f32) -> (f32, f32) {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{Career, band_name, ladder};
+    use super::{ASK_AGAIN, Career, FRESH, band_name, climb, ladder};
     use overseer_core::CareerMatch;
 
     /// Immortal 1 at 85 RR to Immortal 2 at 120 is a 35 RR climb, since
@@ -853,8 +979,158 @@ mod tests {
         let mut career = Career::Have {
             puuid: "a".to_owned(),
             profile: Box::default(),
+            due: std::time::Instant::now(),
+            again: Some(2),
         };
         career.reconnected();
-        assert!(matches!(career, Career::Have { .. }));
+        assert!(matches!(career, Career::Have { again: None, .. }));
+    }
+
+    #[test]
+    fn a_newer_answer_replaces_the_one_on_screen() {
+        let mut career = Career::Have {
+            puuid: "a".to_owned(),
+            profile: Box::default(),
+            due: std::time::Instant::now(),
+            again: Some(7),
+        };
+        let mut seen = HashMap::new();
+        let answer = serde_json::json!({ "matches": [{ "map": "Bind" }] });
+        career.answered(7, Ok(answer), &mut seen);
+        let games = |career: &Career| match career {
+            Career::Have {
+                profile,
+                again: None,
+                ..
+            } => profile.matches.len(),
+            _ => 0,
+        };
+        let wait = |seen: &super::Seen| {
+            let due = seen.get("a").map(|(due, _)| *due);
+            due.map(|due| due - std::time::Instant::now())
+        };
+        assert_eq!(games(&career), 1);
+        assert!(wait(&seen).is_some_and(|left| left > ASK_AGAIN && left <= FRESH));
+        assert_eq!(seen.get("a").map(|(_, p)| p.matches.len()), Some(1));
+
+        if let Career::Have { again, .. } = &mut career {
+            *again = Some(8);
+        }
+        career.answered(8, Err("busy".to_owned()), &mut seen);
+        assert_eq!(games(&career), 1, "a refusal keeps what was there");
+        assert!(
+            wait(&seen).is_some_and(|left| left <= ASK_AGAIN),
+            "but isn't a new read"
+        );
+
+        if let Career::Have { again, .. } = &mut career {
+            *again = Some(9);
+        }
+        let part = serde_json::json!({ "matches": [{ "map": "Bind" }], "partial": true });
+        career.answered(9, Ok(part.clone()), &mut seen);
+        assert!(wait(&seen).is_some_and(|left| left <= ASK_AGAIN));
+        if let Career::Have { again, .. } = &mut career {
+            *again = Some(10);
+        }
+        assert_eq!(career.asks_again(), None, "the question is out");
+        career.answered(10, Ok(part), &mut seen);
+        assert!(career.asks_again().is_some_and(|left| left > ASK_AGAIN));
+        assert!(
+            wait(&seen).is_some_and(|left| left > ASK_AGAIN),
+            "still missing, so it may never come"
+        );
+    }
+
+    #[test]
+    fn a_poorer_answer_keeps_the_fuller_career() {
+        let read = |matches: usize, rating: usize, partial: bool| {
+            let games = |n: usize| vec![serde_json::json!({ "map": "Bind" }); n];
+            serde_json::json!({
+                "matches": games(matches), "rating": games(rating), "partial": partial,
+            })
+        };
+        let mut career = Career::Asking {
+            id: 0,
+            puuid: "a".to_owned(),
+        };
+        let mut seen = HashMap::new();
+        let mut asked = 0;
+        let mut after = |answer| {
+            if let Career::Have { again, .. } = &mut career {
+                asked += 1;
+                *again = Some(asked);
+            }
+            career.answered(asked, Ok(answer), &mut seen);
+            let long = career.asks_again().is_some_and(|left| left > ASK_AGAIN);
+            match &career {
+                Career::Have { profile, .. } => (profile.matches.len(), profile.rating.len(), long),
+                _ => (0, 0, long),
+            }
+        };
+        assert_eq!(after(read(18, 20, true)), (18, 20, false));
+        assert_eq!(
+            after(read(18, 0, true)),
+            (18, 20, true),
+            "no rating this time"
+        );
+        assert_eq!(after(read(12, 20, true)), (18, 20, true), "fewer games");
+        assert_eq!(after(read(20, 20, false)), (20, 20, true));
+        assert_eq!(
+            after(read(9, 9, true)),
+            (20, 20, false),
+            "asked for soon, once"
+        );
+        assert_eq!(after(read(9, 9, true)), (20, 20, true));
+        assert_eq!(
+            after(read(3, 0, false)),
+            (3, 0, true),
+            "a whole one always counts"
+        );
+    }
+
+    #[test]
+    fn a_short_career_says_what_it_is_out_of() {
+        let of = |asked| {
+            super::span(
+                &super::Profile {
+                    asked,
+                    ..Default::default()
+                },
+                14,
+            )
+        };
+        assert_eq!(of(Some(20)), "14 of Last 20");
+        assert_eq!(of(Some(14)), "Last 14");
+        assert_eq!(of(None), "Last 14");
+    }
+
+    #[test]
+    fn the_oldest_game_counts_toward_the_climb() {
+        let game = |rr, before: Option<&str>| CareerMatch {
+            tier_after: Some(12),
+            rank_after: Some("Gold 1".to_owned()),
+            rr_after: Some(rr),
+            rr_delta: Some(-20),
+            rr_moved: before.map(|_| -8),
+            rank_before: before.map(ToOwned::to_owned),
+            ..CareerMatch::default()
+        };
+        let newer = game(18, None);
+        let over = |older: &CareerMatch| {
+            let run = [older, &newer];
+            let points: Vec<f32> = run.iter().map(|m| ladder(m)).collect();
+            let (start, moved, games) = climb(&run, &points);
+            (start.map(ToOwned::to_owned), moved.round() as i32, games)
+        };
+        assert_eq!(
+            over(&game(0, Some("Gold 2"))),
+            (Some("Gold 2".to_owned()), 10, 2),
+            "what it moved them, not what it was worth"
+        );
+        assert_eq!(
+            over(&game(0, None)),
+            (Some("Gold 1".to_owned()), 18, 1),
+            "the run begins after a game with nothing before it"
+        );
     }
 }

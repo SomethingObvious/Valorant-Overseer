@@ -1,4 +1,5 @@
 [overseer]
 	maxCommits = 1
 	baseBranch = main
+	name = SomethingObvious
 	email = 46831531+SomethingObvious@users.noreply.github.com

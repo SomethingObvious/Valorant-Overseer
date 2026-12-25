@@ -116,6 +116,10 @@ struct GlutinWindowContext {
     window_from_viewport: OrderedViewportIdMap<WindowId>,
 
     focused_viewport: Option<ViewportId>,
+
+    /// Overseer: seconds immediate viewports waited for the screen since the
+    /// last frame time was reported, which isn't time spent on the frame.
+    immediate_vsync_secs: f32,
 }
 
 struct Viewport {
@@ -650,6 +654,8 @@ impl GlowWinitRunning<'_> {
                     .update_logic_only(self.app.as_mut(), raw_input);
 
                 let mut glutin = self.glutin.borrow_mut();
+                // Overseer: no frame of this window was drawn to count it in.
+                glutin.immediate_vsync_secs = 0.0;
                 if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
                     viewport.info.events.clear(); // they should have been processed
                     if let Some(window) = viewport.window.clone()
@@ -864,7 +870,9 @@ impl GlowWinitRunning<'_> {
 
         glutin.handle_viewport_output(event_loop, &integration.egui_ctx, &viewport_output);
 
-        integration.report_frame_time(frame_timer.total_time_sec()); // don't count auto-save time as part of regular frame time
+        // Overseer: what immediate viewports waited for the screen is left out.
+        let immediate_vsync_secs = core::mem::take(&mut glutin.immediate_vsync_secs);
+        integration.report_frame_time(frame_timer.total_time_sec() - immediate_vsync_secs); // don't count auto-save time as part of regular frame time
 
         integration.maybe_autosave(app.as_mut(), Some(&window));
 
@@ -1223,6 +1231,7 @@ impl GlutinWindowContext {
             max_texture_side: None,
             window_from_viewport,
             focused_viewport: Some(ViewportId::ROOT),
+            immediate_vsync_secs: 0.0,
         };
 
         slf.initialize_window(ViewportId::ROOT, event_loop)?;
@@ -1685,6 +1694,7 @@ fn render_immediate_viewport(
         current_gl_context,
         not_current_gl_context,
         viewports,
+        immediate_vsync_secs,
         ..
     } = &mut *glutin;
 
@@ -1733,9 +1743,12 @@ fn render_immediate_viewport(
 
     {
         profiling::scope!("swap_buffers");
+        // Overseer: timed, to leave it out of the frame time.
+        let swapping = Instant::now();
         if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
             log::error!("swap_buffers failed: {err}");
         }
+        *immediate_vsync_secs += swapping.elapsed().as_secs_f32();
     }
 
     egui_winit.handle_platform_output(window, platform_output);

@@ -4,25 +4,36 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from common import load_env
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 if __name__ == "__main__":
     load_env(Path(__file__).parent / ".env")
 
 import contextlib
+import logging
 
 import agents
 import art
 import brief
 import cards
+import career_reader
+import clip_queue
+import clips
+import drawings
 import encounter_log
 import history
+import lineup_codes
+import lineup_store
 import live_match
 import newest
 import overseerlog
@@ -30,6 +41,7 @@ import party_detector
 import past_games
 import presence
 import refresh
+import requests
 import sample_match
 import session_tracker
 import tags
@@ -37,15 +49,12 @@ from agents import AGENTS
 from common import data_path, env_number, read_json, write_atomic
 from common.check import check
 from common.system import process_names
-from riot_client import (
-    ClientNotReadyError,
-    GameNotStartedError,
-    LocalAuth,
-    RiotClient,
-    chat_presences,
-    trust_windows_roots,
-)
-from vconstants import APP_VERSION
+from riot_chat import chat_presences, party_snapshot
+from riot_client import LocalAuth, RiotClient
+from riot_local import ClientNotReadyError
+from riot_log import GameNotStartedError
+from riot_web import trust_windows_roots
+from your_client import YourClient
 
 import lineups
 
@@ -60,45 +69,43 @@ def _live_enabled() -> bool:
 
 def _attach_encounters(board: dict[str, Any]) -> dict[str, Any]:
     owner = board.get("selfPuuid") if board.get("source") == "local" else None
-    ours = board.get("selfTeam")
     for p in board.get("players") or []:
         if not isinstance(p, dict):
             continue
-        met = (
+        p["encounter"] = (
             encounter_log.encounter_for(owner, p.get("puuid"), skip=board.get("matchId"))
             if owner
             else None
         )
-        if met:
-            side = "withCount" if ours is not None and p.get("team") == ours else "againstCount"
-            met[side] = max(0, met[side] - 1)
-        p["encounter"] = met
     return board
 
 
 def _attach_stacks(board: dict[str, Any]) -> dict[str, Any]:
+    told = set(board.pop("partyTold", None) or ())
     # Riot only reveals a party for accounts whose presence is visible, which
     # means friends and yourself. For everyone else this guess is the only
     # signal there is, so it carries the numbers it was drawn from and can be
-    # judged by them.
-    if board.get("source") != "local":
+    # judged by them. In a custom match the whole lobby is one party.
+    if board.get("source") != "local" or board.get("custom"):
         return board
-    guesses = party_detector.likely_stacks(board, encounter_log.rosters_for(board.get("selfPuuid")))
-    for p in board.get("players") or []:
-        if isinstance(p, dict):
-            p["stackGuess"] = guesses.get(p.get("puuid") or "")
+    players = [p for p in board.get("players") or [] if isinstance(p, dict)]
+    unknown = {**board, "players": [p for p in players if p.get("puuid") not in told]}
+    rosters = encounter_log.rosters_for(board.get("selfPuuid"))
+    guesses = party_detector.likely_stacks(unknown, rosters)
+    for p in players:
+        p["stackGuess"] = guesses.get(p.get("puuid") or "")
     return board
 
 
 def _waiting_for(e: Exception) -> str | None:
-    if not LocalAuth.available() or isinstance(e, (ClientNotReadyError, FileNotFoundError)):
+    if not LocalAuth.available() or isinstance(e, ClientNotReadyError):
         _GAME_WAIT.clear()
         return "riot"
     if isinstance(e, GameNotStartedError):
         if not _game_running():
             _GAME_WAIT.clear()
             return "game"
-        now = time.time()
+        now = time.monotonic()
         began = _GAME_WAIT.setdefault("since", now)
         # VALORANT names its region within a minute of starting, so a log
         # that still hasn't after two is something waiting won't fix.
@@ -112,6 +119,39 @@ def _fault(e: BaseException) -> str:
         at = at.tb_next
     where = f"{at.tb_frame.f_code.co_filename}:{at.tb_lineno}" if at is not None else ""
     return f"{type(e).__name__} {where}"
+
+
+_STEPS_FAILING: dict[str, str] = {}
+# How long a file that is locked or won't save is left alone, and until when,
+# by step. A log that takes nothing new can often still be read.
+_LEAVE_BE = 60.0
+_MET_HELD: dict[str, float] = {}
+
+
+def _step(what: str, do: Callable[..., object], *given: Any) -> None:
+    # Each on its own, so a full drive that stops one doesn't take what the
+    # others add, and logged once, since the next board fails the same way.
+    try:
+        do(*given)
+        _STEPS_FAILING.pop(what, None)
+    except Exception as e:
+        if getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+            _MET_HELD[what] = time.monotonic() + _LEAVE_BE
+        if _STEPS_FAILING.get(what) != _fault(e):
+            _STEPS_FAILING[what] = _fault(e)
+            LOG.exception("%s failed", what)
+
+
+def _add_met(board: dict[str, Any]) -> None:
+    # Each of these waits five seconds for a database that is locked.
+    for what, do in (
+        ("logging who is here", encounter_log.record_board),
+        ("adding who you have met", _attach_encounters),
+        ("guessing the parties", _attach_stacks),
+    ):
+        if time.monotonic() >= _MET_HELD.get(what, 0.0):
+            _step(what, do, board)
+    board.pop("partyTold", None)
 
 
 def _game_running() -> bool:
@@ -132,23 +172,30 @@ def _client_notice() -> dict[str, Any]:
     return {
         "level": "warn",
         "action": "restart_game",
-        "message": "Couldn't read VALORANT. Close the game completely and open it again.",
+        "message": "Overseer keeps trying by itself. If you're past the login screen and this "
+        "lasts, close VALORANT and open it again.",
     }
 
 
 _LAST_GOOD: dict[str, Any] = {"board": None, "at": 0.0, "notReady": False, "failing": ""}
+_HISTORY = {"failing": ""}
 _GAME_WAIT: dict[str, float] = {}
 _GAME_PATIENCE = 120.0
 _GAME_EXE = "valorant-win64-shipping.exe"
 _HOLD_SECS = 12
+# A match that nothing was heard of for this long is over.
+_MATCH_HOLD_SECS = 3600
 _INGAME_POLL = env_number("WS_STATE_POLL_INGAME", 15.0, low=0.5, high=60.0)
 
 _BUILD_LOCK = threading.Lock()
 _BUILD_FRESH = 3.5
+_ASKED_AGAIN = threading.Event()
 
 
 _YOU = data_path("you.json")
 _YOU_KEPT: dict[str, Any] = {}
+# Whether the last save of it failed, and when that was.
+_YOU_SAVE = {"owed": False, "at": 0.0}
 
 
 def _keep_you(board: dict[str, Any]) -> None:
@@ -165,14 +212,33 @@ def _keep_you(board: dict[str, Any]) -> None:
     # Your row in the menus is built from party presence, which carries no
     # card, and Appear Offline hides even that. Keep the card from the last
     # row that had one, on the board too.
-    before = (saved_you() or {}).get("player") or {}
-    for key in ("playerCard", "cardArt", "title"):
+    kept = saved_you() or {}
+    before = kept.get("player") or {}
+    if before.get("puuid") != me["puuid"]:
+        before = {}
+    # A match names your title itself, so none there means you took it off.
+    art = ("playerCard", "cardArt")
+    for key in (*art, "title") if board.get("state") == "MENUS" else art:
         if not me.get(key) and before.get(key):
             me[key] = before[key]
-    if me == before:
+    # A row whose lookups failed doesn't replace one whose lookups worked. 0 RR
+    # is a figure, and having no games to read is an answer too.
+    lost = [key for key in ("kd", "rank", "rr") if me.get(key) in (None, "")]
+    if me.get("noGames") and "kd" in lost:
+        lost.remove("kd")
+    if any(before.get(key) not in (None, "") for key in lost):
+        now = {**before, **{key: me[key] for key in art if me.get(key)}}
+        at = kept.get("at")
+    else:
+        now, at = me, time.time()
+    if now != before:
+        _YOU_KEPT.update(player=now, at=at)
+    elif not _YOU_SAVE["owed"] or time.monotonic() - _YOU_SAVE["at"] < _LEAVE_BE:
         return
-    _YOU_KEPT.update(player=me, at=time.time())
-    write_atomic(_YOU, dict(_YOU_KEPT), prefix=".you-", durable=False)
+    _YOU_SAVE["at"] = time.monotonic()
+    _YOU_SAVE["owed"] = not write_atomic(
+        _YOU, dict(_YOU_KEPT), prefix=".you-", durable=False, wait=not _YOU_SAVE["owed"]
+    )
 
 
 def saved_you() -> dict[str, Any] | None:
@@ -182,6 +248,18 @@ def saved_you() -> dict[str, Any] | None:
         if isinstance(saved, dict) and isinstance(saved.get("player"), dict):
             _YOU_KEPT.update(player=saved["player"], at=saved.get("at"))
     return dict(_YOU_KEPT) or None
+
+
+def _shown_you(account: str | None = None) -> dict[str, Any] | None:
+    # saved_you() raises when another program holds the file, so that a new
+    # row isn't kept over the one in it. A board only goes without.
+    try:
+        kept = saved_you()
+    except OSError as e:
+        LOG.warning("your kept row couldn't be opened: %r", e)
+        return None
+    theirs = kept and account and kept["player"].get("puuid") != account
+    return None if theirs else kept
 
 
 def _in_match() -> bool:
@@ -199,12 +277,18 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
     if _live_enabled():
         with _BUILD_LOCK:
             stale = refresh.take_stale()
+            if _ASKED_AGAIN.is_set():
+                _ASKED_AGAIN.clear()
+                if (_LAST_GOOD["board"] or {}).get("state") not in ("PREGAME", "INGAME"):
+                    live_match.forget_lists()
             age = time.time() - _LAST_GOOD["at"]
-            if _LAST_GOOD["board"] and not stale and 0 <= age < _BUILD_FRESH:
-                return _LAST_GOOD["board"]
+            # Read once, as another thread clears it when the client closes.
+            last: dict[str, Any] | None = _LAST_GOOD["board"]
+            if last and not stale and 0 <= age < _BUILD_FRESH:
+                return last
             try:
-                lm = live_match.LiveMatch(LocalAuth())
-                built = lm.build_scoreboard()
+                you = YourClient(LocalAuth())
+                built = live_match.build_scoreboard(you)
                 board = {
                     **built,
                     "players": [
@@ -212,29 +296,16 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
                     ],
                 }
                 board.setdefault("sourceDetail", "Local VALORANT client")
-                board["selfPuuid"] = lm.self_puuid
+                board["selfPuuid"] = you.puuid
 
-                try:
-                    session_tracker.observe(board, lm)
-                    session_tracker.attach(board)
-                except Exception:
-                    LOG.exception("session tracking failed")
-
-                try:
-                    encounter_log.record_board(board)
-                    _attach_encounters(board)
-                    _attach_stacks(board)
-                except Exception:
-                    LOG.exception("encounter logging failed")
+                _step("following your session", session_tracker.observe, board, you)
+                _step("adding your session", session_tracker.attach, board)
+                _add_met(board)
                 tags.attach(board)
                 brief.attach(board)
                 cards.attach(board)
-                board["appVersion"] = APP_VERSION
-                try:
-                    _keep_you(board)
-                except (OSError, TypeError, ValueError):
-                    LOG.exception("keeping your own row failed")
-                board["you"] = saved_you()
+                _step("keeping your own row", _keep_you, board)
+                board["you"] = _shown_you(you.puuid)
                 _LAST_GOOD["board"], _LAST_GOOD["at"] = board, time.time()
                 _LAST_GOOD["notReady"] = False
                 _LAST_GOOD["failing"] = ""
@@ -255,13 +326,25 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
                 # Once a match is on, keep its board through a dropped or slow
                 # connection until a good build shows the match is over. The
                 # round only ends in the game, so bad Wi-Fi is no reason to
-                # clear the board you are reading. When the client closes, the
-                # lockfile is gone and the usual hold runs out.
-                fresh = 0 <= time.time() - _LAST_GOOD["at"] < _HOLD_SECS
-                if _LAST_GOOD["board"] and fresh:
-                    return _LAST_GOOD["board"]
-                if _LAST_GOOD["board"] and _in_match() and LocalAuth.available():
-                    return {**_LAST_GOOD["board"], "heldSince": _LAST_GOOD["at"], "reading": None}
+                # clear the board you are reading.
+                last = _LAST_GOOD["board"]
+                account = _current_puuid()
+                if last and account not in (None, last.get("selfPuuid")):
+                    last = _LAST_GOOD["board"] = None
+                age = time.time() - _LAST_GOOD["at"]
+                if last and 0 <= age < _HOLD_SECS:
+                    return last
+                held = (
+                    last
+                    and last.get("state") in ("PREGAME", "INGAME")
+                    and age < _MATCH_HOLD_SECS
+                    and LocalAuth.available()
+                    # A client that nobody is signed in to fails the same way
+                    # as one that doesn't answer.
+                    and _game_running()
+                )
+                if held and last:
+                    return {**last, "heldSince": _LAST_GOOD["at"], "reading": None}
                 notice = _client_notice()
                 if client.source_pref != "demo":
                     return {
@@ -273,13 +356,15 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
                         "players": [],
                         "teams": {},
                         "notice": notice,
-                        "you": saved_you(),
-                        "appVersion": APP_VERSION,
+                        "you": _shown_you(account),
+                        "selfPuuid": account,
                     }
             else:
                 return board
     elif client.source_pref != "demo" and not LocalAuth.available():
         notice = _client_notice()
+        # Whatever was on is over once the client has closed.
+        _LAST_GOOD["board"] = None
 
     if client.source_pref == "demo":
         state = (want_state or os.getenv("DEMO_STATE") or "").lower()
@@ -292,7 +377,6 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
         board = cards.attach(brief.attach(tags.attach(_attach_encounters(board))))
         if notice:
             board["notice"] = notice
-        board["appVersion"] = APP_VERSION
         return board
 
     # There is no client, and nobody asked for the demo. An invented Diamond 3
@@ -305,24 +389,25 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
         "waiting": "riot",
         "players": [],
         "teams": {},
-        "you": saved_you(),
+        "you": _shown_you(),
         "notice": notice
         or {
             "level": "info",
             "action": "open_game",
             "message": "Open VALORANT and join a lobby, Agent Select or a match.",
         },
-        "appVersion": APP_VERSION,
     }
 
 
 def _current_puuid() -> str | None:
     if not _live_enabled():
         return None
+    # Asked of the Riot Client alone. VALORANT's log can be missing, or be
+    # from a game that somebody else played, and may not say whose it was.
     try:
-        auth = LocalAuth()
+        auth = LocalAuth(region=False)
         auth.headers()
-    except (ClientNotReadyError, FileNotFoundError):
+    except (ClientNotReadyError, requests.Timeout):
         return None
     except Exception as e:
         LOG.warning("the signed-in account couldn't be read: %r", e)
@@ -330,55 +415,82 @@ def _current_puuid() -> str | None:
     return auth.puuid
 
 
-def _board_player(puuid: str) -> dict[str, Any]:
-    try:
-        board = build_live()
-        for p in board.get("players") or []:
-            if p.get("puuid") == puuid:
-                return p
-    except Exception as e:
-        LOG.warning("could not read the board to find %s: %r", puuid, e)
-    return {}
-
-
 def _lineup_request(req_type: str, params: dict[str, Any]) -> dict[str, Any]:
     try:
         if req_type == "lineups":
-            return {**lineups.overview(), "main": history.main_agent()}
+            return {**lineup_store.overview(), "main": history.main_agent()}
         if req_type == "lineup_save":
-            return lineups.save(
+            return lineup_store.save(
                 params.get("lineup"), params.get("clip"), small=bool(params.get("small"))
             )
         if req_type == "lineup_delete":
-            return lineups.delete(params.get("map"), params.get("id"))
+            return lineup_store.delete(params.get("map"), params.get("id"))
         if req_type == "lineup_confirm":
-            return lineups.confirm(params.get("map"), params.get("id"))
+            return lineup_store.confirm(params.get("map"), params.get("id"))
         if req_type == "lineup_probe":
             source = str(params.get("source") or "").strip()
-            return {"source": source, "length": lineups.length(source)}
+            return {"source": source, "length": clips.length(source)}
         if req_type == "lineup_watch":
-            return lineups.watch(params.get("source"))
+            return clips.watch(params.get("source"))
         if req_type == "lineup_drawing":
-            return lineups.save_drawing(params.get("map"), params.get("shapes"))
+            return drawings.save(params.get("map"), params.get("shapes"))
         if req_type == "lineup_export":
-            return lineups.export_code(params.get("map"), params.get("ids"))
+            return lineup_codes.export_code(params.get("map"), params.get("ids"))
         if req_type == "lineup_import":
-            return lineups.import_code(params.get("code"), small=bool(params.get("small")))
+            return lineup_codes.import_code(params.get("code"), small=bool(params.get("small")))
     except lineups.LineupError as e:
         return {"error": str(e)}
     return {"error": f"The backend has no '{req_type}' request."}
 
 
-def _offline_set(*, on: bool) -> dict[str, Any]:
+_IN_ONE = "Finish this match first."
+
+
+def _busy() -> str | None:
+    """Return what closing VALORANT now would interrupt, or None in the menus."""
+    if not _game_running():
+        return None
+    # Asked of the client itself, since the last board can be old, or say
+    # menus only because Riot didn't answer.
+    try:
+        you = YourClient(LocalAuth())
+        presences = chat_presences(you.auth)
+        if you.game_state(presences) in ("PREGAME", "INGAME"):
+            return _IN_ONE
+        if you.valorant_open(presences):
+            # Presence calls a queue the menus, right up to agent select.
+            party = party_snapshot(you.auth)
+            state = str(party.get("state") or "")
+            if "MATCHMAKING" in state or "STARTING" in state:
+                return "Leave the queue first."
+            # Presence can also be late to say that a queue began.
+            if state and not party.get("throttled"):
+                return None
+    except Exception as e:
+        LOG.warning("could not tell whether a match is on: %r", e)
+    if (_LAST_GOOD["board"] or {}).get("state") in ("PREGAME", "INGAME"):
+        return _IN_ONE
+    return (
+        "Riot's chat or party isn't answering, so Overseer can't tell whether you're in a queue "
+        "or a match. Close VALORANT first."
+    )
+
+
+def _offline_set(*, on: bool, restart: bool) -> dict[str, Any]:
     import offline_launch
 
     state = offline_launch.status()
     if on and not state.get("running"):
-        last = (_LAST_GOOD["board"] or {}).get("state")
-        if last in ("PREGAME", "INGAME") and LocalAuth.available():
-            msg = "Finish this match first. Turning it on restarts the Riot Client and VALORANT."
+        restarts = "Turning it on restarts the Riot Client and VALORANT."
+        if not restart:
+            msg = f"Appear Offline isn't running any more. {restarts} Press again if you want that."
             return {**state, "ok": False, "message": msg}
-        result = offline_launch.launch("offline")
+        # The slow part comes first, since a match can be found while it runs.
+        if fault := offline_launch.prepare():
+            return {**state, "ok": False, "message": fault}
+        if first := _busy():
+            return {**state, "ok": False, "message": f"{first} {restarts}"}
+        result = offline_launch.launch()
     else:
         result = offline_launch.set_enabled(enabled=on)
     return {**result, **offline_launch.status()}
@@ -396,32 +508,28 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             why = "No career available. Open VALORANT and sign in."
             if _live_enabled():
                 try:
-                    d = live_match.LiveMatch(LocalAuth()).player_career(puuid)
-                    if d.get("matches"):
-                        data = d
-                    elif d.get("unread"):
+                    d = career_reader.player_career(YourClient(LocalAuth()).auth, puuid)
+                    if d.get("unread"):
                         why = "Riot didn't send this player's games. Try again in a minute."
                     else:
-                        why = "This player has no recent games in a standard mode."
+                        data = d
                 except Exception:
                     LOG.exception("transport profile failed")
             if data is None and client.source_pref != "demo":
                 return {"error": why}
-            now = _board_player(puuid)
             if data is None:
+                now: dict[str, Any] = next(
+                    (p for p in build_live()["players"] if p.get("puuid") == puuid), {}
+                )
                 data = sample_match.career(puuid, now.get("rankTier"), now.get("rr"))
             out = dict(data)
-            out["weapons"] = now.get("weapons") or []
             owner = _current_puuid()
-            if owner and puuid == owner:
-                mates = encounter_log.teammates(owner)
+            try:
+                mates = encounter_log.teammates(owner) if owner and puuid == owner else None
                 if mates:
                     out["coPlayers"], out["coPlayersFrom"] = mates, "log"
-            try:
-                out["encounter"] = encounter_log.get_one(owner, puuid)
             except Exception as e:
-                LOG.warning("encounter lookup for %s failed: %r", puuid, e)
-                out["encounter"] = None
+                LOG.warning("teammates lookup for %s failed: %r", puuid, e)
             return out
 
         if req_type == "history":
@@ -433,16 +541,22 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             if owner:
                 try:
                     games = past_games.recent(LocalAuth(), owner, count)
-                except Exception:
+                except Exception as e:
                     # Riot didn't answer, which offline is the usual case.
                     # The saved games stand in, and say how old they are.
                     kept = past_games.saved(owner, count)
+                    if kept is None and isinstance(e, GameNotStartedError):
+                        return {"error": "Open VALORANT and sign in to see your past games."}
                     if kept is None:
                         raise
-                    LOG.warning(
-                        "history: Riot didn't answer, sending the saved games", exc_info=True
-                    )
+                    # The window asks every minute while it shows them.
+                    if _HISTORY["failing"] != _fault(e):
+                        _HISTORY["failing"] = _fault(e)
+                        LOG.warning(
+                            "history: Riot didn't answer, sending the saved games", exc_info=True
+                        )
                     return kept
+                _HISTORY["failing"] = ""
                 return games
             if client.source_pref != "demo":
                 return past_games.saved(None, count) or {
@@ -478,7 +592,7 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             return {"ok": True, **offline_launch.status()}
 
         if req_type == "offline_set":
-            return _offline_set(on=bool(params.get("on")))
+            return _offline_set(on=bool(params.get("on")), restart=bool(params.get("restart")))
 
         if req_type == "art":
             if client.source_pref == "demo":
@@ -486,6 +600,7 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             return art.fetch(params.get("kind"), params.get("name"))
 
         if req_type == "refresh":
+            _ASKED_AGAIN.set()
             refresh.soon()
             return {}
 
@@ -509,6 +624,8 @@ def _start_ws_bridge() -> int:
         # Every board, the empty one after VALORANT closes included, so the
         # status clears with the game. A demo lobby is nobody's match.
         presence.observe(board if client.source_pref != "demo" else {})
+        # The same rows again, which the window doesn't read.
+        board.pop("teams", None)
         board["agents"] = AGENTS
         return board
 
@@ -533,7 +650,6 @@ def _rounds_on() -> bool:
 
 
 def _watch_state() -> None:
-    lm = None
     last = None
     failing = None
     while True:
@@ -541,17 +657,18 @@ def _watch_state() -> None:
         if not _live_enabled():
             continue
         try:
-            lm = lm or live_match.LiveMatch(LocalAuth())
-            presences = chat_presences(lm.auth)
-            state = lm.game_state(presences)
+            # A new one each time, so it follows a change of account.
+            you = YourClient(LocalAuth())
+            presences = chat_presences(you.auth)
+            state = you.game_state(presences)
             # A new round wakes the board at once rather than a whole match
             # poll later, so its likely buys are up during the buy phase.
-            score = lm.match_score(presences) if state == "INGAME" and _rounds_on() else None
+            score = you.match_score(presences) if state == "INGAME" and _rounds_on() else None
         except Exception as e:
             if repr(e) != failing:
                 failing = repr(e)
                 LOG.warning("watching VALORANT's state failed: %r", e)
-            lm, last = None, None
+            last = None
             time.sleep(4.0)
             continue
         failing = None
@@ -566,9 +683,13 @@ def _watch_state() -> None:
 
 def _warm_lineups() -> None:
     try:
-        lineups.prune_cache()
-        lineups.overview()
+        clips.prune_cache()
+        if client.source_pref != "demo":
+            clip_queue.resume_cuts()
+        lineup_store.overview()
         agents.learn()
+        if client.source_pref != "demo":
+            art.refresh()
     except Exception:
         LOG.exception("lineups warm-up failed")
 
@@ -595,9 +716,17 @@ def _write_bridge_file(ws_port: int, token: str) -> None:
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:
+    import tempfile
+    from pathlib import Path
     from types import SimpleNamespace
     from unittest import mock
 
+    logging.disable()
+    # Nothing is downloaded, and the boards built here aren't the player's.
+    mock.patch("valapi.get", return_value=None).start()
+    mock.patch("cards.art", return_value=None).start()
+    _scratch = tempfile.TemporaryDirectory()
+    _YOU = str(Path(_scratch.name) / "you.json")
     client.source_pref = "demo"
 
     check(handle_data_request("nope", None) == {"error": "The backend has no 'nope' request."})
@@ -623,11 +752,12 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
             {"puuid": "me", "habits": {"matches": 5, "rounds": 100, "carried": {"Operator": 30}}}
         ],
     }
-    _fake = SimpleNamespace(build_scoreboard=lambda **_: _cached, self_puuid="me")
+    _fake = SimpleNamespace(puuid="me")
     with (
         mock.patch(f"{__name__}._live_enabled", return_value=True),
         mock.patch(f"{__name__}.LocalAuth"),
-        mock.patch.object(live_match, "LiveMatch", return_value=_fake),
+        mock.patch(f"{__name__}.YourClient", return_value=_fake),
+        mock.patch.object(live_match, "build_scoreboard", return_value=_cached),
         mock.patch.object(session_tracker, "observe"),
         mock.patch.object(session_tracker, "attach"),
         mock.patch.object(encounter_log, "record_board"),
@@ -642,6 +772,13 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
             check("op" in _read, (_tick, _read))
             check("you" in _built, "a live board carries your kept row")
 
+    _sides = [{"matchId": f"m{n}", "teams": {"me": "Blue", "ally": "Blue"}} for n in range(9)]
+    with mock.patch.object(encounter_log, "rosters_for", return_value=_sides):
+        for _told, _guessed in (([], True), (["me"], False)):
+            _pair: list[dict[str, Any]] = [{"puuid": p, "team": "Blue"} for p in ("me", "ally")]
+            _attach_stacks({"source": "local", "players": _pair, "partyTold": _told})
+            check(all(bool(p["stackGuess"]) is _guessed for p in _pair), (_told, _pair))
+
     with mock.patch.object(LocalAuth, "available", return_value=False):
         check(_waiting_for(ValueError()) == "riot")
     # VALORANT that never names its region stops being one that is starting.
@@ -649,7 +786,7 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     with (
         mock.patch.object(LocalAuth, "available", return_value=True),
         mock.patch(f"{__name__}._game_running", return_value=True),
-        mock.patch(f"{__name__}.time.time", side_effect=[1000.0, 1000.0 + _GAME_PATIENCE]),
+        mock.patch(f"{__name__}.time.monotonic", side_effect=[1000.0, 1000.0 + _GAME_PATIENCE]),
     ):
         check(_waiting_for(GameNotStartedError()) == "game")
         check(_waiting_for(GameNotStartedError()) is None)
@@ -666,7 +803,7 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     with (
         mock.patch.object(client, "source_pref", "auto"),
         mock.patch(f"{__name__}.LocalAuth", _auth),
-        mock.patch.object(live_match, "LiveMatch", side_effect=GameNotStartedError("soon")),
+        mock.patch(f"{__name__}.YourClient", side_effect=GameNotStartedError("soon")),
     ):
         _LAST_GOOD["board"] = None
         _waited = build_live()
@@ -680,26 +817,113 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     with (
         mock.patch("offline_launch.status", return_value={"running": False}),
         mock.patch("offline_launch.launch", return_value={"ok": True}) as _launched,
-        mock.patch.object(LocalAuth, "available", return_value=True) as _up,
+        mock.patch("offline_launch.prepare", return_value=None) as _prepared,
+        mock.patch(f"{__name__}._busy", return_value="Leave the queue first.") as _in,
     ):
-        _refused = _offline_set(on=True)
-        check(_refused["ok"] is False and "Finish this match" in _refused["message"], _refused)
+        _refused = _offline_set(on=True, restart=False)
+        check(_refused["ok"] is False and "Press again" in _refused["message"], _refused)
+        check(not _prepared.called, "a press that wasn't confirmed started the helper")
+        _refused = _offline_set(on=True, restart=True)
+        check(_refused["ok"] is False and "Leave the queue" in _refused["message"], _refused)
+        _in.return_value = None
+        _prepared.return_value = "No certificate."
+        check(_offline_set(on=True, restart=True)["message"] == "No certificate.")
+        check(not _launched.called, "Riot was restarted anyway")
+        # A match found while the certificate is on its way.
+        _prepared.side_effect = lambda: setattr(_in, "return_value", "Finish this match first.")
+        check(_offline_set(on=True, restart=True)["ok"] is False and not _launched.called)
+        _prepared.side_effect, _prepared.return_value = None, None
+        _in.return_value = None
+        check(_offline_set(on=True, restart=True)["ok"] is True and _launched.call_count == 1)
+    _party: dict[str, Any] = {"state": "DEFAULT"}
+    with (
+        mock.patch(f"{__name__}.LocalAuth"),
+        mock.patch(f"{__name__}._game_running", return_value=True) as _playing,
+        mock.patch(f"{__name__}.chat_presences", return_value=[]),
+        mock.patch(f"{__name__}.party_snapshot", return_value=_party),
+        mock.patch(f"{__name__}.YourClient") as _reader,
+    ):
+        _match = "Finish this match first."
+        _reader.return_value.game_state.return_value = "MENUS"
+        check(_busy() is None, "the menus")
+        for _said in ("MATCHMAKING", "MATCHMADE_GAME_STARTING"):
+            _party["state"] = _said
+            check(_busy() == "Leave the queue first.", _said)
+        _party["state"] = ""
+        check(_busy() is not None, "a party that couldn't be read passed for no queue")
+        _party.update(state="DEFAULT", throttled=True)
+        check(_busy() is not None, "a party server that didn't answer passed for no queue")
+        _party["state"] = "MATCHMAKING"
+        check(_busy() == "Leave the queue first.", "a queue your presence names went unsaid")
+        _party.update(state="DEFAULT", throttled=False)
+        _reader.return_value.valorant_open.return_value = False
+        check(_busy() == _match, "a chat outage read as the menus")
+        # Agent select, on a board that still says menus.
+        _LAST_GOOD["board"] = {"state": "MENUS"}
+        check("Close VALORANT" in (_busy() or ""), "sent to the menus from the menus")
+        _reader.return_value.valorant_open.return_value = True
+        _reader.return_value.game_state.return_value = "PREGAME"
+        check(_busy() is not None, "agent select read as the menus")
+        _reader.side_effect = OSError("down")
+        check(_busy() is not None, "a client that didn't answer read as the menus")
         # A match the client crashed out of is over, and nothing is left to close.
-        _up.return_value = False
-        check(_offline_set(on=True)["ok"] is True and _launched.call_count == 1)
+        _playing.return_value = False
+        check(_busy() is None, "a closed game was in the way")
 
-    _LAST_GOOD["board"], _LAST_GOOD["at"] = {"state": "INGAME", "players": []}, 0.0
+    # The Riot Client closing ends the match for good.
+    _LAST_GOOD["board"] = {"state": "INGAME", "players": []}
+    with (
+        mock.patch.object(client, "source_pref", "auto"),
+        mock.patch.object(LocalAuth, "available", return_value=False),
+        mock.patch(f"{__name__}.saved_you", return_value=None),
+    ):
+        check(build_live()["waiting"] == "riot" and _LAST_GOOD["board"] is None, _LAST_GOOD)
+
+    # A click in the menus reads the lists again, and one in a match doesn't.
+    with (
+        mock.patch(f"{__name__}._live_enabled", return_value=True),
+        mock.patch.object(live_match, "forget_lists") as _forgot,
+    ):
+        for _state, _times in (("INGAME", 0), ("MENUS", 1)):
+            handle_data_request("refresh", None)
+            _LAST_GOOD.update(board={"state": _state}, at=time.time())
+            refresh.take_stale()
+            build_live()
+            check(_forgot.call_count == _times, (_state, _forgot.call_count))
+    refresh.clear()
+
+    _LAST_GOOD["board"], _LAST_GOOD["at"] = {"state": "INGAME", "players": []}, 1e9 - 600
     with (
         mock.patch(f"{__name__}._live_enabled", return_value=True),
         mock.patch(f"{__name__}.LocalAuth"),
         mock.patch.object(client, "source_pref", "auto"),
-        mock.patch.object(live_match, "LiveMatch", side_effect=OSError("wifi")),
+        mock.patch(f"{__name__}.YourClient", side_effect=OSError("wifi")),
+        mock.patch(f"{__name__}._current_puuid", return_value=None),
         mock.patch(f"{__name__}.time.time", return_value=1e9),
+        mock.patch(f"{__name__}._game_running", return_value=True) as _playing,
     ):
         with mock.patch.object(LocalAuth, "available", return_value=True):
-            _held = build_live()
-            check(_held["state"] == "INGAME", "a match holds through a drop")
-            check(_held.get("heldSince") == 0.0, "and says it is held")
+            for _on in ("INGAME", "PREGAME"):
+                _LAST_GOOD["board"]["state"] = _on
+                _held = build_live()
+                check(_held["state"] == _on, "a match holds through a drop")
+                check(_held.get("heldSince") == 1e9 - 600, "and says it is held")
+            _playing.return_value = False
+            check(build_live()["state"] == "OFFLINE", "a match stayed after VALORANT closed")
+            _playing.return_value = True
+            _LAST_GOOD["at"] = 1e9 - 2 * _MATCH_HOLD_SECS
+            check(build_live()["state"] == "OFFLINE", "a match was held for hours")
+            _LAST_GOOD["at"] = 1e9 - 600
+        # Somebody else signed in, whatever the reason the build failed.
+        _yours = {"player": {"puuid": "me"}, "at": 1.0}
+        with mock.patch(f"{__name__}.saved_you", return_value=_yours):
+            check(_shown_you("me") == _shown_you() == _yours, "your own row went")
+            with mock.patch(f"{__name__}._current_puuid", return_value="somebody else"):
+                _theirs = build_live()
+            check(_theirs["state"] == "OFFLINE", "one account's match stayed for another")
+            check(_theirs["you"] is None, "one account's stats were shown as another's")
+            check(_theirs["selfPuuid"] == "somebody else", "History can't tell whose games to show")
+        check(_LAST_GOOD["board"] is None, "and was kept")
         _LAST_GOOD["board"] = {"state": "INGAME", "players": []}
         with (
             mock.patch.object(LocalAuth, "available", return_value=False),
@@ -712,9 +936,6 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
             check(_traced.call_count == 1, _traced.call_count)
     _LAST_GOOD["board"] = None
     _LAST_GOOD["failing"] = ""
-
-    import tempfile
-    from pathlib import Path
 
     with (
         tempfile.TemporaryDirectory() as _tmp,
@@ -737,7 +958,117 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
         check(_bare["cardArt"] == "art.png", "the board gets your card back")
         check(_kept is not None and _kept["player"]["playerCard"] == "card.png", _kept)
         check(_kept is not None and _kept["player"]["kd"] == 0.9, "the rest is the new row")
+        _full = {"puuid": "me", "kd": 1.1, "rank": "Gold 1", "title": "Ace"}
+        _keep_you({"selfPuuid": "me", "state": "INGAME", "players": [_full]})
+        for _failed in ({"kd": None, "rank": "Gold 1"}, {"kd": 1.3, "rank": ""}):
+            _keep_you({"selfPuuid": "me", "players": [{"puuid": "me", **_failed}]})
+            check((saved_you() or {})["player"]["kd"] == 1.1, "a failed lookup took your stats")
+        _rated = {"puuid": "me", "kd": 1.1, "rank": "Gold 1", "rr": 0}
+        _keep_you({"selfPuuid": "me", "players": [_rated]})
+        _keep_you({"selfPuuid": "me", "players": [{**_rated, "rr": None}]})
+        check((saved_you() or {})["player"].get("rr") == 0, "a rank Riot didn't send took your RR")
+        _keep_you({"selfPuuid": "me", "players": [{**_rated, "kd": 0.0}]})
+        check((saved_you() or {})["player"]["kd"] == 0, "a K/D of 0 read as a failed lookup")
+        _none = {**_rated, "kd": None, "rank": "Unranked", "noGames": True}
+        _keep_you({"selfPuuid": "me", "players": [_none]})
+        check((saved_you() or {})["player"]["rank"] == "Unranked", "an old rank stayed")
+        _titled: dict[str, Any] = {"puuid": "me", "kd": 1.2, "rank": "Gold 1"}
+        _keep_you({"selfPuuid": "me", "state": "INGAME", "players": [_titled]})
+        check(not (saved_you() or {})["player"].get("title"), "a title you took off came back")
+        _second: dict[str, Any] = {"puuid": "me2", "kd": None}
+        _keep_you({"selfPuuid": "me2", "state": "MENUS", "players": [_second]})
+        check("cardArt" not in _second, "one account wore another's card")
+        check((saved_you() or {})["player"] == {"puuid": "me2", "kd": None}, saved_you())
+        _again = {"selfPuuid": "me2", "players": [{"puuid": "me2", "kd": 1.4}]}
+        with mock.patch(f"{__name__}.write_atomic", side_effect=[False, False, True]) as _saves:
+            _keep_you(_again)
+            _keep_you(_again)
+            check(_saves.call_count == 1, "a full drive was tried and logged on every board")
+            for _ in range(3):
+                _YOU_SAVE["at"] -= _LEAVE_BE
+                _keep_you(_again)
+        _waits = [_save.kwargs["wait"] for _save in _saves.call_args_list]
+        check(_waits == [True, False, False], f"a save that failed wasn't tried again: {_waits}")
     _YOU_KEPT.clear()
+
+    _done: list[str] = []
+    with mock.patch.object(LOG, "exception") as _traced:
+        for _ in range(3):
+            _step("a full drive", lambda: 1 // 0)
+            _step("the next step", _done.append, "met")
+        check(_done == ["met"] * 3 and _traced.call_count == 1, _traced.call_count)
+        _step("a full drive", lambda: None)
+        check(not _STEPS_FAILING, _STEPS_FAILING)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as _tmp:
+            _one, _two = (sqlite3.connect(Path(_tmp) / "met.db", timeout=0) for _ in range(2))
+            _one.execute("BEGIN EXCLUSIVE")
+            with (
+                mock.patch.object(
+                    encounter_log,
+                    "record_board",
+                    side_effect=lambda _: _two.execute("BEGIN EXCLUSIVE"),
+                ) as _locked,
+                mock.patch(f"{__name__}._attach_encounters") as _next,
+            ):
+                _told_board: dict[str, Any] = {"partyTold": ["me"]}
+                _add_met(_told_board)
+                _add_met(_told_board)
+                check(_locked.call_count == 1, "a locked log was waited for")
+                check(_next.call_count == 2, "a log that only takes no games wasn't read")
+                check(not _told_board, "the window was sent who is in a party")
+            _one.close()
+            _two.close()
+        _MET_HELD.clear()
+        _STEPS_FAILING.clear()
+
+    with (
+        mock.patch(f"{__name__}._live_enabled", return_value=True),
+        mock.patch(f"{__name__}.LocalAuth", side_effect=requests.ReadTimeout("hung")),
+        mock.patch.object(LOG, "warning") as _traced,
+    ):
+        check(_current_puuid() is None and not _traced.called, "logged on every board")
+
+    with (
+        mock.patch.object(client, "source_pref", "auto"),
+        mock.patch.object(LocalAuth, "available", return_value=False),
+        mock.patch(f"{__name__}.read_json", side_effect=PermissionError("held")),
+    ):
+        check(build_live()["you"] is None, "a held file kept the board from being sent")
+
+    with (
+        mock.patch.object(client, "source_pref", "auto"),
+        mock.patch(f"{__name__}._live_enabled", return_value=True),
+        mock.patch(f"{__name__}.LocalAuth") as _auth,
+        mock.patch(f"{__name__}.build_live", side_effect=AssertionError("built a board")),
+        mock.patch(f"{__name__}.YourClient"),
+        mock.patch.object(career_reader, "player_career") as _reader,
+        mock.patch.object(encounter_log, "teammates", side_effect=OSError("locked")),
+        mock.patch.object(past_games, "saved", side_effect=lambda who, _n: {"games": [who]}),
+    ):
+        # The log is another account's, or names none, and only the client
+        # itself says who is signed in.
+        _auth.side_effect = lambda *, region=True: (
+            mock.Mock(puuid="me") if not region else mock.Mock(headers=mock.Mock())
+        )
+        _reader.return_value = {"matches": [1]}
+        _own = handle_data_request("profile", {"puuid": "me"})
+        check(_own.get("matches") == [1] and "coPlayers" not in _own, _own)
+        _reader.return_value = {"matches": []}
+        _own = handle_data_request("profile", {"puuid": "me"})
+        check(_own.get("matches") == [] and "error" not in _own, "no games read as a refusal")
+        _reader.return_value = {"matches": [], "unread": True}
+        check("Try again" in handle_data_request("profile", {"puuid": "me"})["error"])
+        with mock.patch.object(past_games, "recent", side_effect=GameNotStartedError("soon")):
+            check(handle_data_request("history", None) == {"games": ["me"]}, "another's games")
+            with mock.patch.object(past_games, "saved", return_value=None):
+                check("Open VALORANT" in handle_data_request("history", None)["error"])
+        with (
+            mock.patch.object(past_games, "recent", side_effect=OSError("down")),
+            mock.patch.object(LOG, "warning") as _traced,
+        ):
+            for _ in range(3):
+                handle_data_request("history", None)
+            check(_traced.call_count == 1, "the same failure was logged on every answer")
 
     print(
         "app self-check OK (bridge requests answer in demo mode, cached boards keep their tags, "

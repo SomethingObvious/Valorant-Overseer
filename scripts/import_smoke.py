@@ -4,7 +4,13 @@
 import importlib
 import sys
 
-NEEDED = ("requests", "urllib3", "websockets", "websockets.sync.client")
+NEEDED = (
+    "requests",
+    "urllib3",
+    "websockets",
+    "websockets.sync.client",
+    "cryptography.hazmat.primitives.serialization.pkcs12",
+)
 
 
 def main() -> int:

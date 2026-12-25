@@ -6,10 +6,11 @@
 use egui::epaint::Vertex;
 use egui::{Align2, Color32, Mesh, Rect, Sense, Shape, Ui, pos2, vec2};
 use overseer_core::{Board, Player};
-use overseer_ui::{Face, art, caps_at, caps_text, colour, hex, rank, shape, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_at, caps_text};
+use overseer_ui::{art, colour, hex, rank, shape, size, space};
 
-use super::Side;
-use super::paint;
+use super::{Side, paint};
 
 const HEIGHT: f32 = 108.0;
 
@@ -20,17 +21,20 @@ const FACE: f32 = 22.0;
 
 const NOTCH: f32 = 3.0;
 
-/// Where one account sits, in tiers times a hundred.
-///
-/// Riot numbers tiers three to a rank from Iron at three, and rating runs
-/// nought to a hundred inside one, so this gives one axis where every tier is
-/// the same width. Immortal and Radiant rating runs past a hundred, and it is
-/// held to its own tier so that it never leaks into the next.
+/// Where one account sits, in tiers times a hundred, or mid-tier without an RR.
+// Immortal and Radiant rating runs on past a hundred, so it is squeezed into
+// its own tier.
 fn rung(player: &Player) -> Option<f32> {
     let tier = player.rank_tier.filter(|t| *t >= 3)?;
-    let rr = player.rr.unwrap_or(0).clamp(0, 99) as f32;
-    Some((tier as f32).mul_add(100.0, rr))
+    let along = match super::rr(player).map(|rr| rr.max(0) as f32) {
+        None => 50.0,
+        Some(rr) if tier < IMMORTAL => rr.min(99.0),
+        Some(rr) => 100.0 * rr / (rr + 300.0),
+    };
+    Some((tier as f32).mul_add(100.0, along))
 }
+
+const IMMORTAL: u32 = 24;
 
 fn span(lowest: u32, highest: u32) -> (u32, u32) {
     let first = lowest.div_euclid(3) * 3;
@@ -61,6 +65,7 @@ pub(crate) fn draw(ui: &mut Ui, board: &Board, teams: &[(Side, &str); 2]) {
     let placed: Vec<(&Player, f32)> = board
         .players
         .iter()
+        .filter(|p| drawn(p, teams))
         .filter_map(|p| rung(p).map(|at| (p, at)))
         .collect();
     if placed.len() < 2 {
@@ -90,7 +95,7 @@ pub(crate) fn draw(ui: &mut Ui, board: &Board, teams: &[(Side, &str); 2]) {
         &painter,
         pos2(rect.right(), head),
         Align2::RIGHT_CENTER,
-        &standing(board, &placed),
+        &standing(board, teams, &placed),
         paint::label(),
         colour::TEXT_FAINT,
     );
@@ -323,7 +328,7 @@ fn bands(painter: &egui::Painter, first: u32, last: u32, strip: Rect, step: f32)
         mesh.add_triangle(0, 2, 3);
         painter.add(Shape::mesh(mesh));
         let name = overseer_ui::rank_group(from);
-        let width = overseer_ui::caps_width(painter, name, font.clone());
+        let width = overseer_ui::text::caps_width(painter, name, font.clone());
         let fits = width + space::XL + run <= right - left;
         let clear = if fits {
             left + run + space::SM + width + space::SM
@@ -353,20 +358,37 @@ fn bands(painter: &egui::Painter, first: u32, last: u32, strip: Rect, step: f32)
     }
 }
 
-fn standing(board: &Board, placed: &[(&Player, f32)]) -> String {
-    let unranked = board.players.len().saturating_sub(placed.len());
+/// Whether the player is on one of the two teams, and not an observer.
+fn drawn(player: &Player, teams: &[(Side, &str); 2]) -> bool {
+    teams.iter().any(|(_, team)| super::on(player, team))
+}
+
+fn standing(board: &Board, teams: &[(Side, &str); 2], placed: &[(&Player, f32)]) -> String {
+    let playing = board.players.iter().filter(|p| drawn(p, teams)).count();
+    let unranked = playing.saturating_sub(placed.len());
     let tail = if unranked == 0 {
         String::new()
     } else {
         format!("  \u{b7}  {unranked} off the ladder")
     };
     let ours = board.self_team.as_deref();
-    let Some((_me, mine)) = placed.iter().find(|(p, _)| p.is_self) else {
+    let Some((me, mine)) = placed.iter().find(|(p, _)| p.is_self) else {
         return format!("{} ranked{tail}", placed.len());
+    };
+    // A lobby and agent select have only your own side to be above.
+    if placed.iter().all(|(p, _)| p.team.as_deref() == ours) {
+        return format!("{} ranked{tail}", placed.len());
+    }
+    let above = |player: &Player, rung: f32| {
+        if player.rr.is_none() || me.rr.is_none() {
+            player.rank_tier > me.rank_tier
+        } else {
+            rung > *mine
+        }
     };
     let over = placed
         .iter()
-        .filter(|(p, rung)| p.team.as_deref() != ours && rung > mine)
+        .filter(|(p, rung)| p.team.as_deref() != ours && above(p, *rung))
         .count();
     match over {
         0 => format!("None of them above you{tail}"),
@@ -377,7 +399,66 @@ fn standing(board: &Board, placed: &[(&Player, f32)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOP, ink_on, luminance, plate, spread};
+    use overseer_core::{Board, Player};
+
+    use super::{TOP, drawn, ink_on, luminance, plate, rung, spread, standing};
+
+    fn ranked(tier: u32, rr: i64, team: &str, is_self: bool) -> Player {
+        Player {
+            rank_tier: Some(tier),
+            rr: Some(rr),
+            team: Some(team.to_owned()),
+            is_self,
+            ..Player::default()
+        }
+    }
+
+    #[test]
+    fn rating_past_a_hundred_still_counts() {
+        let at = |tier, rr| rung(&ranked(tier, rr, "Red", false)).unwrap_or_default();
+        assert!(at(26, 250) < at(26, 251), "one RR apart");
+        assert!(at(26, 900) < at(27, 0), "Immortal stays under Radiant");
+        assert!(at(27, 2000) < 2800.0, "Radiant stays on the strip");
+        assert!(at(23, 100) < at(24, 0), "Ascendant stays under Immortal");
+        let unknown = Player {
+            rr: None,
+            ..ranked(13, 0, "Red", false)
+        };
+        assert_eq!(rung(&unknown), Some(1350.0), "the middle of their tier");
+    }
+
+    #[test]
+    fn only_a_match_says_who_is_above_you() {
+        let says = |players: Vec<Player>| {
+            let board = Board {
+                self_team: Some("Blue".to_owned()),
+                players,
+                ..Board::default()
+            };
+            let teams = crate::board::teams(&board, true);
+            let placed: Vec<(&Player, f32)> = board
+                .players
+                .iter()
+                .filter(|p| drawn(p, &teams))
+                .filter_map(|p| rung(p).map(|at| (p, at)))
+                .collect();
+            standing(&board, &teams, &placed)
+        };
+        let you = || ranked(12, 40, "Blue", true);
+        let friend = ranked(18, 0, "Blue", false);
+        assert_eq!(says(vec![you(), friend]), "2 ranked");
+        let enemy = ranked(18, 0, "Red", false);
+        assert_eq!(says(vec![you(), enemy]), "One of them above you");
+        let unread = |tier| Player {
+            rr: None,
+            ..ranked(tier, 0, "Red", false)
+        };
+        assert_eq!(says(vec![you(), unread(18)]), "One of them above you");
+        assert_eq!(says(vec![you(), unread(12)]), "None of them above you");
+        let watching = ranked(27, 0, "Neutral", false);
+        let low = ranked(3, 0, "Red", false);
+        assert_eq!(says(vec![you(), low, watching]), "None of them above you");
+    }
 
     #[test]
     fn every_rank_name_reads_on_its_band() {

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from typing import Any
 
 import valapi
@@ -65,6 +67,7 @@ UUID_TO_NAME = {uuid.lower(): name for name, (uuid, _r, _c) in _AGENTS.items()}
 _BUILT_IN = frozenset(UUID_TO_NAME)
 _LEARNED = data_path("learned-agents.json")
 _HEX = re.compile(r"^[0-9a-fA-F]{6}")
+_UUID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 _GREY = "#9AA1AB"
 
 
@@ -92,16 +95,33 @@ def _add(row: dict[str, str]) -> bool:
     return True
 
 
+# The list learn() last read. valapi hands back the same one until it asks again.
+_READ: dict[str, Any] = {"listed": ()}
+_LEARNING = threading.Lock()
+
+
 def learn() -> list[str]:
     """Add the agents valorant-api lists that this build doesn't, and return their names."""
     listed = valapi.get("agents?isPlayableCharacter=true")
+    if listed is _READ["listed"]:
+        return []
     if listed:
         rows = [r for r in map(_row, listed) if r and r["uuid"] not in _BUILT_IN]
-        write_atomic(_LEARNED, rows, prefix=".agents-")
     else:
-        saved = read_json(_LEARNED, [])
+        try:
+            saved = read_json(_LEARNED, [])
+        except OSError:
+            # Another program has the file open, so it is read next time.
+            return []
         rows = [r for r in map(_row_kept, saved if isinstance(saved, list) else []) if r]
-    return [row["name"] for row in rows if _add(row)]
+    # Marked as read last, since another thread looks its agent up as soon as
+    # it is.
+    with _LEARNING:
+        added = [row["name"] for row in rows if _add(row)]
+        _READ["listed"] = listed
+    if listed:
+        write_atomic(_LEARNED, rows, prefix=".agents-")
+    return added
 
 
 def _row_kept(row: Any) -> dict[str, str] | None:
@@ -122,7 +142,11 @@ def resolve_agent(identifier: str | None) -> dict[str, Any] | None:
     if not identifier:
         return None
     key = identifier.strip().lower()
-    return AGENT_BY_NAME.get(key) or AGENT_BY_UUID.get(key)
+    found = AGENT_BY_NAME.get(key) or AGENT_BY_UUID.get(key)
+    if found is None and _UUID.match(key):
+        learn()
+        found = AGENT_BY_UUID.get(key)
+    return found
 
 
 def _self_check() -> None:
@@ -143,8 +167,18 @@ def _self_check() -> None:
             mock.patch(f"{__name__}._LEARNED", kept),
             mock.patch.object(valapi, "get", return_value=[known, newcomer, {"uuid": "x"}]),
         ):
-            check(learn() == ["Newcomer"], "only the new one, and a nameless one is left out")
+            seen: list[Any] = []
+
+            def saving(*_: Any, **__: Any) -> Any:
+                seen.append(resolve_agent(str(newcomer["uuid"])))
+                return mock.DEFAULT
+
+            with mock.patch(f"{__name__}.write_atomic", wraps=write_atomic, side_effect=saving):
+                late = resolve_agent(str(newcomer["uuid"]))
+            check(seen and seen[0], "a new agent had no name while the list was saved")
+            check(late is not None, "an agent out since launch is learned when met")
             check(learn() == [], "learned once")
+            check([row["name"] for row in read_json(kept, [])] == ["Newcomer"], "a nameless one")
         found = resolve_agent("newcomer")
         check(found is not None and found["color"] == "#FF8800" and found["role"] == "Initiator")
 
@@ -156,6 +190,8 @@ def _self_check() -> None:
             mock.patch(f"{__name__}._LEARNED", kept),
             mock.patch.object(valapi, "get", return_value=None),
         ):
+            with mock.patch(f"{__name__}.read_json", side_effect=PermissionError):
+                check(learn() == [], "a held file fails nothing")
             check(learn() == ["Newcomer"], "from disk with no connection")
     check(
         _row({"displayName": "Odd", "uuid": "u", "backgroundGradientColors": ["zz"]})
@@ -170,4 +206,6 @@ def _self_check() -> None:
 
 
 if __name__ == "__main__":
+    # What the checks make fail stays out of the logs in .overseer.
+    logging.disable()
     _self_check()

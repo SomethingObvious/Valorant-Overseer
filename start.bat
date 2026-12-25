@@ -3,7 +3,7 @@ title Valorant Overseer
 set "here=%~dp0"
 if not exist "%here%.overseer\installed.json" goto :setup
 if not exist "%here%.venv\Scripts\python.exe" goto :setup
-powershell -NoProfile -ExecutionPolicy Bypass -File "%here%scripts\start.ps1" %*
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%here%scripts\start.ps1" %*
 exit /b
 
 :setup

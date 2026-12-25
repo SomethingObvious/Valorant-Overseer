@@ -9,16 +9,15 @@
 use egui::{Ui, vec2};
 use egui_kittest::Harness;
 use overseer_core::{Board, Bridge, Lineup, Player, Saved};
+use overseer_ui as design;
 
-use crate::app;
 use crate::career::Career;
 use crate::history::History;
 use crate::lineups::Lineups;
 use crate::notes::{Note, Notes};
 use crate::settings::{MapTurn, Quality, Settings, Welcome};
 use crate::sort::{Direction, Sort};
-use crate::view;
-use overseer_ui as design;
+use crate::{app, view};
 
 mod site;
 
@@ -170,7 +169,8 @@ fn more_allies() -> Vec<Player> {
     ]
 }
 
-const ALL_FOUND: &str = "Found only 5 of 20 games in the last 30 days. That's all of them.";
+const ALL_FOUND: &str =
+    "Found only 5 of 20 Competitive games in the last 30 days. Other modes weren't counted.";
 const STOPPED: &str =
     "Stopped at 2 of 20 games. Riot's servers stopped answering, so VALORANT may be down.";
 
@@ -243,7 +243,7 @@ fn drift_tags() -> Vec<overseer_core::AutoTag> {
     vec![
         likely(
             "Save 75%",
-            "Forced 3 of 12 lost pistols · Bucky 2/3 when they did",
+            "Saved 9 of 12 lost pistols · Bucky 2/3 when they forced",
         ),
         overseer_core::AutoTag {
             tag: Some("marshal".to_owned()),
@@ -273,6 +273,7 @@ fn duo() -> overseer_core::Party {
     overseer_core::Party {
         number: Some(1),
         size: Some(2),
+        earlier: false,
     }
 }
 
@@ -356,6 +357,7 @@ fn smurf_ally() -> Player {
         party: Some(overseer_core::Party {
             number: Some(1),
             size: Some(2),
+            earlier: false,
         }),
         weapons: vec![overseer_core::WeaponSkin {
             weapon: Some("Vandal".to_owned()),
@@ -429,7 +431,6 @@ fn smurf_enemy() -> Player {
         }),
         stack_guess: Some(overseer_core::StackGuess {
             size: Some(3),
-            confidence: Some(88),
             shared: Some(9),
             same: Some(7),
         }),
@@ -506,6 +507,7 @@ fn plain() -> Vec<Player> {
             party: Some(overseer_core::Party {
                 number: Some(1),
                 size: Some(2),
+                earlier: false,
             }),
             ..Player::default()
         },
@@ -579,7 +581,7 @@ const A_HISTORY: &str = r#"{
            "kills":9,"deaths":17,"assists":8,"kd":0.53,"hsPct":15},
           {"map":"Pearl","mode":"Competitive","result":"Victory","agent":"Chamber",
            "kills":18,"deaths":15,"assists":5,"kd":1.2,"hsPct":26,
-           "rrDelta":16,"rrAfter":87,"tierAfter":19,"rankAfter":"Diamond 2"}
+           "rrDelta":16,"rrMoved":16,"rankBefore":"Diamond 2","rrAfter":87,"tierAfter":19,"rankAfter":"Diamond 2"}
         ],
         "averages": {"games":8,"wins":5,"winRate":63,"kills":17.9,"deaths":15.9,
                      "assists":4.5,"kd":1.13,"hsPct":26},
@@ -608,6 +610,8 @@ fn career(raw: &str) -> Career {
     Career::Have {
         puuid: "b".to_owned(),
         profile: Box::new(serde_json::from_str(raw).expect("the fixture is the wire format")),
+        due: std::time::Instant::now(),
+        again: None,
     }
 }
 
@@ -704,13 +708,17 @@ fn every_layout_is_unchanged() {
                 ..Scene::of(None)
             },
         );
-    design::install_fonts(&harness.ctx);
+    design::fonts::install_fonts(&harness.ctx);
     harness.ctx.set_style_of(egui::Theme::Dark, design::style());
     harness.run();
 
     for (name, size, scene) in scenes {
         harness.set_size(size);
         *harness.state_mut() = scene;
+        // One picture's selection isn't a move to the next one's.
+        harness
+            .ctx
+            .data_mut(|d| d.remove::<String>(egui::Id::new(crate::board::LAST_SELECTED)));
         harness.run();
         settle(&mut harness);
         harness.snapshot(name);
@@ -788,7 +796,7 @@ fn past_games() -> serde_json::Value {
             },
             {
                 "matchId": "m2", "map": "Abyss", "mode": "Competitive",
-                "startedAt": NOW_MS - 26 * 3_600_000, "lengthMs": 2_040_000,
+                "startedAt": NOW_MS - 24 * 3_600_000, "lengthMs": 2_040_000,
                 "score": [10, 13], "result": "Defeat", "rrDelta": -22, "yourTeam": "Blue",
                 "rrAfter": 87, "tierAfter": 14, "rankAfter": "Gold 3", "tierBefore": 15,
                 "players": [line("SaltiSmySugar#OBAMA", "Blue", "Brimstone", 14, 15, 9, 206)],
@@ -829,7 +837,7 @@ fn history_shot() -> egui_kittest::SnapshotResults {
             },
             (false, noted_history()),
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
@@ -951,8 +959,10 @@ fn lineups_harness(
             Bridge::start(std::path::Path::new("."), || {}),
         ),
     );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
+    shot.ctx
+        .options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
@@ -1094,6 +1104,282 @@ fn a_drag_on_the_map_places_a_lineup_and_moves_a_shape() {
     );
 }
 
+fn sketched(shot: &Harness<'_, (bool, Lineups, Bridge)>) -> Vec<overseer_core::Drawing> {
+    shot.state().1.sketched().unwrap().to_vec()
+}
+
+#[test]
+fn a_right_click_or_leaving_the_window_ends_a_drag_without_harm() {
+    let button = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (dot, away) = (egui::pos2(543.5, 546.5), egui::pos2(603.5, 546.5));
+    let hold = || {
+        let mut draw = screen("draw");
+        draw.hover_at(dot);
+        draw.run();
+        draw.drag_at(dot);
+        draw.run();
+        draw.hover_at(away);
+        draw.run();
+        draw
+    };
+    let mut draw = hold();
+    let before = sketched(&draw).len();
+    for pressed in [true, false] {
+        draw.event(button(away, egui::PointerButton::Secondary, pressed));
+        draw.step();
+    }
+    draw.run();
+    assert_eq!(sketched(&draw).len(), before, "the shape was deleted");
+
+    let start = sketched(&screen("draw"));
+    let mut draw = hold();
+    assert_ne!(sketched(&draw), start);
+    draw.event(egui::Event::WindowFocused(false));
+    draw.run();
+    draw.hover_at(egui::pos2(700.0, 600.0));
+    draw.run();
+    assert_eq!(sketched(&draw), start, "it still follows the pointer");
+}
+
+#[test]
+fn escape_and_the_ruler_put_back_what_is_dragged() {
+    let start = sketched(&screen("draw"));
+    for key in [egui::Key::Escape, egui::Key::M] {
+        let mut draw = screen("draw");
+        draw.hover_at(egui::pos2(543.5, 546.5));
+        draw.run();
+        draw.drag_at(egui::pos2(543.5, 546.5));
+        draw.run();
+        draw.hover_at(egui::pos2(603.5, 546.5));
+        draw.run();
+        assert_ne!(sketched(&draw), start);
+        draw.key_press(key);
+        draw.run();
+        assert_eq!(sketched(&draw), start, "{key:?}");
+        draw.drop_at(egui::pos2(603.5, 546.5));
+        draw.run();
+        assert_eq!(sketched(&draw), start, "{key:?}, then let go");
+    }
+}
+
+#[test]
+fn a_slow_press_on_the_ruler_button_stays_off_the_map() {
+    let mut text = screen("text");
+    let before = sketched(&text).len();
+    let button = egui::pos2(737.0, 776.0);
+    text.hover_at(button);
+    text.run();
+    text.drag_at(button);
+    for _ in 0..8 {
+        text.step();
+    }
+    text.drop_at(button);
+    text.run();
+    assert_eq!(sketched(&text).len(), before);
+}
+
+#[test]
+fn ctrl_z_in_one_label_leaves_the_words_of_another_alone() {
+    let mut text = screen("text");
+    let words = egui::pos2(900.0, 225.0);
+    let click = |shot: &mut Harness<'_, (bool, Lineups, Bridge)>, at| {
+        shot.hover_at(at);
+        shot.run();
+        shot.drag_at(at);
+        shot.drop_at(at);
+        shot.run();
+    };
+    click(&mut text, words);
+    text.event(egui::Event::Text(" now".to_owned()));
+    // Long enough for the box to count it as a change of its own.
+    for _ in 0..120 {
+        text.step();
+    }
+    let label = |shot: &Harness<'_, (bool, Lineups, Bridge)>, at: usize| {
+        sketched(shot).get(at).map(|s| s.text.clone())
+    };
+    let first = label(&text, 5).unwrap();
+    assert!(first.contains(" now"), "{first}");
+    text.state_mut().1.pick_another("Flash");
+    text.run();
+    click(&mut text, words);
+    text.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    text.run();
+    assert_eq!(label(&text, 8).as_deref(), Some("Flash"));
+}
+
+#[test]
+fn undo_takes_back_a_drawing_and_not_the_words_typed_before_it() {
+    let mut text = screen("text");
+    let start = sketched(&text).len();
+    text.hover_at(egui::pos2(900.0, 225.0));
+    text.run();
+    text.drag_at(egui::pos2(900.0, 225.0));
+    text.drop_at(egui::pos2(900.0, 225.0));
+    text.run();
+    text.event(egui::Event::Text(" now".to_owned()));
+    text.run();
+    drag(
+        &mut text,
+        egui::pos2(200.0, 300.0),
+        egui::pos2(260.0, 340.0),
+    );
+    assert_eq!(sketched(&text).len(), start + 1);
+    let (command, z) = (egui::Modifiers::COMMAND, egui::Key::Z);
+    text.key_press_modifiers(command, z);
+    text.run();
+    let undone = sketched(&text);
+    assert_eq!(undone.len(), start);
+    assert!(undone.get(5).is_some_and(|s| s.text.contains(" now")));
+    text.key_press_modifiers(command | egui::Modifiers::SHIFT, z);
+    text.run();
+    assert_eq!(sketched(&text), undone, "a redo undid one more");
+}
+
+#[test]
+fn a_new_text_box_is_typed_into_and_undone_while_it_is_empty() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut text = screen("text");
+    let start = sketched(&text);
+    text.get_by_label("Text Box").click();
+    text.run();
+    let mut place = |y: f32| {
+        drag(&mut text, egui::pos2(150.0, y), egui::pos2(230.0, y + 40.0));
+    };
+    place(300.0);
+    place(650.0);
+    assert!(
+        text.ctx.text_edit_focused(),
+        "letters would act as shortcuts"
+    );
+    text.event(egui::Event::Text("Rotate".to_owned()));
+    text.run();
+    let boxes = sketched(&text);
+    let said: Vec<&str> = boxes
+        .iter()
+        .skip(start.len())
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(said, ["", "Rotate"]);
+
+    drag(
+        &mut text,
+        egui::pos2(150.0, 400.0),
+        egui::pos2(230.0, 440.0),
+    );
+    let (command, z) = (egui::Modifiers::COMMAND, egui::Key::Z);
+    text.key_press_modifiers(command, z);
+    text.run();
+    assert_eq!(sketched(&text), boxes, "Ctrl+Z went to the empty box");
+    text.key_press_modifiers(command, z);
+    text.run();
+    assert_ne!(sketched(&text), boxes, "only the first Ctrl+Z got through");
+}
+
+#[test]
+fn undo_after_a_slider_is_for_the_drawing() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut text = screen("text");
+    let words = egui::pos2(900.0, 225.0);
+    text.hover_at(words);
+    text.run();
+    text.drag_at(words);
+    text.drop_at(words);
+    text.run();
+    text.event(egui::Event::Text(" now".to_owned()));
+    text.run();
+    let typed = sketched(&text);
+    let slider = text.get_by_label("Opacity").rect();
+    drag(
+        &mut text,
+        slider.right_center() - vec2(12.0, 0.0),
+        slider.center(),
+    );
+    assert_ne!(sketched(&text), typed, "the slider wasn't dragged");
+    text.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    text.run();
+    assert_eq!(sketched(&text), typed);
+}
+
+#[test]
+fn the_number_beside_a_slider_is_edited_like_any_other() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let number = |shot: &Harness<'_, (bool, Lineups, Bridge)>| {
+        shot.get_all_by_role(egui::accesskit::Role::SpinButton)
+            .last()
+            .unwrap()
+            .rect()
+    };
+    let mut text = screen("text");
+    let start = sketched(&text);
+    let at = number(&text);
+    text.hover_at(at.center());
+    text.run();
+    text.drag_at(at.center());
+    text.drop_at(at.center());
+    text.run();
+    assert!(text.ctx.text_edit_focused(), "the number wasn't opened");
+    drag(
+        &mut text,
+        at.right_center() - vec2(4.0, 0.0),
+        at.left_center() - vec2(30.0, 0.0),
+    );
+    assert!(text.ctx.text_edit_focused(), "marking digits closed it");
+    assert_eq!(sketched(&text), start, "marking digits changed the number");
+
+    let mut empty = screen("text");
+    empty.get_by_label("Text Box").click();
+    empty.run();
+    drag(
+        &mut empty,
+        egui::pos2(150.0, 300.0),
+        egui::pos2(230.0, 340.0),
+    );
+    let placed = sketched(&empty);
+    assert_eq!(placed.len(), start.len() + 1);
+    let at = number(&empty).center();
+    empty.hover_at(at);
+    empty.run();
+    empty.drag_at(at);
+    empty.drop_at(at);
+    empty.run();
+    assert!(empty.ctx.text_edit_focused(), "the number wasn't opened");
+    empty.key_press(egui::Key::Delete);
+    empty.run();
+    assert_eq!(sketched(&empty), placed, "Delete went to the drawing");
+}
+
+#[test]
+fn a_slow_click_puts_a_label_down() {
+    let mut text = screen("text");
+    let before = sketched(&text);
+    let at = |x: f32, y: f32| egui::pos2(x, y);
+
+    text.hover_at(at(200.0, 300.0));
+    text.run();
+    text.drag_at(at(200.0, 300.0));
+    for _ in 0..60 {
+        text.step();
+    }
+    text.drop_at(at(200.0, 300.0));
+    text.run();
+    let after = sketched(&text);
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "a slow click put nothing down"
+    );
+    assert_eq!(after.last().map(|s| s.kind.as_str()), Some("text"));
+}
+
 #[test]
 fn the_sandbox_keeps_nothing() {
     let mut sandbox = screen("sandbox");
@@ -1210,7 +1496,7 @@ fn overlay_frame(board: Board, name: &str) -> egui_kittest::SnapshotResults {
             },
             false,
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     *shot.state_mut() = true;
@@ -1252,7 +1538,7 @@ fn greeting_frame() -> egui_kittest::SnapshotResults {
             },
             false,
         );
-    design::install_fonts(&greeting.ctx);
+    design::fonts::install_fonts(&greeting.ctx);
     greeting
         .ctx
         .set_style_of(egui::Theme::Dark, design::style());
@@ -1274,7 +1560,7 @@ fn help_shot() -> egui_kittest::SnapshotResults {
             },
             false,
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     *shot.state_mut() = true;
@@ -1313,7 +1599,7 @@ fn settings_shot() -> egui_kittest::SnapshotResults {
             },
             (false, Settings::default()),
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
@@ -1349,7 +1635,7 @@ fn a_setting_is_named_and_works_from_the_keyboard() {
             },
             (false, Settings::default()),
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
@@ -1391,7 +1677,7 @@ fn a_row_says_who_it_is() {
                 ..Scene::of(None)
             },
         );
-    design::install_fonts(&shot.ctx);
+    design::fonts::install_fonts(&shot.ctx);
     shot.run();
     shot.state_mut().ready = true;
     shot.run();

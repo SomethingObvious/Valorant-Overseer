@@ -35,10 +35,12 @@ impl Sort {
 }
 
 fn key_of(column: &str, player: &Player) -> Option<f64> {
+    // The backend sends 0 for an unranked tier and for a level nobody knows.
+    let ranked = |tier: Option<u32>| tier.filter(|t| *t >= 3);
     match column {
-        "rank" => player.rank_tier.map(f64::from),
-        "rr" => player.rr.map(|r| r as f64),
-        "peak" => player.peak_rank_tier.map(f64::from),
+        "rank" => ranked(player.rank_tier).map(f64::from),
+        "rr" => crate::board::rr(player).map(|r| r as f64),
+        "peak" => ranked(player.peak_rank_tier).map(f64::from),
         "k/d" if crate::board::few_games(player) => None,
         "k/d" => player.kd,
         "games" => player.kd.map(|_| player.form.len() as f64),
@@ -46,16 +48,19 @@ fn key_of(column: &str, player: &Player) -> Option<f64> {
         "win" => player.win_rate,
         "map" => player.map_win_rate.as_ref().and_then(|m| m.win_rate),
         "met" => Some(f64::from(player.met())),
-        "lvl" => player.level.map(f64::from),
-        "last 5" => Some(wins(player)),
+        "lvl" => player.level.filter(|l| *l > 0).map(f64::from),
+        "last 5" => (!player.form.is_empty()).then(|| wins(player)),
         _ => None,
     }
 }
+
+const LAST: usize = 5;
 
 fn wins(player: &Player) -> f64 {
     let won = player
         .form
         .iter()
+        .take(LAST)
         .filter(|r| matches!(r.chars().next(), Some('W' | 'w')))
         .count();
     won as f64
@@ -87,7 +92,7 @@ fn order(a: Option<f64>, b: Option<f64>, direction: Direction) -> std::cmp::Orde
 mod tests {
     use overseer_core::Player;
 
-    use super::{Direction, Sort, apply};
+    use super::{Direction, Sort, apply, key_of};
 
     fn player(name: &str, kd: Option<f64>, level: Option<u32>) -> Player {
         Player {
@@ -97,6 +102,31 @@ mod tests {
             level,
             ..Player::default()
         }
+    }
+
+    #[test]
+    fn what_the_row_draws_as_a_dash_is_missing() {
+        let blank = Player {
+            rank_tier: Some(0),
+            peak_rank_tier: Some(0),
+            rr: Some(0),
+            level: Some(0),
+            ..Player::default()
+        };
+        for column in ["rank", "rr", "peak", "lvl", "last 5"] {
+            assert_eq!(key_of(column, &blank), None, "{column}");
+        }
+        assert_eq!(key_of("met", &blank), Some(0.0), "never met is a real 0");
+    }
+
+    #[test]
+    fn last_5_counts_the_newest_five() {
+        let form = |results: &str| Player {
+            form: results.chars().map(String::from).collect(),
+            ..Player::default()
+        };
+        assert_eq!(key_of("last 5", &form("LLLLLWWWWW")), Some(0.0));
+        assert_eq!(key_of("last 5", &form("WLWLWLLL")), Some(3.0));
     }
 
     #[test]

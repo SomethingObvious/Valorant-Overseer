@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import Counter
 from typing import Any
 
 import overseerlog
-from common import data_path, read_json, write_atomic
+from common import data_path, opened, write_atomic
 from common.check import check
 from vconstants import map_name_from_path
 
@@ -30,11 +31,12 @@ def _load(raw: Any) -> dict[str, Any]:
     return {"version": 3, "accounts": {}}
 
 
+_STORE, _OURS = opened(_PATH, _load)
+
+
 def _save() -> None:
-    write_atomic(_PATH, _STORE, prefix=".rrhist-")
-
-
-_STORE = _load(read_json(_PATH, None))
+    if _OURS:
+        write_atomic(_PATH, _STORE, prefix=".rrhist-")
 
 
 def _quality(point: dict[str, Any]) -> int:
@@ -50,6 +52,7 @@ _KEPT = (
     "result",
     "delta",
     "tier",
+    "tierBefore",
     "rr",
     "actId",
     "agent",
@@ -164,23 +167,32 @@ def refresh(auth: Any) -> None:
 def _competitive_updates(auth: Any, puuid: str) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for start in (0, 20):
-        cu = auth.pd_get(
-            f"/mmr/v1/players/{puuid}/competitiveupdates"
-            f"?startIndex={start}&endIndex={start + 20}&queue=competitive",
-            urgent=True,
-        )
-        if not isinstance(cu, dict) or cu.get("errorCode"):
-            code = (
-                cu.get("errorCode", "MMR_REQUEST_FAILED")
-                if isinstance(cu, dict)
-                else "MMR_REQUEST_FAILED"
-            )
-            raise RuntimeError(code)
-        page = cu.get("Matches") or []
+        try:
+            page = _updates_page(auth, puuid, start)
+        except Exception as e:
+            if not matches:
+                raise
+            LOG.warning("the second page of rr updates failed, keeping the first: %r", e)
+            break
         matches.extend(page)
         if len(page) < 20:
             break
     return matches
+
+
+def _updates_page(auth: Any, puuid: str, start: int) -> list[dict[str, Any]]:
+    # In the background, since History has its games by now and would wait here
+    # for as long as Riot holds rank lookups.
+    cu = auth.pd_get(
+        f"/mmr/v1/players/{puuid}/competitiveupdates"
+        f"?startIndex={start}&endIndex={start + 20}&queue=competitive",
+        background=True,
+    )
+    page = cu.get("Matches") if isinstance(cu, dict) else None
+    if not isinstance(page, list):
+        msg = f"Riot's rating updates didn't come back: {str(cu)[:200]}"
+        raise TypeError(msg)
+    return page
 
 
 def outcomes(puuid: str) -> dict[str, dict[str, Any]]:
@@ -232,6 +244,7 @@ def main_agent() -> str | None:
 
 
 if __name__ == "__main__":
+    logging.disable()
     played = [{"agent": "Jett"}, {"agent": "Sova"}, {"agent": "Sova"}, {"agent": "Unknown"}, {}]
     check(_main(played) == "Sova")
     older = [{"agent": "Omen"}] * 30
@@ -245,4 +258,35 @@ if __name__ == "__main__":
     check(_merged(both, {"matchId": "n"}, "live") == both, "a point with no time was kept")
     back = _merged(both, {"matchId": "m", "ts": 5, "delta": 1}, "backfill")
     check(back[0]["delta"] == 20, "a backfill overwrote a live point")
+    placed = {"MatchID": "p", "MatchStartTime": 9000, "TierAfterUpdate": 14}
+    first = _point_from_update({**placed, "TierBeforeUpdate": 0}) or {}
+    check(_merged([], first, "backfill")[0]["tierBefore"] == 0, "the rank before was dropped")
+
+    class _Riot:
+        def __init__(self, *pages: Any) -> None:
+            self.pages = list(pages)
+
+        def pd_get(self, _path: str, *, background: bool) -> Any:
+            check(background, "History could wait out a hold on rank lookups")
+            return self.pages.pop(0)
+
+    whole = {"Matches": [placed] * 20}
+    check(len(_competitive_updates(_Riot(whole, {"status": 429}), "me")) == 20, "page one is kept")
+    check(_competitive_updates(_Riot({"Matches": []}), "me") == [], "no games is an answer")
+    for refused in ({"status": 429}, {"Matches": None}, None):
+        try:
+            _competitive_updates(_Riot(refused), "me")
+        except TypeError:
+            continue
+        raise AssertionError(refused)
+
+    from unittest import mock
+
+    with (
+        mock.patch("common.jsonstore.read_json", side_effect=PermissionError("held")),
+        mock.patch(f"{__name__}.write_atomic") as written,
+    ):
+        _STORE, _OURS = opened(_PATH, _load)
+        record({"puuid": "me", "matchId": "m", "ts": 5})
+    check(outcomes("me") == {} and not written.called, "a store in use was saved over")
     print("history self-check OK")

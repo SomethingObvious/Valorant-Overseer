@@ -1,6 +1,8 @@
 use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::{Board, Player};
-use overseer_ui::{Face, caps_text, colour, motion, shape, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, motion, shape, size, space};
 
 use super::rows::{self, Look, Metrics};
 use super::{GUTTER, ITEM, Scene, Side, Touched, heads, paint};
@@ -14,6 +16,13 @@ const CARD: Metrics = Metrics {
     stat: 13.0,
     pip: 8.0,
     tags_first: true,
+};
+
+/// Two teams of five fit the overlay's least height at this size.
+const WATCHED: Metrics = Metrics {
+    height: 43.0,
+    kd: 22.0,
+    ..CARD
 };
 
 const RANK: f32 = 128.0;
@@ -68,18 +77,18 @@ pub(crate) fn overlay(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2])
     let top = ui.cursor().top();
     ui.add_space(GUTTER);
     strip(ui, scene.board, scene.lost);
-    let enemies = scene
-        .board
-        .players
-        .iter()
-        .any(|p| super::side_of(scene.board, p) == Side::Enemy);
+    // An observer has no side of their own to leave out.
+    let enemies = !super::observing(scene.board)
+        && order.iter().any(|(side, team)| {
+            *side == Side::Enemy && scene.board.players.iter().any(|p| super::on(p, team))
+        });
     for (side, team) in order {
         let players = super::roster(scene.board, team, scene.sort);
         if players.is_empty() || (enemies && *side != Side::Enemy) {
             continue;
         }
         ui.add_space(BETWEEN);
-        let _worth = heads::team(ui, scene.board, *side, team);
+        let _worth = heads::team(ui, scene.board, *side, team, scene.place);
         let mut placed = Vec::with_capacity(players.len());
         for player in &players {
             let look = look(scene, player, *side);
@@ -110,7 +119,11 @@ fn look<'a>(scene: &Scene<'a>, player: &'a Player, side: Side) -> Look<'a> {
     let id = player.puuid.as_deref();
     Look {
         side,
-        metrics: CARD,
+        metrics: if super::observing(scene.board) {
+            WATCHED
+        } else {
+            CARD
+        },
         selected: false,
         noted: id.is_some_and(|id| scene.notes.has(id)),
         tag: id.and_then(|id| scene.notes.tag(id)),
@@ -121,7 +134,7 @@ fn look<'a>(scene: &Scene<'a>, player: &'a Player, side: Side) -> Look<'a> {
             motion::eased(scene.since / super::COUNT)
         },
         still: scene.still,
-        nothing: rows::nothing_yet(scene.board),
+        board: scene.board,
     }
 }
 
@@ -183,35 +196,39 @@ fn strip(ui: &mut Ui, board: &Board, lost: bool) {
         } else {
             colour::ENEMY
         };
-        right = pair(
-            painter,
-            (right, y),
-            "To Win",
-            &format!("{chance:.0}%"),
-            tint,
-        );
+        let chance = format!("{chance:.0}%");
+        let needs = space::XL.mul_add(2.0, pair_width(painter, "To Win", &chance))
+            + overseer_ui::text::caps_width(painter, NOT_LIVE, paint::label());
+        let stale = lost || board.held_since.is_some();
+        if !stale || x + needs <= right {
+            right = pair(painter, (right, y), "To Win", &chance, tint);
+        }
     }
     hint(painter, (board, lost), (x, right), y);
 }
 
+/// What an old board says when there's no room to say why it's old.
+const NOT_LIVE: &str = "Not Live";
+
 fn hint(painter: &egui::Painter, (board, lost): (&Board, bool), (x, right): (f32, f32), y: f32) {
-    let (hint, tint) = if lost {
-        ("Reconnecting to Overseer".to_owned(), colour::WARN)
+    let hides = format!("{} Hides This", crate::hotkey::label());
+    let (hints, tint) = if lost {
+        (["Reconnecting to Overseer", NOT_LIVE], colour::WARN)
     } else if board.held_since.is_some() {
-        ("Can't Reach VALORANT Right Now".to_owned(), colour::WARN)
+        (["Can't Reach VALORANT Right Now", NOT_LIVE], colour::WARN)
     } else {
-        (
-            format!("{} Hides This", crate::hotkey::label()),
-            colour::TEXT_FAINT,
-        )
+        ([hides.as_str(), ""], colour::TEXT_FAINT)
     };
-    let wide = overseer_ui::caps_width(painter, &hint, paint::label());
-    if x + space::XL + wide + space::XL <= right {
+    let fits = hints.into_iter().find(|hint| {
+        let wide = overseer_ui::text::caps_width(painter, hint, paint::label());
+        x + space::XL + wide + space::XL <= right
+    });
+    if let Some(hint) = fits {
         let _hint = caps_text(
             painter,
             pos2(x + space::XL, y + 1.0),
             Align2::LEFT_CENTER,
-            &hint,
+            hint,
             paint::label(),
             tint,
         );
@@ -230,8 +247,7 @@ fn row(ui: &mut Ui, player: &Player, look: &Look<'_>) -> Rect {
         return rect;
     }
     let painter = ui.painter_at(rect.expand2(vec2(space::XL, space::MD)));
-    let enemy = look.side == Side::Enemy;
-    let flagged = player.smurf && enemy;
+    let flagged = player.smurf && super::rival(look.board, look.side);
     let fill = if flagged {
         shape::blend(colour::BG_RAISED, colour::WARN, 0.07)
     } else {
@@ -254,8 +270,15 @@ fn row(ui: &mut Ui, player: &Player, look: &Look<'_>) -> Rect {
     if look.noted {
         paint::dog_ear(&painter, rect);
     }
-    if rows::known(player)
-        && let Some(spot) = card(&inside, player, rect, zones, look)
+    if !rows::known(player) && player.met() == 0 {
+        inside.text(
+            pos2(zones.rank, rect.center().y),
+            Align2::LEFT_CENTER,
+            rows::unknown_because(player, look),
+            Face::Body.at(size::LABEL + 1.0),
+            colour::TEXT_FAINT,
+        );
+    } else if let Some(spot) = card(&inside, player, rect, zones, look)
         && let Some(note) = player.history_note.as_deref()
     {
         hovers.push((spot, rows::Hover::Games(note)));
@@ -365,11 +388,16 @@ fn rank(
         );
     }
     let x = left + m.emblem + space::MD;
-    let name = player
-        .rank
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .unwrap_or("Unranked");
+    let Some(name) = player.rank.as_deref().filter(|n| !n.is_empty()) else {
+        painter.text(
+            pos2(x, centre),
+            Align2::LEFT_CENTER,
+            "-",
+            Face::Display.at(m.tier),
+            colour::TEXT_FAINT,
+        );
+        return;
+    };
     let _tier = caps_text(
         painter,
         pos2(x, upper),
@@ -383,7 +411,7 @@ fn rank(
         },
     );
     let under = rows::peak_line(player, tier).map_or_else(
-        || player.rr.map(|rr| (format!("{rr} RR"), colour::TEXT_FAINT)),
+        || rows::rr(player).map(|rr| (format!("{rr} RR"), colour::TEXT_FAINT)),
         |peak| Some((peak, colour::TEXT_DIM)),
     );
     if let Some((text, tint)) = under {
@@ -396,6 +424,12 @@ fn rank(
             tint,
         );
     }
+}
+
+fn pair_width(painter: &egui::Painter, name: &str, value: &str) -> f32 {
+    overseer_ui::text::caps_width(painter, value, Face::Display.at(size::BODY))
+        + space::SM
+        + overseer_ui::text::caps_width(painter, name, paint::label())
 }
 
 fn pair(
@@ -422,4 +456,51 @@ fn pair(
         colour::TEXT_FAINT,
     );
     named.left()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::board::{Place, Scene, Side, draw, rival};
+    use overseer_core::{Board, Player};
+
+    #[test]
+    fn an_observer_sees_ten_cards_in_the_least_height() {
+        let players = (0..10).map(|n| Player {
+            team: Some(if n < 5 { "Red" } else { "Blue" }.to_owned()),
+            ..Player::default()
+        });
+        let board = Board {
+            self_team: Some("Neutral".to_owned()),
+            players: players.collect(),
+            ..Board::default()
+        };
+        assert!(rival(&board, Side::Ally), "either side is worth a look");
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        let mut drew = 0.0;
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if frame == 0 {
+                    ui.ctx()
+                        .set_style_of(egui::Theme::Dark, overseer_ui::style());
+                    return;
+                }
+                let scene = Scene {
+                    board: &board,
+                    sort: &crate::sort::Sort::default(),
+                    selected: None,
+                    notes: &crate::notes::Notes::default(),
+                    hidden: &[],
+                    enemies_first: true,
+                    place: Place::Overlay,
+                    still: true,
+                    since: 10.0,
+                    lost: false,
+                };
+                drew = draw(ui, &scene).drew;
+            });
+            output.textures_delta.clear();
+        }
+        assert!(drew > 600.0 && drew <= crate::overlay::CEILING, "{drew}");
+    }
 }

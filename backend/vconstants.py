@@ -158,16 +158,6 @@ def map_name_from_path(map_id: str) -> str:
     return valapi.map_by_url(map_id) or leaf or "Unknown"
 
 
-PARTY_OURS = ["#C58BFF", "#F28DD5"]
-PARTY_THEIRS = ["#5CE1E6", "#7AA2FF"]
-
-
-def party_color(index: int, *, ours: bool) -> str:
-    """Return a party's colour, from our palette or theirs."""
-    palette = PARTY_OURS if ours else PARTY_THEIRS
-    return palette[index % len(palette)]
-
-
 STATES = {
     "MENUS": "In Lobby",
     "PREGAME": "Agent Select",

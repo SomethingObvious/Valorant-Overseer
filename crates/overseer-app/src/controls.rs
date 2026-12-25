@@ -1,8 +1,10 @@
 //! Buttons, chips and text boxes in the board's slant, for the screens that
 //! take input. egui's own look like a web form next to everything else.
 
-use egui::{Align2, Rect, Response, RichText, Sense, Ui, pos2, vec2};
-use overseer_ui::{Face, caps_text, caps_width, colour, size, space};
+use egui::{Align2, Key, Rect, Response, RichText, Sense, Ui, pos2, vec2};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_text, caps_width};
+use overseer_ui::{colour, motion, size, space};
 
 use crate::board::paint;
 
@@ -14,6 +16,69 @@ pub(crate) enum Tone {
 }
 
 const HEIGHT: f32 = 24.0;
+
+/// A button waiting for its second press, and how many frames have shown it, up to two.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Armed {
+    since: f64,
+    shown: u8,
+}
+
+/// Whether a button waits for its second press. Asked once a frame, before it's drawn.
+// The time counts from the second frame, when the first is on screen, since a
+// frame drawn in software can take longer than a double click.
+pub(crate) fn is_armed(ctx: &egui::Context, armed: &mut Option<Armed>) -> bool {
+    let now = ctx.input(|i| i.time);
+    if let Some(waiting) = armed.as_mut().filter(|a| a.shown < 2) {
+        waiting.shown = waiting.shown.saturating_add(1);
+        waiting.since = now;
+        ctx.request_repaint();
+    }
+    *armed = armed.filter(|a| motion::still_up(ctx, a.since, crate::lineups::ARMED));
+    armed.is_some()
+}
+
+/// True for the second press of a button that asks twice.
+// It counts from half a second after the first, so a double click isn't both.
+pub(crate) fn pressed_twice(ctx: &egui::Context, armed: &mut Option<Armed>) -> bool {
+    if held(ctx) {
+        return false;
+    }
+    let since = ctx.input(|i| i.time);
+    match armed {
+        Some(waiting) if since - waiting.since < 0.5 => false,
+        Some(_) => {
+            *armed = None;
+            true
+        }
+        None => {
+            *armed = Some(Armed { since, shown: 0 });
+            ctx.request_repaint();
+            false
+        }
+    }
+}
+
+// egui takes each repeat of a held Enter or Space for a press.
+pub(crate) fn held(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let pressed = |again: bool| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key, pressed: true, repeat, .. }
+                    if *repeat == again && matches!(key, Key::Enter | Key::Space))
+            })
+        };
+        pressed(true) && !pressed(false)
+    })
+}
+
+/// Whether `key` went down in this frame. egui counts each repeat of a held
+/// key as a press, which would flip whatever it turns on and off.
+pub(crate) fn tapped(i: &egui::InputState, key: Key) -> bool {
+    i.events.iter().any(|event| {
+        matches!(event, egui::Event::Key { key: hit, pressed: true, repeat: false, .. } if *hit == key)
+    })
+}
 
 pub(crate) fn width(ui: &Ui, text: &str) -> f32 {
     space::XL.mul_add(2.0, caps_width(ui.painter(), text, paint::label()))
@@ -119,7 +184,7 @@ pub(crate) fn select(ui: &mut Ui, text: &str, wide: f32) -> Response {
         painter.with_clip_rect(room).text(
             room.left_center(),
             Align2::LEFT_CENTER,
-            text,
+            overseer_ui::bidi::in_order(text),
             Face::Body.at(size::BODY),
             ink,
         );
@@ -159,7 +224,7 @@ pub(crate) fn menu_row(ui: &mut Ui, text: &str, on: bool, wide: f32) -> Response
     painter.text(
         rect.left_center() + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
-        text,
+        overseer_ui::bidi::in_order(text),
         Face::Body.at(size::BODY),
         ink,
     );
@@ -296,27 +361,18 @@ pub(crate) fn heading(ui: &mut Ui, text: &str) {
 }
 
 pub(crate) fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    field_named(ui, text, hint, width, None)
-}
-
-pub(crate) fn field_named(
-    ui: &mut Ui,
-    text: &mut String,
-    hint: &str,
-    width: f32,
-    id: Option<egui::Id>,
-) -> Response {
+    // An id counted from the widgets before it changes when one of them comes
+    // or goes, and the box loses the keyboard in the middle of a word.
+    let id = ui.make_persistent_id(("field", hint));
     let (rect, _response) = ui.allocate_exact_size(vec2(width, HEIGHT + 2.0), Sense::hover());
     ui.painter()
         .add(paint::slant(rect, false, true, colour::BG_INSET));
-    let mut edit = egui::TextEdit::singleline(text)
+    let edit = egui::TextEdit::singleline(text)
+        .id(id)
         .frame(egui::Frame::NONE)
         .vertical_align(egui::Align::Center)
         .font(Face::Body.at(size::BODY))
         .hint_text(hint_text(hint));
-    if let Some(id) = id {
-        edit = edit.id(id);
-    }
     let response = ui.put(rect.shrink2(vec2(space::MD, 2.0)), edit);
     underline(ui, rect, &response);
     response
@@ -328,18 +384,21 @@ pub(crate) fn notes(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
 }
 
 pub(crate) fn notes_named(ui: &mut Ui, text: &mut String, hint: &str, id: egui::Id) -> Response {
-    let (rect, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT * 3.0), Sense::hover());
-    ui.painter()
-        .add(paint::slant(rect, false, true, colour::BG_INSET));
-    let response = ui.put(
-        rect.shrink2(vec2(space::MD, space::SM)),
+    let plate = ui.painter().add(egui::Shape::Noop);
+    let margin = egui::Margin::symmetric(space::MD as i8, space::SM as i8);
+    let response = ui.add(
         egui::TextEdit::multiline(text)
             .id(id)
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::NONE.inner_margin(margin))
+            .desired_width(f32::INFINITY)
+            .desired_rows(1)
+            .min_size(vec2(0.0, HEIGHT * 3.0))
             .font(Face::Body.at(size::BODY))
             .hint_text(hint_text(hint)),
     );
+    let rect = response.rect;
+    ui.painter()
+        .set(plate, paint::slant(rect, false, true, colour::BG_INSET));
     underline(ui, rect, &response);
     response
 }
@@ -361,4 +420,82 @@ fn hint_text(hint: &str) -> RichText {
     RichText::new(hint)
         .color(colour::HINT)
         .font(Face::Body.at(size::BODY))
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    use super::{Armed, is_armed, pressed_twice};
+
+    /// A frame at `time` with the button in it, pressed or not.
+    fn frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<Event>,
+        press: bool,
+        armed: &mut Option<Armed>,
+    ) -> bool {
+        let mut done = false;
+        let input = RawInput {
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        let mut drawn = ctx.run_ui(input, |ui| {
+            let _asking = is_armed(ui.ctx(), armed);
+            done = press && pressed_twice(ui.ctx(), armed);
+        });
+        drawn.textures_delta.clear();
+        done
+    }
+
+    #[test]
+    fn a_double_click_is_one_press() {
+        let ctx = egui::Context::default();
+        let mut armed = None;
+        let mut at = |time: f64, press: bool| frame(&ctx, time, Vec::new(), press, &mut armed);
+        assert!(!at(10.0, true));
+        assert!(!at(10.1, false));
+        assert!(!at(10.2, true), "still the same press");
+        assert!(at(11.0, true));
+        assert!(!at(11.1, true), "the next one starts over");
+        assert!(!at(11.2, false) && !at(11.3, false));
+        assert!(!at(17.0, true), "too late, so it asks again");
+        assert!(!at(17.1, false) && !at(17.2, false));
+        assert!(at(18.0, true));
+    }
+
+    #[test]
+    fn a_double_click_over_slow_frames_is_one_press() {
+        let ctx = egui::Context::default();
+        let mut armed = None;
+        assert!(!frame(&ctx, 10.0, Vec::new(), true, &mut armed));
+        assert!(!frame(&ctx, 10.7, Vec::new(), true, &mut armed));
+        assert!(!frame(&ctx, 11.4, Vec::new(), true, &mut armed));
+        assert!(frame(&ctx, 12.1, Vec::new(), true, &mut armed));
+    }
+
+    #[test]
+    fn a_held_key_is_one_press() {
+        let ctx = egui::Context::default();
+        let mut armed = None;
+        let key = |pressed: bool| {
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        for tick in 0..30 {
+            let time = f64::from(tick).mul_add(0.1, 10.0);
+            assert!(!frame(&ctx, time, key(true), true, &mut armed), "{time}");
+        }
+        assert!(!frame(&ctx, 13.1, key(false), false, &mut armed));
+        assert!(frame(&ctx, 13.2, key(true), true, &mut armed));
+        assert!(!frame(&ctx, 13.3, key(true), true, &mut armed));
+        assert_eq!(armed, None, "the end of a press doesn't ask again");
+    }
 }

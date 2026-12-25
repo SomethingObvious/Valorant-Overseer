@@ -7,7 +7,9 @@
 use egui::epaint::Vertex;
 use egui::{Align2, Color32, Mesh, Rect, Sense, Shape, Ui, pos2, vec2};
 use overseer_core::Board;
-use overseer_ui::{Face, art, caps_text, chrome, colour, motion, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_text, caps_width};
+use overseer_ui::{art, chrome, colour, motion, space};
 
 use crate::board::paint;
 
@@ -59,10 +61,12 @@ pub(crate) fn draw(ui: &mut Ui, head: &Masthead<'_>) -> (Option<Chrome>, bool) {
             open: head.open,
         },
     );
+    let start = pos2(rect.left() + space::XL + space::SM, middle);
+    let (named, base) = title(&painter, head.board, start);
     let right = light(
         &painter,
         rect.with_max_x(buttons_at),
-        &head.light,
+        (named, &head.light),
         head.still,
     );
     let spoken = ui
@@ -73,27 +77,26 @@ pub(crate) fn draw(ui: &mut Ui, head: &Masthead<'_>) -> (Option<Chrome>, bool) {
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     spoken.widget_info(|| {
-        let said = match (head.light.word, head.light.why.as_str()) {
-            ("", _) => "Connected".to_owned(),
-            (word, "") => word.to_owned(),
-            (word, why) => format!("{word}. {why}"),
-        };
+        let said = light_said(head.light.word, &head.light.why);
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, said)
     });
     let refresh = spoken.clicked();
     if !head.light.why.is_empty() {
         let _why = spoken.on_hover_text(&head.light.why);
     }
-    let right = reading(ui, &painter, rect, right, head);
-    let left = title(
-        &painter,
-        head.board,
-        rect.left() + space::XL + space::SM,
-        middle,
-        right,
-    );
+    let right = reading(ui, &painter, rect, (named, right), head);
+    let left = plates(&painter, head.board, (named + space::LG, base), right);
     score(&painter, head, rect.center().x, middle, (left, right));
     (clicked.or(pressed), refresh)
+}
+
+fn light_said(word: &str, why: &str) -> String {
+    match (word, why) {
+        ("", "") => "Connected".to_owned(),
+        ("", why) => why.to_owned(),
+        (word, "") => word.to_owned(),
+        (word, why) => format!("{word}. {why}"),
+    }
 }
 
 pub(crate) fn backdrop(painter: &egui::Painter, rect: Rect, map: Option<&str>) {
@@ -134,13 +137,18 @@ pub(crate) fn backdrop(painter: &egui::Painter, rect: Rect, map: Option<&str>) {
     painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::VOID));
 }
 
-fn title(painter: &egui::Painter, board: &Board, start: f32, middle: f32, limit: f32) -> f32 {
+/// The map's name, or Overseer's. Returns where it ends and the bottom of its capitals.
+fn title(painter: &egui::Painter, board: &Board, at: egui::Pos2) -> (f32, f32) {
+    let (mut start, middle) = (at.x, at.y);
     let name = board.map.as_deref().unwrap_or("Overseer");
     let font = Face::Heavy.at(28.0);
-    let galley = painter.layout_job(overseer_ui::caps(name, font.clone(), colour::TEXT_STRONG));
+    let galley = painter.layout_job(overseer_ui::text::caps(
+        name,
+        font.clone(),
+        colour::TEXT_STRONG,
+    ));
     let caps = galley.mesh_bounds;
     let top = middle - galley.size().y / 2.0;
-    let mut start = start;
     if board.map.is_none()
         && let Some(mark) = art::mark(painter.ctx())
     {
@@ -165,7 +173,11 @@ fn title(painter: &egui::Painter, board: &Board, start: f32, middle: f32, limit:
         font,
         colour::TEXT_STRONG,
     );
-    let mut x = drawn.right() + space::LG;
+    (drawn.right(), top + caps.max.y)
+}
+
+fn plates(painter: &egui::Painter, board: &Board, (start, base): (f32, f32), limit: f32) -> f32 {
+    let mut x = start;
     let state = board
         .state_label
         .as_deref()
@@ -181,6 +193,8 @@ fn title(painter: &egui::Painter, board: &Board, start: f32, middle: f32, limit:
             board
                 .mode
                 .as_deref()
+                // With the game closed, the lobby it names isn't one you're in.
+                .filter(|_| board.waiting.is_none())
                 .filter(|mode| !state.to_lowercase().contains(&mode.to_lowercase())),
             colour::TEXT,
             false,
@@ -196,7 +210,7 @@ fn title(painter: &egui::Painter, board: &Board, start: f32, middle: f32, limit:
         if x + width > limit {
             break;
         }
-        x = plate(painter, x, top + caps.max.y, text, tint, solid).right() + space::SM;
+        x = plate(painter, x, base, text, tint, solid).right() + space::SM;
     }
     x
 }
@@ -229,7 +243,7 @@ pub(crate) fn plate(
 }
 
 fn plate_width(painter: &egui::Painter, text: &str) -> f32 {
-    space::XL.mul_add(2.0, overseer_ui::caps_width(painter, text, paint::label()))
+    space::XL.mul_add(2.0, caps_width(painter, text, paint::label()))
 }
 
 /// The score in the middle, or the lock count during agent select, if there
@@ -336,42 +350,7 @@ fn flare(painter: &egui::Painter, digit: Rect, value: u32, tint: Color32, still:
 
 const RING: f32 = 6.0;
 
-fn reading(ui: &Ui, painter: &egui::Painter, rect: Rect, right: f32, head: &Masthead<'_>) -> f32 {
-    let Some(reading) = head.board.reading.as_ref() else {
-        return right;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let left = (reading.done_at - now).max(0.0);
-    ui.ctx()
-        .request_repaint_after(motion::turn_over(tick(left, head.still)));
-    let middle = rect.center().y;
-    let when = countdown(left, head.still);
-    let games = reading.games.unwrap_or(20);
-    let time = caps_text(
-        painter,
-        pos2(right, middle),
-        Align2::RIGHT_CENTER,
-        &when,
-        paint::label(),
-        colour::TEXT,
-    );
-    let what = caps_text(
-        painter,
-        pos2(time.left() - space::SM, middle),
-        Align2::RIGHT_CENTER,
-        &format!("{games} Games"),
-        paint::label(),
-        colour::TEXT_DIM,
-    );
-    let centre = pos2(what.left() - space::MD - RING, middle);
-    let id = ui.id().with("reading");
-    let shown = if head.still {
-        reading.progress
-    } else {
-        ui.ctx().animate_value_with_time(id, reading.progress, 0.4)
-    };
+fn ring(painter: &egui::Painter, centre: egui::Pos2, shown: f32) {
     painter.circle_stroke(centre, RING, (2.0, colour::EDGE));
     // Clockwise from the top, as a clock fills.
     let sweep = shown.clamp(0.0, 1.0) * std::f32::consts::TAU;
@@ -385,6 +364,57 @@ fn reading(ui: &Ui, painter: &egui::Painter, rect: Rect, right: f32, head: &Mast
         points,
         egui::Stroke::new(2.0, colour::TEXT_STRONG),
     ));
+}
+
+/// Leaves itself out where it would run into the title, which ends at `named`.
+fn reading(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    (named, right): (f32, f32),
+    head: &Masthead<'_>,
+) -> f32 {
+    let Some(reading) = head.board.reading.as_ref() else {
+        return right;
+    };
+    let now = crate::update::since_epoch().as_secs_f64();
+    let left = (reading.done_at - now).max(0.0);
+    ui.ctx()
+        .request_repaint_after(motion::turn_over(tick(left, head.still)));
+    let middle = rect.center().y;
+    let when = countdown(left, head.still);
+    let games = reading.games.unwrap_or(20);
+    let count = format!("{games} Games");
+    let words = caps_width(painter, &when, paint::label())
+        + space::SM
+        + caps_width(painter, &count, paint::label());
+    let centre = pos2(right - words - space::MD - RING, middle);
+    if centre.x - RING - space::SM < named {
+        return right;
+    }
+    let time = caps_text(
+        painter,
+        pos2(right, middle),
+        Align2::RIGHT_CENTER,
+        &when,
+        paint::label(),
+        colour::TEXT,
+    );
+    let _what = caps_text(
+        painter,
+        pos2(time.left() - space::SM, middle),
+        Align2::RIGHT_CENTER,
+        &count,
+        paint::label(),
+        colour::TEXT_DIM,
+    );
+    let id = ui.id().with("reading");
+    let shown = if head.still {
+        reading.progress
+    } else {
+        ui.ctx().animate_value_with_time(id, reading.progress, 0.4)
+    };
+    ring(painter, centre, shown);
     let area = Rect::from_min_max(
         pos2(centre.x - RING - space::SM, middle - 12.0),
         pos2(right, middle + 12.0),
@@ -438,10 +468,14 @@ fn countdown(left: f64, minutes: bool) -> String {
     }
 }
 
-fn light(painter: &egui::Painter, rect: Rect, light: &Light, still: bool) -> f32 {
+/// Leaves its word out where that would run into the title, as its hover says it too.
+fn light(painter: &egui::Painter, rect: Rect, (named, light): (f32, &Light), still: bool) -> f32 {
     let Light {
         radius, tint, word, ..
     } = light;
+    let wide = caps_width(painter, word, paint::label()) + space::MD + radius + space::LG;
+    let fits = named + wide <= rect.right() - space::XL;
+    let word = if fits { *word } else { "" };
     let drawn = caps_text(
         painter,
         pos2(rect.right() - space::XL, rect.center().y),
@@ -456,4 +490,76 @@ fn light(painter: &egui::Painter, rect: Rect, light: &Light, still: bool) -> f32
     }
     painter.circle_filled(dot, *radius, *tint);
     dot.x - radius - space::LG
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Color32, Rect, pos2, vec2};
+    use overseer_core::Board;
+
+    use super::{Light, Masthead, light_said, reading};
+
+    #[test]
+    fn a_light_with_no_word_says_why() {
+        assert_eq!(light_said("", ""), "Connected");
+        assert_eq!(
+            light_said("", "VALORANT isn't running."),
+            "VALORANT isn't running."
+        );
+        assert_eq!(light_said("Offline", "No answer."), "Offline. No answer.");
+    }
+
+    #[test]
+    fn the_light_drops_its_word_before_it_meets_the_title() {
+        let light = Light {
+            radius: 4.0,
+            tint: Color32::WHITE,
+            word: "Reconnecting",
+            why: String::new(),
+        };
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, super::HEIGHT));
+            let left = |named: f32| super::light(ui.painter(), rect, (named, &light), true);
+            let with_word = left(0.0);
+            assert!(left(with_word) < with_word + 1.0, "it just fits");
+            assert!(
+                left(with_word + 1.0) > with_word + 1.0,
+                "only the dot is left"
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_countdown_gives_way_to_the_title() {
+        let board = Board {
+            reading: Some(overseer_core::Reading::default()),
+            ..Board::default()
+        };
+        let head = Masthead {
+            board: &board,
+            light: Light {
+                radius: 4.0,
+                tint: Color32::WHITE,
+                word: "",
+                why: String::new(),
+            },
+            still: true,
+            maximized: false,
+            open: None,
+            edge: false,
+        };
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, super::HEIGHT));
+            let painter = ui.painter().clone();
+            let ends = |named: f32| reading(ui, &painter, rect, (named, 300.0), &head);
+            assert!(ends(100.0) < 300.0);
+            assert!((ends(250.0) - 300.0).abs() < f32::EPSILON, "nothing drawn");
+        });
+        output.textures_delta.clear();
+    }
 }

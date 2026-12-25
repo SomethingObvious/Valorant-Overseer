@@ -4,29 +4,73 @@
 //! and the lineup the window sends back to be saved. Points are on the
 //! minimap, from 0 at its top left to 1 at its bottom right.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::board::number;
+
+/// Reads a list one entry at a time and leaves out the ones that don't read,
+/// so one file edited by hand can't take the rest of the screen with it.
+fn each<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+fn each_map<'de, D: Deserializer<'de>>(d: D) -> Result<HashMap<String, Vec<Drawing>>, D::Error> {
+    Ok(HashMap::<String, serde_json::Value>::deserialize(d)?
+        .into_iter()
+        .filter_map(|(map, shapes)| Some((map, each(shapes).ok()?)))
+        .collect())
+}
 
 /// Everything the screen draws from.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Atlas {
     /// Every map with bomb sites, by name.
+    #[serde(deserialize_with = "each")]
     pub maps: Vec<Plan>,
     /// Every agent and the abilities a lineup can be for.
+    #[serde(deserialize_with = "each")]
     pub agents: Vec<Kit>,
     /// Every saved lineup, on every map.
+    #[serde(deserialize_with = "each")]
     pub lineups: Vec<Lineup>,
     /// The shapes drawn on each map, by map name.
+    #[serde(deserialize_with = "each_map")]
     pub drawings: HashMap<String, Vec<Drawing>>,
+    /// The maps whose drawing has a shape that didn't read, by name.
+    #[serde(skip)]
+    pub unread: BTreeSet<String>,
     /// Which of the programs a clip needs are installed.
     pub tools: Tools,
     /// The agent you play most, from your recorded matches, for when no
     /// lobby is on the board to say.
     pub main: Option<String>,
+}
+
+impl Atlas {
+    /// Reads what the backend sent, and notes the drawings with a shape left out.
+    ///
+    /// # Errors
+    ///
+    /// When it isn't an atlas at all.
+    pub fn read(sent: &serde_json::Value) -> serde_json::Result<Self> {
+        let mut atlas = Self::deserialize(sent)?;
+        let drawings = sent.get("drawings").and_then(serde_json::Value::as_object);
+        for (map, shapes) in drawings.into_iter().flatten() {
+            let read = atlas.drawings.get(map).map_or(0, Vec::len);
+            if shapes.as_array().is_none_or(|all| all.len() != read) {
+                atlas.unread.insert(map.clone());
+            }
+        }
+        Ok(atlas)
+    }
 }
 
 /// One map as the screen draws it.
@@ -138,6 +182,13 @@ pub struct Clip {
     pub volume: Option<u32>,
     /// The cut clip on disk.
     pub file: Option<String>,
+    /// Where the clip on disk starts in its source, when the last cut failed
+    /// and it is still the one from before.
+    #[serde(skip_serializing)]
+    pub cut_from: Option<f64>,
+    /// Where the clip on disk ends in its source, when that isn't `to`.
+    #[serde(skip_serializing)]
+    pub cut_to: Option<f64>,
     /// Why the clip couldn't be cut, when it couldn't.
     #[serde(skip_serializing)]
     pub failed: Option<String>,
@@ -199,6 +250,31 @@ pub struct Tools {
 #[cfg(test)]
 mod tests {
     use super::{Atlas, Lineup};
+
+    #[test]
+    fn a_bad_entry_leaves_the_rest() {
+        let atlas: Atlas = serde_json::from_str(
+            r#"{"lineups":[{"id":"a","title":null},{"id":"b","title":"B"},7],
+                "drawings":{"Ascent":[{"kind":"rect"},{"kind":3}],"Bind":null,"Haven":5}}"#,
+        )
+        .unwrap();
+        let ids: Vec<_> = atlas.lineups.iter().map(|l| l.id.as_deref()).collect();
+        assert_eq!(ids, [Some("b")]);
+        assert_eq!(atlas.drawings.get("Ascent").map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_drawing_with_a_shape_left_out_is_noted() {
+        let atlas = Atlas::read(&serde_json::json!({ "drawings": {
+            "Ascent": [{ "kind": "rect" }, { "kind": "rect", "opacity": null }],
+            "Bind": [{ "kind": "rect" }],
+            "Haven": 5,
+            "Split": [],
+        }}))
+        .unwrap();
+        let unread: Vec<_> = atlas.unread.iter().map(String::as_str).collect();
+        assert_eq!(unread, ["Ascent", "Haven"]);
+    }
 
     #[test]
     fn an_atlas_reads_and_a_lineup_goes_back() {

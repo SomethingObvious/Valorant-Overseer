@@ -8,7 +8,7 @@ mod rows;
 pub(crate) mod tip;
 
 pub(crate) use grid::COLUMNS;
-pub(crate) use rows::{few_games, fit, shown_name};
+pub(crate) use rows::{agent_beside, few_games, fit, rr, shown_name};
 
 use egui::{Margin, Rect, ScrollArea, Ui, pos2};
 use overseer_core::Board;
@@ -71,6 +71,8 @@ pub(crate) struct Touched {
     pub(crate) heading: Option<&'static str>,
     pub(crate) worth: Option<String>,
     pub(crate) waiting: Option<Asked>,
+    /// The order the rows are in, from [`grid::Grid::sorted`].
+    pub(crate) sorted: Sort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +82,7 @@ pub(crate) enum Asked {
 }
 
 pub(crate) fn teams(board: &Board, enemies_first: bool) -> [(Side, &str); 2] {
-    let ours = board.self_team.as_deref().unwrap_or("Blue");
+    let ours = our_team(board).unwrap_or("Blue");
     let theirs = if free_for_all(board) {
         EVERYONE
     } else if ours == "Blue" {
@@ -97,16 +99,41 @@ pub(crate) fn teams(board: &Board, enemies_first: bool) -> [(Side, &str); 2] {
 
 pub(crate) const EVERYONE: &str = "*";
 
-/// Whether this lobby has more than two teams. That means a deathmatch,
-/// where Riot puts every player on a team of their own.
+/// Whether this is a deathmatch, where nobody is on Blue or Red.
+// The number of teams can't say, as a custom game's observers are a third one
+// and a 1v1 deathmatch has two.
 fn free_for_all(board: &Board) -> bool {
-    let mut seen: Vec<&str> = Vec::new();
-    for team in board.players.iter().filter_map(|p| p.team.as_deref()) {
-        if !seen.contains(&team) {
-            seen.push(team);
-        }
+    let mut teams = board
+        .players
+        .iter()
+        .map(|p| p.team.as_deref())
+        .chain([board.self_team.as_deref()])
+        .flatten()
+        .peekable();
+    teams.peek().is_some() && !teams.any(is_side)
+}
+
+pub(crate) fn is_side(team: &str) -> bool {
+    matches!(team, "Blue" | "Red")
+}
+
+/// Whether you're watching a custom game instead of playing in it.
+pub(crate) fn observing(board: &Board) -> bool {
+    board.self_team.as_deref().is_some_and(|t| !is_side(t)) && !free_for_all(board)
+}
+
+/// Whether a side is one to watch out for, which for an observer is both.
+pub(crate) fn rival(board: &Board, side: Side) -> bool {
+    side == Side::Enemy || observing(board)
+}
+
+/// The team drawn as yours, which for an observer is Blue.
+fn our_team(board: &Board) -> Option<&str> {
+    if observing(board) {
+        Some("Blue")
+    } else {
+        board.self_team.as_deref()
     }
-    seen.len() > 2
 }
 
 pub(crate) fn on(player: &overseer_core::Player, team: &str) -> bool {
@@ -118,7 +145,7 @@ pub(crate) fn on(player: &overseer_core::Player, team: &str) -> bool {
 }
 
 pub(crate) fn side_of(board: &Board, player: &overseer_core::Player) -> Side {
-    let ours = board.self_team.as_deref();
+    let ours = our_team(board);
     if ours.is_some() && player.team.as_deref() == ours {
         Side::Ally
     } else {
@@ -183,6 +210,7 @@ pub(crate) fn draw(ui: &mut Ui, scene: &Scene<'_>) -> Touched {
     match scene.place {
         Place::Window => {
             let scrolled = ScrollArea::vertical()
+                .id_salt("board")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let room = ui.available_rect_before_wrap();
@@ -216,18 +244,21 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
         hidden.push("map".to_owned());
     }
     let grid = grid::Grid::new(ui.available_width(), identity, &hidden);
+    let moved = selection_moved(ui.ctx(), scene);
+    touched.sorted = grid.sorted(scene.sort);
+    let sorted = touched.sorted.clone();
     let mut shown = 0;
     // The column heads go over the first block drawn. In agent select the
     // enemy block is empty, so that is your own five.
     let mut headed = false;
     for (side, team) in order {
-        let players = roster(scene.board, team, scene.sort);
+        let players = roster(scene.board, team, &sorted);
         if players.is_empty() {
             continue;
         }
         shown += players.len();
         ui.push_id(team, |ui| {
-            if heads::team(ui, scene.board, *side, team) {
+            if heads::team(ui, scene.board, *side, team, scene.place) {
                 touched.worth = Some((*team).to_owned());
             }
             if !headed {
@@ -236,7 +267,14 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
                     touched.heading = Some(head);
                 }
             }
-            block(ui, scene, (*side, team, narrow), &players, &grid, touched);
+            block(
+                ui,
+                scene,
+                (*side, team, narrow, moved),
+                &players,
+                &grid,
+                touched,
+            );
         });
         ui.add_space(space::XL);
     }
@@ -246,6 +284,26 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
     ladder::draw(ui, scene.board, order);
     foot::notice(ui, scene.board);
     foot::session(ui, scene.board);
+}
+
+pub(crate) const LAST_SELECTED: &str = "board-selected";
+
+/// Keeps the list from scrolling to a pick nobody made.
+pub(crate) fn picked_for_you(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LAST_SELECTED), id.to_owned()));
+}
+
+/// Whether the selection went from one row to another since the last frame.
+fn selection_moved(ctx: &egui::Context, scene: &Scene<'_>) -> bool {
+    let key = egui::Id::new(LAST_SELECTED);
+    let now = scene.selected.unwrap_or_default();
+    let before = ctx.data(|d| d.get_temp::<String>(key));
+    if before.as_deref() == Some(now) {
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, now.to_owned()));
+    let mut here = scene.board.players.iter();
+    before.is_some_and(|before| here.any(|p| p.puuid.as_ref() == Some(&before)))
 }
 
 pub(crate) fn full_width() -> f32 {
@@ -263,7 +321,7 @@ fn identity(narrow: bool) -> f32 {
 fn block(
     ui: &mut Ui,
     scene: &Scene<'_>,
-    (side, team, narrow): (Side, &str, bool),
+    (side, team, narrow, moved): (Side, &str, bool, bool),
     players: &[&overseer_core::Player],
     grid: &grid::Grid,
     touched: &mut Touched,
@@ -291,10 +349,13 @@ fn block(
             note: id.and_then(|id| scene.notes.text(id)),
             counted,
             still: scene.still,
-            nothing: rows::nothing_yet(scene.board),
+            board: scene.board,
         };
         let response = rows::row(ui, player, grid, &look);
         placed.push(response.rect);
+        if look.selected && moved {
+            response.scroll_to_me(None);
+        }
         if response.clicked() {
             touched.clicked.clone_from(&player.puuid);
         }
@@ -323,5 +384,94 @@ fn block(
             ui.painter()
                 .add(paint::slant(cover, true, false, colour::ENEMY));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overseer_core::{Board, Player};
+
+    use super::{EVERYONE, Side, teams};
+
+    fn board(ours: Option<&str>, sides: &[&str]) -> Board {
+        Board {
+            self_team: ours.map(ToOwned::to_owned),
+            players: sides
+                .iter()
+                .map(|team| Player {
+                    team: Some((*team).to_owned()),
+                    ..Player::default()
+                })
+                .collect(),
+            ..Board::default()
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_tag_stands_in() {
+        let stands_in = |name: &str| {
+            let player = Player {
+                name: Some(name.to_owned()),
+                ..Player::default()
+            };
+            super::shown_name(&player).2
+        };
+        assert!(stands_in("Jett"), "Riot's name service failed");
+        assert!(!stands_in("Jett#EUW"));
+    }
+
+    #[test]
+    fn only_a_deathmatch_puts_everybody_on_one_side() {
+        let enemies = |board: &Board| teams(board, true)[0].1.to_owned();
+        let custom = board(Some("Red"), &["Red", "Blue", "Neutral"]);
+        assert_eq!(enemies(&custom), "Blue", "an observer isn't a deathmatch");
+        let duel = board(Some("id-a"), &["id-a", "id-b"]);
+        assert_eq!(enemies(&duel), EVERYONE, "a deathmatch of two");
+        assert_eq!(enemies(&board(None, &["Blue", "Red"])), "Red");
+        assert_eq!(teams(&custom, false)[0], (Side::Ally, "Red"));
+        let watching = board(Some("Neutral"), &["Red", "Blue", "Neutral", "Neutral"]);
+        assert_eq!(
+            teams(&watching, true),
+            [(Side::Enemy, "Red"), (Side::Ally, "Blue")],
+            "an observer watches the two teams"
+        );
+        assert_eq!(
+            watching
+                .players
+                .iter()
+                .map(|p| super::side_of(&watching, p))
+                .nth(1),
+            Some(Side::Ally)
+        );
+    }
+
+    #[test]
+    fn the_pick_a_lobby_opens_with_does_not_scroll() {
+        let ctx = egui::Context::default();
+        let mut here = board(Some("Blue"), &["Blue", "Red", "Red"]);
+        for (player, id) in here.players.iter_mut().zip(["me", "flagged", "other"]) {
+            player.puuid = Some(id.to_owned());
+        }
+        let notes = crate::notes::Notes::default();
+        let sort = crate::sort::Sort::default();
+        let moved = |selected: &str| {
+            let scene = super::Scene {
+                board: &here,
+                sort: &sort,
+                selected: Some(selected),
+                notes: &notes,
+                hidden: &[],
+                enemies_first: false,
+                place: super::Place::Window,
+                still: true,
+                since: 0.0,
+                lost: false,
+            };
+            super::selection_moved(&ctx, &scene)
+        };
+        assert!(!moved("me"));
+        super::picked_for_you(&ctx, "flagged");
+        assert!(!moved("flagged"));
+        assert!(moved("other"), "a pick of yours is scrolled to");
     }
 }

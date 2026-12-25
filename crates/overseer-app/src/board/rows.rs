@@ -1,10 +1,11 @@
 use egui::{Align2, Color32, Rect, Response, Sense, Ui, pos2, vec2};
 use overseer_core::Player;
-use overseer_ui::{Face, caps_text, caps_width, colour, motion, shape, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_text, caps_width};
+use overseer_ui::{colour, motion, shape, size, space};
 
-use super::Side;
 use super::grid::{Grid, Placed};
-use super::paint;
+use super::{Side, paint};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Metrics {
@@ -71,10 +72,10 @@ pub(crate) struct Look<'a> {
     pub(crate) note: Option<&'a str>,
     pub(crate) counted: f32,
     pub(crate) still: bool,
-    pub(crate) nothing: &'static str,
+    pub(crate) board: &'a overseer_core::Board,
 }
 
-pub(crate) const fn nothing_yet(board: &overseer_core::Board) -> &'static str {
+const fn nothing_yet(board: &overseer_core::Board) -> &'static str {
     if board.reading.is_some() {
         "Reading their games."
     } else {
@@ -83,11 +84,23 @@ pub(crate) const fn nothing_yet(board: &overseer_core::Board) -> &'static str {
 }
 
 pub(crate) fn spoken(player: &Player) -> String {
-    let mut said: Vec<String> = [&player.name, &player.agent, &player.rank]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
+    let (name, _tag, standing_in) = shown_name(player);
+    let full = player.name.as_deref().filter(|n| !n.is_empty());
+    let mut said = vec![match full {
+        Some(full) => full.to_owned(),
+        None if player.hidden.name => name.to_owned(),
+        None => "Unknown player".to_owned(),
+    }];
+    if standing_in && player.hidden.name && name != "Hidden" {
+        said.push("name hidden".to_owned());
+    }
+    let rank = player.rank.as_deref().filter(|r| !r.is_empty());
+    said.extend(
+        agent_beside(player)
+            .into_iter()
+            .chain(rank)
+            .map(str::to_owned),
+    );
     if let Some(kd) = player.kd {
         let n = player.form.len();
         said.push(if few_games(player) {
@@ -96,13 +109,14 @@ pub(crate) fn spoken(player: &Player) -> String {
             format!("K/D {kd:.2}")
         });
     }
-    if let Some(size) = player
+    if let Some((size, earlier)) = player
         .party
         .as_ref()
-        .and_then(|p| p.size)
-        .filter(|&n| n > 1)
+        .and_then(|p| p.size.map(|size| (size, p.earlier)))
+        .filter(|&(n, _)| n > 1)
     {
-        said.push(format!("in a party of {size}"));
+        let maybe = if earlier { "maybe " } else { "" };
+        said.push(format!("{maybe}in a party of {size}"));
     } else if let Some(size) = player
         .stack_guess
         .as_ref()
@@ -115,15 +129,10 @@ pub(crate) fn spoken(player: &Player) -> String {
         said.push("worth a look".to_owned());
         said.extend(player.smurf_reasons.iter().take(3).cloned());
     }
-    if said.is_empty() {
-        "Unknown player".to_owned()
-    } else {
-        said.join(", ")
-    }
+    said.join(", ")
 }
 
 pub(crate) fn row(ui: &mut Ui, player: &Player, grid: &Grid, look: &Look<'_>) -> Response {
-    let enemy = look.side == Side::Enemy;
     let flagged = player.smurf;
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), look.metrics.height),
@@ -150,7 +159,7 @@ pub(crate) fn row(ui: &mut Ui, player: &Player, grid: &Grid, look: &Look<'_>) ->
     ));
     let fill = if look.selected {
         colour::BG_SELECTED
-    } else if flagged && enemy {
+    } else if flagged && super::rival(look.board, look.side) {
         shape::blend(colour::BG_RAISED, colour::WARN, 0.07)
     } else {
         colour::BG_RAISED
@@ -176,7 +185,7 @@ pub(crate) fn row(ui: &mut Ui, player: &Player, grid: &Grid, look: &Look<'_>) ->
     if look.selected {
         brackets(&painter, rect);
     }
-    if flagged && enemy {
+    if flagged && super::rival(look.board, look.side) {
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(4.0, rect.height())),
             0,
@@ -236,7 +245,7 @@ fn stats<'a>(
     (rect, grid): (Rect, &Grid),
     look: &Look<'_>,
 ) -> Vec<(Rect, Hover<'a>)> {
-    if known(player) {
+    if filled(player, grid) {
         return grid
             .placed
             .iter()
@@ -245,15 +254,10 @@ fn stats<'a>(
             .collect();
     }
     if let Some(first) = grid.placed.first() {
-        let why = if player.name.as_deref().is_none_or(str::is_empty) && !player.hidden.name {
-            "Riot didn't say who this is."
-        } else {
-            look.nothing
-        };
         inside.text(
             pos2(rect.left() + first.left, rect.center().y),
             Align2::LEFT_CENTER,
-            why,
+            unknown_because(player, look),
             Face::Body.at(size::LABEL + 1.0),
             colour::TEXT_FAINT,
         );
@@ -261,15 +265,27 @@ fn stats<'a>(
     Vec::new()
 }
 
-/// Whether anything is known about the player yet. Nothing is, in agent
-/// select or for somebody Riot said nothing about, and an empty slab says
-/// so where a row of dashes looks broken.
-pub(super) const fn known(player: &Player) -> bool {
-    player.rank_tier.is_some()
+pub(super) fn unknown_because(player: &Player, look: &Look<'_>) -> &'static str {
+    if player.name.as_deref().is_none_or(str::is_empty) && !player.hidden.name {
+        "Riot didn't say who this is."
+    } else {
+        nothing_yet(look.board)
+    }
+}
+
+/// Whether anything but how often you've met is known about the player yet.
+// The backend sends an empty rank and a level of 0 when it has neither.
+pub(super) fn known(player: &Player) -> bool {
+    player.rank.as_deref().is_some_and(|r| !r.is_empty())
+        || player.level.is_some_and(|l| l > 0)
         || player.kd.is_some()
         || player.win_rate.is_some()
-        || player.level.is_some()
         || !player.form.is_empty()
+}
+
+/// Whether the row has anything to show in the grid's columns.
+fn filled(player: &Player, grid: &Grid) -> bool {
+    known(player) || (player.met() > 0 && grid.placed.iter().any(|p| p.column.head == "met"))
 }
 
 pub(super) enum Hover<'a> {
@@ -289,7 +305,12 @@ fn explain(ui: &mut Ui, what: &Hover<'_>, player: &Player, look: &Look<'_>) {
                 kind: "Your Tag",
                 word: tag,
                 means: look.note.unwrap_or("A word you gave them."),
-                evidence: "N opens your note to change it.",
+                // The overlay, the one with `tags_first`, never gets the keyboard.
+                evidence: if look.metrics.tags_first {
+                    ""
+                } else {
+                    "N opens your note to change it."
+                },
                 accent: colour::TEXT_STRONG,
             },
         ),
@@ -300,7 +321,7 @@ fn explain(ui: &mut Ui, what: &Hover<'_>, player: &Player, look: &Look<'_>) {
                 word: if player.history_done {
                     "All Found"
                 } else {
-                    "Stopped Short"
+                    "Some Missing"
                 },
                 means: note,
                 evidence: "",
@@ -338,20 +359,27 @@ enum Mark<'a> {
     Riot(&'a str),
 }
 
-/// The name to draw, and whether it is a stand-in for one.
-///
-/// Riot hides a name for anybody in streamer mode, and the game's own
-/// scoreboard shows their agent instead, so this does too. With neither, the
-/// row says unknown.
+/// The name to draw, its tag, and whether it is a stand-in for one.
+// The backend sends the agent as the name of somebody Riot hides or whose name
+// it couldn't get, and only a missing tag tells that from a real one.
 pub(crate) fn shown_name(player: &Player) -> (&str, &str, bool) {
     match player.name.as_deref().filter(|n| !n.is_empty()) {
         Some(full) => {
             let (name, tag) = split_name(full);
-            (name, tag, false)
+            (name, tag, tag.is_empty())
         }
         None if player.hidden.name => (player.agent.as_deref().unwrap_or("Hidden"), "", true),
         None => ("Unknown", "", true),
     }
+}
+
+/// Their agent, unless that is already standing in for their name.
+pub(crate) fn agent_beside(player: &Player) -> Option<&str> {
+    let (name, _tag, standing_in) = shown_name(player);
+    player
+        .agent
+        .as_deref()
+        .filter(|agent| !(standing_in && *agent == name))
 }
 
 /// The face and the name, the name stopping at `limit`. `flag` puts the
@@ -386,12 +414,11 @@ pub(super) fn identity<'a>(
     let riot_wide = riot.as_ref().map_or(0.0, |k| mark_width(painter, k, m));
     let mark_wide = mark.as_ref().map_or(0.0, |k| mark_width(painter, k, m));
     let both = after + riot_wide + mark.as_ref().map_or(0.0, |_| space::SM + mark_wide) <= limit;
-    let (riot, moved) = if both {
-        (riot, None)
-    } else {
-        (None, Some(tag).filter(|t| !t.is_empty()))
-    };
+    let moved = Some(tag).filter(|t| !both && !t.is_empty());
+    let riot = riot.filter(|_| both);
     let fits = mark.is_none() || after + mark_wide <= limit;
+    let beside = fits && matches!(mark, Some(Mark::Hidden));
+    let hidden = standing_in && player.hidden.name && !beside;
     let named = caps_text(
         painter,
         pos2(x, middle),
@@ -408,8 +435,7 @@ pub(super) fn identity<'a>(
         after += mark_width(painter, &tag, m) + space::SM;
     }
     if let Some(mark) = mark.filter(|_| fits) {
-        let wide = mark_width(painter, &mark, m);
-        let rect = Rect::from_min_size(pos2(after, middle - 9.0), vec2(wide, 18.0));
+        let rect = Rect::from_min_size(pos2(after, middle - 9.0), vec2(mark_wide, 18.0));
         match mark {
             Mark::Flag => hovers.push((rect, Hover::Flag)),
             Mark::Yours(tag) => hovers.push((rect, Hover::Yours(tag))),
@@ -423,19 +449,52 @@ pub(super) fn identity<'a>(
         .name
         .mul_add(0.9, middle)
         .max(m.name.mul_add(0.36, middle) + 11.0);
+    let yours = look
+        .tag
+        .filter(|_| flag || !fits)
+        .and_then(|tag| yours_below(painter, tag, pos2(x, below + 1.0), limit, m));
+    let start = yours
+        .as_ref()
+        .map_or(x, |(rect, _)| rect.right() + space::MD);
+    hovers.extend(yours);
     hovers.extend(
         tag_line(
             painter,
             player,
-            pos2(x, below),
+            pos2(start, below),
             limit,
-            standing_in || (m.tags_first && player.auto_tags.iter().any(|t| t.tag.is_some())),
+            (
+                !(m.tags_first && player.auto_tags.iter().any(|t| t.tag.is_some())),
+                hidden,
+            ),
             moved,
         )
         .into_iter()
         .map(|(rect, tag)| (rect, Hover::Auto(tag))),
     );
     hovers
+}
+
+/// Your tag at the head of the line under the name, cut to the room there.
+fn yours_below<'a>(
+    painter: &egui::Painter,
+    tag: &'a str,
+    at: egui::Pos2,
+    limit: f32,
+    m: Metrics,
+) -> Option<(Rect, Hover<'a>)> {
+    let room = 2.0f32.mul_add(-space::MD, limit - at.x);
+    let short = fit_by(&crate::notes::shown_tag(tag), room, |tag| {
+        overseer_ui::text::typed_width(painter, tag, paint::label())
+    });
+    let mark = Mark::Yours(&short);
+    let wide = mark_width(painter, &mark, m);
+    if at.x + wide > limit {
+        return None;
+    }
+    draw_mark(painter, &mark, at, m);
+    let rect = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(wide, 18.0));
+    Some((rect, Hover::Yours(tag)))
 }
 
 fn name_colour(player: &Player, side: Side, standing_in: bool, amber: bool) -> Color32 {
@@ -488,8 +547,8 @@ fn tier(tag: &overseer_core::AutoTag) -> u8 {
     }
 }
 
-fn line_words(player: &Player, standing_in: bool) -> (Option<&str>, Vec<Word<'_>>) {
-    let agent = player.agent.as_deref().filter(|_| !standing_in);
+fn line_words(player: &Player, with_agent: bool, hidden: bool) -> (Option<&str>, Vec<Word<'_>>) {
+    let agent = agent_beside(player).filter(|_| with_agent);
     let unpicked = player.agent.is_none();
     let role = player.main_role().filter(|_| unpicked);
     let mains: Vec<&str> = if unpicked {
@@ -507,8 +566,10 @@ fn line_words(player: &Player, standing_in: bool) -> (Option<&str>, Vec<Word<'_>
         .filter(|t| t.tag.is_some())
         .collect();
     tags.sort_by_key(|t| t.order.unwrap_or_else(|| tier(t)));
-    let words = role
+    let words = hidden
+        .then_some("Hidden")
         .into_iter()
+        .chain(role)
         .chain(agent)
         .chain(mains)
         .map(|a| (a, None))
@@ -522,23 +583,18 @@ fn line_words(player: &Player, standing_in: bool) -> (Option<&str>, Vec<Word<'_>
 
 type Word<'a> = (&'a str, Option<&'a overseer_core::AutoTag>);
 
-/// The line under the name. It has the agent, faint, unless that already
-/// stands in for the name, then the valuable tags as chips and as many of the
-/// rest as fit before the first column. Before they pick, their mains take
-/// the agent's place, led by the role two of them share. A Riot tag with no
-/// room beside the name leads the line instead. The overlay has no panel, so
-/// this is the only place it shows a habit.
+/// The line under the name, with as many of its words as fit before `limit`.
 fn tag_line<'a>(
     painter: &egui::Painter,
     player: &'a Player,
     at: egui::Pos2,
     limit: f32,
-    standing_in: bool,
+    (with_agent, hidden): (bool, bool),
     riot: Option<&str>,
 ) -> Vec<(Rect, &'a overseer_core::AutoTag)> {
     let font = Face::Number.at(size::MICRO + 1.0);
     let riot = riot.map(|t| format!("#{t}"));
-    let (role, mut words) = line_words(player, standing_in);
+    let (role, mut words) = line_words(player, with_agent, hidden);
     let wide = |(word, tag): &Word<'_>| {
         let around = if tag.is_some_and(valuable) {
             space::MD * 3.0
@@ -548,7 +604,7 @@ fn tag_line<'a>(
         around + caps_width(painter, word, font.clone())
     };
     // A Riot tag keeps the case it was typed in, here as beside the name.
-    let riot_wide = |riot: &str| overseer_ui::typed_width(painter, riot, font.clone());
+    let riot_wide = |riot: &str| overseer_ui::text::typed_width(painter, riot, font.clone());
     let leads = riot
         .as_deref()
         .filter(|riot| at.x + riot_wide(riot) + words.iter().map(wide).sum::<f32>() <= limit);
@@ -585,7 +641,7 @@ fn tag_line<'a>(
         let left = x + gap;
         let (tint, edge) = word_ink(tag, Some(word) == role, chip);
         let draw = if typed {
-            overseer_ui::typed_text
+            overseer_ui::text::typed_text
         } else {
             caps_text
         };
@@ -620,7 +676,7 @@ fn mark_width(painter: &egui::Painter, mark: &Mark<'_>, m: Metrics) -> f32 {
         Mark::Hidden => caps_width(painter, "Hidden", paint::label()),
         Mark::Yours(tag) => 2.0f32.mul_add(
             space::MD,
-            overseer_ui::typed_width(painter, &crate::notes::shown_tag(tag), paint::label()),
+            overseer_ui::text::typed_width(painter, &crate::notes::shown_tag(tag), paint::label()),
         ),
         Mark::Riot(tag) => {
             painter
@@ -646,11 +702,11 @@ fn draw_mark(painter: &egui::Painter, mark: &Mark<'_>, at: egui::Pos2, m: Metric
             let tag = crate::notes::shown_tag(tag);
             let wide = 2.0f32.mul_add(
                 space::MD,
-                overseer_ui::typed_width(painter, &tag, paint::label()),
+                overseer_ui::text::typed_width(painter, &tag, paint::label()),
             );
             let chip = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2(wide, 16.0));
             painter.add(paint::slant(chip, false, true, colour::TEXT_STRONG));
-            let _drawn = overseer_ui::typed_text(
+            let _drawn = overseer_ui::text::typed_text(
                 painter,
                 pos2(chip.left() + space::MD - 1.0, chip.center().y),
                 Align2::LEFT_CENTER,
@@ -661,7 +717,7 @@ fn draw_mark(painter: &egui::Painter, mark: &Mark<'_>, at: egui::Pos2, m: Metric
         }
         Mark::Riot(tag) => {
             let galley = painter.layout_no_wrap(
-                format!("#{tag}"),
+                format!("#{}", overseer_ui::bidi::in_order(tag)),
                 Face::Number.at(m.name * 0.62),
                 colour::TEXT_FAINT,
             );
@@ -778,7 +834,7 @@ fn cell(
             );
             stat(text, tint);
         }
-        "rr" => match player.rr {
+        "rr" => match rr(player) {
             Some(rr) => stat(rr.to_string(), colour::TEXT_DIM),
             None => stat("-".to_owned(), colour::TEXT_FAINT),
         },
@@ -836,6 +892,14 @@ fn emblem_only(
     let side = look.metrics.emblem;
     if tier >= 3 {
         paint::emblem(painter, tier, pos2(centre.x, centre.y + 1.5), side, spin);
+    } else {
+        painter.text(
+            centre,
+            Align2::CENTER_CENTER,
+            "-",
+            Face::Display.at(look.metrics.tier),
+            colour::TEXT_FAINT,
+        );
     }
     if let Some(peak) = player
         .peak_rank_tier
@@ -1031,6 +1095,11 @@ pub(super) fn peak_line(player: &Player, tier: u32) -> Option<String> {
     })
 }
 
+/// Their RR, which the backend sends as 0 for anybody who isn't ranked.
+pub(crate) fn rr(player: &Player) -> Option<i64> {
+    player.rank_tier.filter(|t| *t >= 3).and(player.rr)
+}
+
 fn split_name(full: &str) -> (&str, &str) {
     full.split_once('#').unwrap_or((full, ""))
 }
@@ -1038,14 +1107,19 @@ fn split_name(full: &str) -> (&str, &str) {
 /// The longest cut of a name that fits in `room`, measured in the face it
 /// is drawn in, since a count of letters lets a wide name run into the rank.
 pub(crate) fn fit(painter: &egui::Painter, name: &str, font: &egui::FontId, room: f32) -> String {
+    fit_by(name, room, |name| caps_width(painter, name, font.clone()))
+}
+
+/// The same for words that aren't drawn in capitals, which `wide` measures.
+fn fit_by(name: &str, room: f32, wide: impl Fn(&str) -> f32) -> String {
     let total = name.chars().count();
-    if total <= 4 || caps_width(painter, name, font.clone()) <= room {
+    if total <= 4 || wide(name) <= room {
         return name.to_owned();
     }
     let (mut low, mut high) = (4, total - 1);
     while low < high {
         let mid = (low + high).div_ceil(2);
-        if caps_width(painter, &clip(name, mid), font.clone()) <= room {
+        if wide(&clip(name, mid)) <= room {
             low = mid;
         } else {
             high = mid - 1;
@@ -1084,5 +1158,81 @@ fn brackets(painter: &egui::Painter, rect: Rect) {
             0,
             colour::TEXT_STRONG,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overseer_core::Player;
+
+    use super::{Grid, filled, known, line_words, rr, spoken};
+
+    fn hidden(name: &str, agent: &str) -> Player {
+        let mut player = Player {
+            name: Some(name.to_owned()),
+            agent: Some(agent.to_owned()),
+            rank: Some("Gold 2".to_owned()),
+            ..Player::default()
+        };
+        player.hidden.name = true;
+        player
+    }
+
+    #[test]
+    fn a_hidden_name_is_said_once_and_keeps_the_agent() {
+        assert_eq!(spoken(&hidden("Jett", "Jett")), "Jett, name hidden, Gold 2");
+        let third = hidden("Player 3", "Jett");
+        assert_eq!(spoken(&third), "Player 3, name hidden, Jett, Gold 2");
+        let words = |player: &Player, beside: bool| -> Vec<String> {
+            let (_role, words) = line_words(player, true, !beside);
+            words.into_iter().map(|(word, _)| word.to_owned()).collect()
+        };
+        assert_eq!(words(&third, true), ["Jett"]);
+        assert!(words(&hidden("Jett", "Jett"), true).is_empty());
+        assert_eq!(words(&hidden("Jett", "Jett"), false), ["Hidden"]);
+        assert_eq!(spoken(&Player::default()), "Unknown player");
+    }
+
+    #[test]
+    fn an_unranked_zero_is_no_rating() {
+        let at = |tier| Player {
+            rank_tier: Some(tier),
+            rr: Some(0),
+            ..Player::default()
+        };
+        assert_eq!(rr(&at(0)), None);
+        assert_eq!(rr(&at(12)), Some(0));
+    }
+
+    #[test]
+    fn a_tag_with_no_room_beside_the_name_goes_below_it() {
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = egui::pos2(0.0, 40.0);
+            let below = |limit| super::yours_below(ui.painter(), "smurf", at, limit, super::SMALL);
+            assert!(below(100.0).is_some());
+            let long = "instalocks reyna every single game";
+            let (chip, _) =
+                super::yours_below(ui.painter(), long, at, 90.0, super::SMALL).expect("cut to fit");
+            assert!(chip.width() > 60.0 && chip.right() <= 90.0, "{chip}");
+            assert!(below(10.0).is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_meeting_counts_where_it_shows() {
+        let player = Player {
+            encounter: Some(overseer_core::Encounter {
+                with_count: Some(4),
+                ..overseer_core::Encounter::default()
+            }),
+            ..Player::default()
+        };
+        assert!(!known(&player));
+        let grid = |hidden: &[String]| Grid::new(1400.0, 330.0, hidden);
+        assert!(filled(&player, &grid(&[])));
+        assert!(!filled(&player, &grid(&["met".to_owned()])));
     }
 }

@@ -1,6 +1,8 @@
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::{Board, Session};
-use overseer_ui::{Face, caps_text, colour, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, space};
 
 use super::paint;
 
@@ -16,7 +18,7 @@ pub(crate) fn notice(ui: &mut Ui, board: &Board) {
         Some("warn" | "warning") => colour::WARN,
         _ => colour::INFO,
     };
-    overseer_ui::say(ui, 0.0, tint, message);
+    overseer_ui::widgets::say(ui, 0.0, tint, message);
 }
 
 /// The session: net rating, one block per match, and the record. The blocks
@@ -50,7 +52,7 @@ pub(crate) fn session(ui: &mut Ui, board: &Board) {
         &painter,
         pos2(after.right() + space::LG, y),
         Align2::LEFT_CENTER,
-        &format!("{net:+}"),
+        &crate::panel::signed(net),
         Face::Heavy.at(overseer_ui::size::DISPLAY),
         tint,
     );
@@ -104,28 +106,32 @@ fn actual(painter: &egui::Painter, x: f32, y: f32, moved: i64) -> Rect {
         painter,
         pos2(label.right() + space::SM, y),
         Align2::LEFT_CENTER,
-        &format!("{moved:+}"),
+        &crate::panel::signed(moved),
         Face::Heavy.at(overseer_ui::size::TITLE),
         signed(moved),
     )
 }
 
-/// One slanted block per match, oldest left, in the colour of what it did
-/// to your rating, stopping before it would reach the record.
+const BLOCK: f32 = 16.0;
+const BETWEEN: f32 = 3.0;
+
+/// One slanted block per match, oldest left. The oldest go when they'd run into the record.
 fn results(painter: &egui::Painter, session: &Session, from: f32, limit: f32, y: f32) {
+    let fit = ((limit - from + BETWEEN) / (BLOCK + BETWEEN)).max(0.0) as usize;
     let mut x = from;
-    for point in &session.points {
+    for point in session
+        .points
+        .iter()
+        .skip(session.points.len().saturating_sub(fit))
+    {
         let tint = match point.delta.unwrap_or(0).signum() {
             1 => colour::ALLY,
             -1 => colour::ENEMY,
             _ => colour::TEXT_FAINT,
         };
-        let block = Rect::from_min_size(pos2(x, y - 7.0), vec2(16.0, 14.0));
-        if block.right() > limit {
-            break;
-        }
+        let block = Rect::from_min_size(pos2(x, y - 7.0), vec2(BLOCK, 14.0));
         painter.add(paint::slant(block, true, true, tint));
-        x = block.right() + 3.0;
+        x = block.right() + BETWEEN;
     }
 }
 

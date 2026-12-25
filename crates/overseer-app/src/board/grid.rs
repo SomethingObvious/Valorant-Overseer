@@ -1,5 +1,7 @@
 use overseer_ui::space;
 
+use crate::sort::Sort;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Priority {
     Core,
@@ -134,12 +136,17 @@ impl Grid {
         let room = width - identity - TAIL;
         let wanted: f32 = COLUMNS
             .iter()
-            .filter(|c| c.priority <= Priority::High && !hidden.iter().any(|h| h == c.head))
+            .filter(|c| c.priority <= Priority::High)
             .map(|c| c.width + GAP)
             .sum();
         let tight = room < wanted;
+        // What shows with nothing hidden stays, so hiding one column never
+        // takes another, and Rank widens only when they all still fit.
+        let mut kept = fill(room, &[], &[], tight);
+        kept.retain(|c| !hidden.iter().any(|h| h == c.head));
+        let tight = tight && width_of(&kept, false) > room;
         let mut left = identity;
-        let placed = columns_for(room, hidden, tight)
+        let placed = fill(room, &kept, hidden, tight)
             .into_iter()
             .map(|column| {
                 let width = drawn_width(column, tight);
@@ -152,8 +159,8 @@ impl Grid {
                 at
             })
             .collect::<Vec<Placed>>();
-        let peak_under_rank =
-            !hidden.iter().any(|h| h == "peak") && !placed.iter().any(|p| p.column.head == "peak");
+        let has = |head: &str| placed.iter().any(|p| p.column.head == head);
+        let peak_under_rank = !hidden.iter().any(|h| h == "peak") && has("rank") && !has("peak");
         let dropped = COLUMNS
             .iter()
             .filter(|c| !hidden.iter().any(|h| h == c.head))
@@ -165,6 +172,16 @@ impl Grid {
             placed,
             peak_under_rank,
             dropped,
+        }
+    }
+
+    /// The sort picked, or the board's own while the picked column isn't on it.
+    pub(crate) fn sorted(&self, sort: &Sort) -> Sort {
+        let shown = |head: &str| self.placed.iter().any(|p| p.column.head == head);
+        if sort.column.as_deref().is_some_and(shown) {
+            sort.clone()
+        } else {
+            Sort::default()
         }
     }
 
@@ -189,15 +206,6 @@ fn drawn_width(column: &Column, tight: bool) -> f32 {
 
 fn width_of(keep: &[&Column], tight: bool) -> f32 {
     keep.iter().map(|c| drawn_width(c, tight) + GAP).sum()
-}
-
-fn columns_for(room: f32, hidden: &[String], tight: bool) -> Vec<&'static Column> {
-    let shown = fill(room, &[], &[], tight);
-    let kept: Vec<&Column> = shown
-        .into_iter()
-        .filter(|c| !hidden.iter().any(|h| h == c.head))
-        .collect();
-    fill(room, &kept, hidden, tight)
 }
 
 fn fill(
@@ -236,14 +244,41 @@ fn fill(
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMNS, Priority, columns_for};
+    use super::{COLUMNS, Grid, Priority, TAIL};
+    use crate::sort::{Direction, Sort};
 
     fn heads(room: f32, hidden: &[&str]) -> Vec<&'static str> {
         let hidden: Vec<String> = hidden.iter().map(|h| (*h).to_owned()).collect();
-        columns_for(room, &hidden, false)
+        Grid::new(room + TAIL, 0.0, &hidden)
+            .placed
             .iter()
-            .map(|c| c.head)
+            .map(|p| p.column.head)
             .collect()
+    }
+
+    #[test]
+    fn a_column_off_the_board_does_not_sort_it() {
+        let sort = Sort {
+            column: Some("hs".to_owned()),
+            direction: Some(Direction::Down),
+        };
+        assert_eq!(Grid::new(1400.0, 200.0, &[]).sorted(&sort), sort);
+        for gone in [
+            Grid::new(1400.0, 200.0, &["hs".to_owned()]),
+            Grid::new(450.0, 200.0, &[]),
+        ] {
+            assert_eq!(gone.sorted(&sort), Sort::default());
+        }
+    }
+
+    #[test]
+    fn a_peak_with_no_rank_to_go_under_counts_as_left_out() {
+        let peak = |hidden: &[String]| {
+            let grid = Grid::new(560.0, 200.0, hidden);
+            (grid.peak_under_rank, grid.dropped.contains(&"Peak"))
+        };
+        assert_eq!(peak(&[]), (true, false));
+        assert_eq!(peak(&["rank".to_owned()]), (false, true));
     }
 
     #[test]

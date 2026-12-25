@@ -87,7 +87,7 @@ pub(crate) enum About {
     Games,
 }
 
-fn path(root: &Path, about: About) -> PathBuf {
+pub(crate) fn path(root: &Path, about: About) -> PathBuf {
     root.join(".overseer").join(match about {
         About::Players => "notes.json",
         About::Games => "game-notes.json",
@@ -98,24 +98,40 @@ pub(crate) fn load(root: &Path, about: About) -> Notes {
     crate::settings::read_or_set_aside(&path(root, about))
 }
 
-pub(crate) fn save(root: &Path, about: About, notes: &Notes) -> bool {
-    let file = path(root, about);
-    if !crate::settings::may_write(&file) {
-        return false;
-    }
-    if let Some(dir) = file.parent()
-        && std::fs::create_dir_all(dir).is_err()
-    {
-        return false;
-    }
-    let Ok(text) = serde_json::to_string_pretty(notes) else {
+/// Reads the file again if it couldn't be read before, under what was
+/// written since, and says whether it did. Where both have a note on the
+/// same player, both are kept, with the old one last so that the cursor in an
+/// open box stays where it is. One that was read at launch already has been
+/// open to change since, so the file's copy of it is left out.
+pub(crate) fn read_again(root: &Path, about: About, notes: &mut Notes) -> bool {
+    let Some((used, read)) = crate::settings::read_again::<Notes>(&path(root, about)) else {
         return false;
     };
-    if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
-        return true;
+    for (id, mut old) in read.entries {
+        if used.entries.contains_key(&id) {
+            continue;
+        }
+        if let Some(new) = notes.entries.get_mut(&id) {
+            if !old.text.is_empty() && old.text != new.text {
+                if !new.text.is_empty() {
+                    new.text.push('\n');
+                }
+                new.text.push_str(&old.text);
+            }
+            old.tags.retain(|tag| !new.tags.contains(tag));
+            new.tags.append(&mut old.tags);
+        } else {
+            notes.entries.insert(id, old);
+        }
     }
-    crate::settings::write_whole(&file, &text)
+    true
 }
+
+pub(crate) fn save(root: &Path, about: About, notes: &Notes) -> bool {
+    crate::settings::write(&path(root, about), notes)
+}
+
+pub(crate) const MOST_TAGS: usize = 8;
 
 /// Splits a line of comma separated tags, lowercased and trimmed so
 /// "Instalock" and "instalock " are one tag, and keeps the first 8.
@@ -127,7 +143,7 @@ pub(crate) fn parse_tags(line: &str) -> Vec<String> {
             continue;
         }
         out.push(tag);
-        if out.len() == 8 {
+        if out.len() == MOST_TAGS {
             break;
         }
     }
@@ -146,6 +162,9 @@ pub(crate) fn shown_tag(tag: &str) -> String {
         .map(|word| {
             let mut letters = word.chars();
             letters.next().map_or_else(String::new, |first| {
+                if overseer_ui::text::no_capital(first) {
+                    return word.to_owned();
+                }
                 let upper: String = first.to_uppercase().collect();
                 if upper.to_lowercase() == first.to_string() {
                     upper + letters.as_str()
@@ -160,7 +179,7 @@ pub(crate) fn shown_tag(tag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{About, Note, Notes, load, save};
+    use super::{About, Note, Notes, load, read_again, save};
 
     #[test]
     fn tags_alone_are_worth_keeping() {
@@ -176,8 +195,74 @@ mod tests {
     }
 
     #[test]
+    fn notes_held_at_launch_come_back_under_the_new_ones() {
+        let root = std::env::temp_dir().join(format!("overseer-notes-held-{}", std::process::id()));
+        let file = root.join(".overseer").join("notes.json");
+        let one = |text: &str| Note {
+            text: text.to_owned(),
+            ..Note::default()
+        };
+        let mut old = Notes::default();
+        old.set("both", one("instalocks Reyna"));
+        old.set("old", one("good calls"));
+        assert!(save(&root, About::Players, &old));
+
+        let mut options = std::fs::OpenOptions::new();
+        std::os::windows::fs::OpenOptionsExt::share_mode(options.read(true), 0);
+        let scanner = options.open(&file).unwrap();
+        let mut notes = load(&root, About::Players);
+        assert!(save(&root, About::Players, &notes), "nothing was written");
+        notes.set("both", one("plays Jett now"));
+        read_again(&root, About::Players, &mut notes);
+        assert!(!save(&root, About::Players, &notes));
+        drop(scanner);
+        read_again(&root, About::Players, &mut notes);
+        assert_eq!(notes.get("both").text, "plays Jett now\ninstalocks Reyna");
+        assert_eq!(notes.get("old").text, "good calls");
+        assert!(save(&root, About::Players, &notes));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn notes_read_from_a_broken_file_are_not_read_twice() {
+        let root =
+            std::env::temp_dir().join(format!("overseer-notes-twice-{}", std::process::id()));
+        let file = root.join(".overseer").join("notes.json");
+        std::fs::create_dir_all(root.join(".overseer")).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"a": {"text": "gone"}, "c": {"text": "old"}, "bad": 1}"#,
+        )
+        .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        std::os::windows::fs::OpenOptionsExt::share_mode(options.read(true), 1);
+        let editor = options.open(&file).unwrap();
+        let mut notes = load(&root, About::Players);
+        assert_eq!(notes.len(), 2);
+        notes.set("a", Note::default());
+        notes.set(
+            "c",
+            Note {
+                text: "new".to_owned(),
+                ..Note::default()
+            },
+        );
+        drop(editor);
+        assert!(read_again(&root, About::Players, &mut notes));
+        assert!(!notes.has("a"), "a deleted note came back");
+        assert_eq!(notes.get("c").text, "new");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tag_whose_capital_has_no_face_stays_as_typed() {
+        assert_eq!(super::shown_tag("one trick"), "One Trick");
+        assert_eq!(super::shown_tag("\u{026A}nsta"), "\u{026A}nsta");
+    }
+
+    #[test]
     fn notes_survive_the_disk_and_a_broken_file_does_not_bite() {
-        let root = std::env::temp_dir().join("overseer-notes-test");
+        let root = std::env::temp_dir().join(format!("overseer-notes-test-{}", std::process::id()));
         let dir = root.join(".overseer");
         drop(std::fs::remove_dir_all(&root));
         std::fs::create_dir_all(&dir).unwrap();

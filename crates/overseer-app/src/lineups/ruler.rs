@@ -2,7 +2,8 @@
 //! so what it measures never ends up in a lineup or a drawing.
 
 use egui::{Rect, Response, Stroke, Ui, vec2};
-use overseer_ui::{Face, colour, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::{colour, size, space};
 
 use super::shapes::{self, Square};
 use crate::controls;
@@ -17,12 +18,21 @@ pub(super) const ROOM: f32 = 100.0;
 pub(super) struct Ruler {
     pub(super) on: bool,
     line: Option<[[f32; 2]; 2]>,
+    map: String,
 }
 
 impl Ruler {
     pub(super) const fn toggle(&mut self) {
         self.on = !self.on;
         self.line = None;
+    }
+
+    /// Takes the line off when the map isn't the one it was laid on.
+    pub(super) fn on_map(&mut self, map: &str) {
+        if self.map != map {
+            map.clone_into(&mut self.map);
+            self.line = None;
+        }
     }
 
     /// Draws the ruler and its switch, and takes the map's drags while it
@@ -54,7 +64,9 @@ impl Ruler {
         );
         let clicked = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                controls::chip(ui, LABEL, self.on).clicked()
+                // Senses drags too, or a slow press would go to the map.
+                let chip = controls::chip(ui, LABEL, self.on);
+                chip.interact(egui::Sense::drag()).clicked()
             })
             .inner;
         if clicked {
@@ -72,12 +84,17 @@ impl Ruler {
             && let (Some(origin), Some(at)) = (origin, at)
         {
             self.line = Some([shapes::spot(square, origin), shapes::spot(square, at)]);
-        } else if response.dragged()
+        } else if (response.dragged() || response.drag_stopped())
             && let (Some(line), Some(at)) = (self.line.as_mut(), at)
         {
             line[1] = shapes::spot(square, at);
         } else if response.clicked() {
             self.line = None;
+        }
+        if response.drag_stopped() {
+            self.line = self
+                .line
+                .filter(|&[a, b]| shapes::long_enough(square, a, b));
         }
     }
 

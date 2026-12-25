@@ -104,6 +104,12 @@ pub struct CareerMatch {
     /// What the match did to their rating. Absent outside competitive.
     #[serde(deserialize_with = "number::signed")]
     pub rr_delta: Option<i64>,
+    /// How far it moved them up or down the ladder, which rank protection
+    /// can keep apart from what the match was worth.
+    #[serde(deserialize_with = "number::signed")]
+    pub rr_moved: Option<i64>,
+    /// The rank they went into it at.
+    pub rank_before: Option<String>,
     /// The rating they were on afterwards.
     #[serde(deserialize_with = "number::whole")]
     pub rr_after: Option<u32>,
@@ -116,10 +122,10 @@ pub struct CareerMatch {
 
 impl CareerMatch {
     /// Whether this match moved a competitive rating, which puts it on the
-    /// rating chart.
+    /// rating chart. A placement has no rank to move yet.
     #[must_use]
     pub const fn is_ranked(&self) -> bool {
-        self.rr_after.is_some()
+        self.rr_after.is_some() && matches!(self.tier_after, Some(3..))
     }
 
     /// Whether it was won, the one place that knows how the backend spells it.
@@ -140,6 +146,11 @@ pub struct Profile {
     /// Their last twenty ranked games, newest first, since `matches` mixes in
     /// every mode.
     pub rating: Vec<CareerMatch>,
+    /// Whether Riot kept part of it back, so it's worth asking again soon.
+    pub partial: bool,
+    /// How many matches Riot was asked for.
+    #[serde(deserialize_with = "number::whole")]
+    pub asked: Option<u32>,
     /// The averages over all of them.
     pub averages: Averages,
     /// Who they keep turning up with.
@@ -171,5 +182,24 @@ impl Profile {
         let mut run: Vec<&CareerMatch> = source.iter().filter(|m| m.is_ranked()).collect();
         run.reverse();
         run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CareerMatch, Profile};
+
+    #[test]
+    fn placements_arent_on_the_rating_chart() {
+        let played = |tier| CareerMatch {
+            rr_after: Some(0),
+            tier_after: tier,
+            ..CareerMatch::default()
+        };
+        let profile = Profile {
+            matches: vec![played(Some(0)), played(None), played(Some(3))],
+            ..Profile::default()
+        };
+        assert_eq!(profile.rating_run().len(), 1);
     }
 }

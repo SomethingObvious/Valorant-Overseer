@@ -18,6 +18,10 @@ websockets==13.1 \
 cryptography==50.0.0 \
     --hash=sha256:bd1c592e4d5974f0d08d4888e432157adba757c66da0246918e43677fafa2d30
 
+# pip itself, so the copy that goes on checking the rest is a known one too
+pip==26.3.1 \
+    --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb
+
 # --- transitive dependencies ---
 # pip installs these anyway; pinned so the resolver can't swap in a new version
 # underneath us.

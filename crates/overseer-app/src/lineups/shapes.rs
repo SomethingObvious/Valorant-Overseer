@@ -1,6 +1,8 @@
 use egui::{Color32, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 use overseer_core::Drawing;
-use overseer_ui::{Face, colour, typed_text};
+use overseer_ui::colour;
+use overseer_ui::fonts::Face;
+use overseer_ui::text::typed_text;
 
 pub(super) const KINDS: [(&str, &str); 9] = [
     ("brush", "Brush"),
@@ -128,7 +130,7 @@ pub(super) fn paint(painter: &egui::Painter, square: Square, drawing: &Drawing) 
             let rect = stamp(square, a);
             painter.rect_filled(rect.expand(2.0), 0, tint);
             painter.rect_filled(rect, 0, colour::VOID);
-            super::face(
+            super::faces::face(
                 painter,
                 rect,
                 &drawing.text,
@@ -165,8 +167,9 @@ fn text_box(painter: &egui::Painter, square: Square, drawing: &Drawing, tint: Co
         egui::StrokeKind::Inside,
     );
     let pad = letters(square) * 0.4;
-    let galley = painter.layout(
-        drawing.text.clone(),
+    let galley = overseer_ui::text::prose(
+        painter,
+        &drawing.text,
         Face::Body.at((letters(square) * 0.75).max(11.0)),
         colour::TEXT_STRONG,
         (bounds.width() - pad * 2.0).max(1.0),
@@ -306,7 +309,8 @@ pub(super) fn moved(drawing: &Drawing, by: [f32; 2]) -> Drawing {
         let along = every().map(|p| p.get(axis).copied().unwrap_or_default());
         let (low, high) = along.fold((1.0_f32, 0.0_f32), |(l, h), v| (l.min(v), h.max(v)));
         let push = by.get(axis).copied().unwrap_or_default();
-        push.clamp(-low, 1.0 - high)
+        // A drawing edited by hand can be wider than the map.
+        push.clamp(-low, (1.0 - high).max(-low))
     };
     let (dx, dy) = (hold(0), hold(1));
     let shift = |[x, y]: [f32; 2]| [x + dx, y + dy];
@@ -332,7 +336,7 @@ pub(super) fn long_enough(square: Square, start: [f32; 2], end: [f32; 2]) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::{Square, hit};
+    use super::{Square, hit, moved};
     use egui::{Rect, pos2, vec2};
     use overseer_core::Drawing;
 
@@ -347,6 +351,12 @@ mod tests {
             text: "Stack here".to_owned(),
             ..Drawing::default()
         }
+    }
+
+    #[test]
+    fn a_shape_wider_than_the_map_still_moves() {
+        let wide = moved(&shape("rect", [-0.5, 0.2], [1.2, 0.4]), [0.1, 0.1]);
+        assert!((wide.a[0] - 0.0).abs() < 1e-6 && (wide.a[1] - 0.3).abs() < 1e-6);
     }
 
     /// A right click inside each kind of shape finds it, and one outside

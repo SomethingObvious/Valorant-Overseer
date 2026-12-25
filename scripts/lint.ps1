@@ -7,7 +7,8 @@
 #
 #   scripts\lint.ps1            everything, read-only
 #   scripts\lint.ps1 -Fix       apply the safe automatic fixes first
-#   scripts\lint.ps1 -Staged    only files staged for commit
+#   scripts\lint.ps1 -Staged    only files staged for commit, and without the tests,
+#                               clippy, cargo doc, and network steps, which pre-push runs
 
 $ErrorActionPreference = "Stop"
 
@@ -42,13 +43,12 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     finally { $ErrorActionPreference = $prev }
 }
 
-if ($Script:StagedOnly) {
-    $TrackedFiles = @(& git -C $Root diff --cached --name-only --diff-filter=ACMR)
+# Most steps read the disk, so a staged file has to be the same there.
+function Get-EditedSinceStaged {
+    $edited = @(& git -c core.quotepath=off -C $Root diff --name-only)
+    if ($LASTEXITCODE -ne 0) { throw "git couldn't compare the staged files with the disk." }
+    return $TrackedFiles | Where-Object { $edited -contains $_ }
 }
-else {
-    $TrackedFiles = @(& git -C $Root ls-files)
-}
-$TrackedFiles = @($TrackedFiles | Where-Object { $_ })
 
 function Get-FullPath([string]$Rel) { return (Join-Path $Root ($Rel -replace '/', '\')) }
 if (-not (Test-Path -LiteralPath (Get-FullPath "scripts/lint.ps1"))) { throw "Get-FullPath can't find scripts/lint.ps1." }
@@ -77,21 +77,29 @@ function Test-BinaryFile([string]$Rel) {
 
 $SuppressionAllowlist = '^(scripts/lint\.ps1|pyproject\.toml|scripts/PSScriptAnalyzerSettings\.psd1)$'
 $SuppressionPattern =
-'#\s*(noqa|nosec|type:\s*ignore|ruff:\s*noqa|pylint:\s*disable|fmt:\s*(off|skip))' +
+'#\s*(noqa|nosec|type:\s*ignore|(ruff|flake8|mypy|pyright|isort):|(pylint|yapf):\s*disable|fmt:\s*(off|skip))' +
 '|eslint-disable' +
 '|markdownlint-(disable|restore|capture|configure)' +
-'|SuppressMessageAttribute' +
-'|PSScriptAnalyzer\s*-\s*disable'
+'|SuppressMessage' +
+'|PSScriptAnalyzer\s*-\s*disable' +
+'|gitleaks:allow' +
+'|(yamllint|shellcheck)\s+disable' +
+'|rustfmt::skip' +
+'|\bno_type_check\b'
+# Clippy rejects allow in this repository's own Rust, but lets expect through.
+$RustSuppressionPattern = '#!?\[\s*(cfg_attr\b.*)?\b(allow|expect)\b'
 
 function Test-NoSuppressions {
     $hits = @()
     foreach ($rel in $TrackedFiles) {
         if ($rel -match $SuppressionAllowlist) { continue }
         if (Test-BinaryFile $rel) { continue }
+        $pattern = $SuppressionPattern
+        if ($rel -match '\.rs$' -and $rel -notmatch '^crates/vendor/') { $pattern += "|$RustSuppressionPattern" }
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
-            if ($line -match $SuppressionPattern) { $hits += "${rel}:${n}: $($line.Trim())" }
+            if ($line -match $pattern) { $hits += "${rel}:${n}: $($line.Trim())" }
         }
     }
     if ($hits.Count -eq 0) { Write-Host "  + none" -ForegroundColor Green; return $true }
@@ -103,31 +111,46 @@ function Test-NoSuppressions {
 
 # A lint config in a subdirectory is a suppression nobody sees, and untracked ones count.
 $ConfigNames = @("ruff.toml", ".ruff.toml", "pyproject.toml", "setup.cfg", "tox.ini",
-    ".flake8", ".markdownlint-cli2.yaml",
-    ".markdownlint.yaml", ".markdownlint.json", ".editorconfig",
-    "mypy.ini", ".mypy.ini", ".gitleaks.toml", ".typos.toml", "_typos.toml",
-    ".yamllint.yml", ".yamllint.yaml")
+    ".flake8", ".markdownlint-cli2.jsonc", ".markdownlint-cli2.cjs", ".markdownlint-cli2.mjs",
+    ".markdownlint.jsonc", ".markdownlint.json", ".markdownlint.yaml", ".markdownlint.yml",
+    ".markdownlint.cjs", ".markdownlint.mjs", "package.json", ".editorconfig",
+    "mypy.ini", ".mypy.ini", "typos.toml", ".typos.toml", "_typos.toml",
+    ".yamllint", ".yamllint.yaml")
 $ConfigHomes = @{
     "clippy.toml"                   = "crates"
     ".clippy.toml"                  = "crates"
     "rustfmt.toml"                  = "crates"
     ".rustfmt.toml"                 = "crates"
     "deny.toml"                     = "crates"
+    ".deny.toml"                    = "crates"
     "PSScriptAnalyzerSettings.psd1" = "scripts"
     ".markdownlint-cli2.yaml"       = "scripts"
     ".yamllint.yml"                 = "scripts"
     ".gitleaks.toml"                = "scripts"
+    # These only switch checks off, so no folder is their home.
+    ".gitleaksignore"               = $null
+    ".shellcheckrc"                 = $null
+    "shellcheckrc"                  = $null
+    ".ignore"                       = $null
+    "kittest.toml"                  = $null
 }
 
 function Test-NoNestedConfig {
     $hits = @()
+    # A linked worktree inside this folder has configs of its own. Only git's own
+    # list counts, since a stray .git file would hide a folder otherwise.
+    $trees = @(& git -C $Root worktree list --porcelain | Where-Object { $_ -like "worktree $($Root -replace '\\', '/')/*" } |
+            ForEach-Object { ($_.Substring(9) -replace '/', '\') + '\' })
     foreach ($file in (Get-ChildItem -LiteralPath $Root -Recurse -File -Force)) {
-        if ($file.FullName -match '\\(\.git|\.venv|node_modules|__pycache__|dist|frontend|target)\\') { continue }
+        if ($trees | Where-Object { $file.FullName.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }) { continue }
         $dir = $file.DirectoryName.Substring($Root.TrimEnd('\').Length).Trim('\')
+        if ("\$dir\" -match '\\(\.git|\.venv|node_modules|__pycache__|dist|target)\\') { continue }
         if ($ConfigHomes.ContainsKey($file.Name)) {
             if ($dir -eq $ConfigHomes[$file.Name]) { continue }
         }
-        elseif ($ConfigNames -notcontains $file.Name -or $dir -eq "") { continue }
+        elseif ($ConfigNames -notcontains $file.Name) { continue }
+        # A ruff.toml or mypy.ini beside pyproject.toml would win over it.
+        elseif ($dir -eq "" -and $file.Name -in "pyproject.toml", ".editorconfig") { continue }
         $hits += $file.FullName.Substring($Root.Length).TrimStart('\')
     }
     if ($hits.Count -eq 0) { Write-Host "  + configuration is only where it belongs" -ForegroundColor Green; return $true }
@@ -150,12 +173,7 @@ function Test-NoMail {
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
-            if ($line -notmatch 'mailto:|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}') { continue }
-            if ($line -match 'users\.noreply\.github\.com') { continue }
-            # Riot's chat IDs are shaped like addresses.
-            if ($line -match '@[A-Za-z0-9.-]*pvp\.net|@muc') { continue }
-            if ($line -match '@[A-Za-z0-9.-]*\.(png|jpe?g|svg|ico|webp|gif|mp4|json|toml|ya?ml|md|py|ps1|bat|txt|zip|exe)([^A-Za-z0-9]|$)') { continue }
-            $hits += "${rel}:${n}: $($line.Trim())"
+            if ($line -match 'mailto:' -or (Find-Address $line)) { $hits += "${rel}:${n}: $($line.Trim())" }
         }
     }
     if ($hits.Count -eq 0) { Write-Host "  + nothing that emails anybody" -ForegroundColor Green; return $true }
@@ -164,17 +182,24 @@ function Test-NoMail {
     return $false
 }
 
-$ForeignNameFile = Join-Path (& git -C $Root rev-parse --absolute-git-dir).Trim() "info\foreign-names.txt"
-
 function Test-NoForeignNames {
+    # A linked worktree has its own git folder, and the list is in the one it shares.
+    $ForeignNameFile = Join-Path (& git -C $Root rev-parse --path-format=absolute --git-common-dir).Trim() "info\foreign-names.txt"
     if (-not (Test-Path -LiteralPath $ForeignNameFile)) {
         Write-Host "  x the list of names to keep out is missing. Put it at $ForeignNameFile, one pattern a line." -ForegroundColor Red
         return $false
     }
     $names = @(Get-Content -LiteralPath $ForeignNameFile -Encoding UTF8 |
             ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") })
+    if ($names.Count -eq 0) {
+        Write-Host "  x the list of names to keep out at $ForeignNameFile is empty." -ForegroundColor Red
+        return $false
+    }
     $hits = @()
     foreach ($rel in $TrackedFiles) {
+        foreach ($name in $names) {
+            if ($rel -match $name) { $hits += "${rel}: its path" }
+        }
         if (Test-BinaryFile $rel) { continue }
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
@@ -188,6 +213,7 @@ function Test-NoForeignNames {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try { $remotes = @(& git -C $Root remote -v 2>$null) } finally { $ErrorActionPreference = $prev }
+    if ($LASTEXITCODE -ne 0) { throw "git couldn't list the remotes." }
     foreach ($r in $remotes) {
         foreach ($name in $names) {
             if ($r -match $name) { $hits += "git remote: $r" }
@@ -211,29 +237,70 @@ $AllowedHosts = @(
     'valorant-api\.com', 'media\.valorant-api\.com',
     # Pinned by SHA-256 and Authenticode in runtime.json.
     'www\.python\.org',
-    # Pinned by SHA-256 in offline_launch.
+    # Its certificate's name, dates, and key are checked in offline_cert.
     'mln\.cx',
     'localhost', '127\.0\.0\.1'
 )
 
+# yt-dlp fetches a lineup's clip from these.
+$ClipHosts = @('((www|m|music)\.)?youtube\.com', '(www\.)?youtu\.be', '((www|m|go|clips|player)\.)?twitch\.tv',
+    '(www\.)?medal\.tv', '(www\.)?streamable\.com', '((www|mobile)\.)?x\.com', '((www|m|mobile)\.)?twitter\.com',
+    '((www|m|vm|vt)\.)?tiktok\.com')
+
+# Hosts that one file may name and the rest may not.
+$FileHosts = @{
+    # The release check, and the link to the release page that opens in the browser.
+    "backend/newest.py"                      = @('github\.com')
+    "crates/overseer-app/src/update.rs"      = @('github\.com')
+    "backend/lineups.py"                     = $ClipHosts
+    # The clip in the sample lineups, which nothing fetches. example.com is nobody's.
+    "crates/overseer-app/src/lineups/mod.rs" = @('www\.youtube\.com', 'example\.com')
+    "crates/overseer-app/src/shot.rs"        = @('example\.com')
+    "crates/overseer-core/src/lineups.rs"    = @('example\.com')
+}
+
+# A value in the middle of a Python, PowerShell, or Rust string.
+$Interpolation = '\{[^{}]*\}|\$\{[^}]*\}|\$\([^()]*\)|\$\w[\w:]*'
+
+# The hosts kept in a constant that an address names, as in f"https://{HOST}/x".
+function Get-ConstantHosts([string]$Value, [string]$Code) {
+    foreach ($word in [regex]::Matches($Value, '[A-Za-z_]\w*')) {
+        foreach ($m in [regex]::Matches($Code, "(?i)\b$($word.Value)\s*(?::[^=\r\n]+)?=\s*[a-z]?[`"']([\w-]+(?:\.[\w-]+)+)")) {
+            $m.Groups[1].Value
+        }
+    }
+}
+
+$CodeFiles = '\.(py|ps1|bat|cmd)$|^crates/(?!vendor/).*\.rs$'
+
 function Test-NoNewHosts {
     $hits = @()
+    $code = @($TrackedFiles | Where-Object { $_ -match $CodeFiles } | ForEach-Object { Get-TrackedText $_ }) -join "`n"
     foreach ($rel in $TrackedFiles) {
-        if ($rel -notmatch '\.(py|ps1|bat|cmd|json)$') { continue }
+        if ($rel -notmatch "$CodeFiles|\.json`$") { continue }
         if ($rel -match '^scripts/lint\.ps1$') { continue }
+        $allowed = $AllowedHosts + @($FileHosts[$rel] | Where-Object { $_ })
+        if ($rel -eq "backend/lineups.py") {
+            $sites = [regex]::Match((Get-TrackedText $rel), '(?s)\b_CLIP_HOSTS\s*=(.*?)\)')
+            if (-not $sites.Success) { $hits += "${rel}: _CLIP_HOSTS can't be found, so the clip sites can't be checked" }
+            foreach ($m in [regex]::Matches($sites.Groups[1].Value, "[`"']([^`"']+)[`"']")) {
+                $site = $m.Groups[1].Value
+                if (-not ($ClipHosts | Where-Object { $site -match "^$_`$" })) { $hits += "${rel}: $site in _CLIP_HOSTS" }
+            }
+        }
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
-            # The host token, interpolation included, so a runtime shard isn't a fixed destination.
-            foreach ($m in [regex]::Matches($line, 'https?://([^/\s"'')]+)')) {
-                $found = $m.Groups[1].Value
-                if ($found -match '[{}$]') { continue }
-                $found = ($found -split ':')[0]
-                $ok = $found -eq 'github.com' -and $rel -eq $ReleaseCheck
-                foreach ($alw in $AllowedHosts) {
-                    if ($found -match "^$alw`$") { $ok = $true; break }
+            # Each value counts as an x, and only a host made of nothing else is let through.
+            foreach ($m in [regex]::Matches($line, "(?i)(?:http|ws)s?://((?:$Interpolation|[^/\\?#\s`"')])+)")) {
+                # A name and password can come before the host, and a port after it.
+                $found = ((($m.Groups[1].Value -replace $Interpolation, "`0") -split '@')[-1] -split ':')[0]
+                if ($found -match '^\.*\0[\0.]*$') { $named = @(Get-ConstantHosts $m.Groups[1].Value $code) }
+                # One at the end is the path, as in f"https://host{path}".
+                else { $named = @($found.TrimEnd("`0").Replace("`0", 'x')) }
+                foreach ($name in $named) {
+                    if (-not ($allowed | Where-Object { $name -match "^$_`$" })) { $hits += "${rel}:${n}: $name" }
                 }
-                if (-not $ok) { $hits += "${rel}:${n}: $found" }
             }
         }
     }
@@ -259,12 +326,14 @@ $ReleaseCheckCannot = 'requests\.(get|post|put|patch|request)\(|Session\(|stream
 function Test-NoSelfUpdate {
     $hits = @()
     foreach ($rel in $TrackedFiles) {
-        if ($rel -notmatch '\.(py|ps1|bat|cmd)$') { continue }
+        if ($rel -notmatch $CodeFiles) { continue }
         if ($rel -match '^scripts/(lint|build-release|verify-release)\.ps1$') { continue }
         $asking = $rel -eq $ReleaseCheck
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
+            # The window's link to the newest release, which opens in the browser.
+            if ($rel -eq 'crates/overseer-app/src/update.rs') { $line = $line -replace 'releases/latest' }
             if ($asking) {
                 if ($line -cmatch $ReleaseCheckCannot) {
                     $hits += "${rel}:${n}: the release check may only ask: $($line.Trim())"
@@ -284,13 +353,14 @@ function Test-NoSelfUpdate {
 
 # VALORANT only runs on Windows, so a platform branch is code nobody can reach.
 $PlatformPattern = 'os\.name|sys\.platform|\$IsLinux|\$IsMacOS|\$IsWindows' +
-'|["'']darwin["'']|["'']posix["'']|x-terminal-emulator'
+'|["'']darwin["'']|["'']posix["'']|x-terminal-emulator' +
+'|\btarget_(os|family|env)\b|\bcfg!?\(\s*(not\(\s*)?(windows|unix)\b|CARGO_CFG_TARGET_|getattr\(\s*subprocess\b'
 
 function Test-WindowsOnly {
     $hits = @()
     foreach ($rel in $TrackedFiles) {
         if ($rel -match '^scripts/lint\.ps1$') { continue }
-        if ($rel -notmatch '\.(py|ps1|bat|cmd)$') { continue }
+        if ($rel -notmatch $CodeFiles) { continue }
         $n = 0
         foreach ($line in ((Get-TrackedText $rel) -split "`r?`n")) {
             $n++
@@ -303,14 +373,19 @@ function Test-WindowsOnly {
     return $false
 }
 
-# PowerShell is UTF-8 with a BOM and CRLF, .bat is CRLF, and everything else has no BOM.
+# PowerShell is UTF-8 with a BOM and CRLF, .bat is CRLF, only PowerShell has a BOM, and nothing is UTF-16.
 function Test-Encodings {
     $hits = @()
     foreach ($rel in $TrackedFiles) {
         $full = Get-FullPath $rel
         if (-not (Test-Path -LiteralPath $full)) { continue }
-        if (Test-BinaryFile $rel) { continue }
         $bytes = [System.IO.File]::ReadAllBytes($full)
+        # Its zero bytes make it look binary, so every text check would skip it.
+        if ($bytes.Length -ge 2 -and "$($bytes[0]),$($bytes[1])" -in "255,254", "254,255") {
+            $hits += "$rel is UTF-16"
+            continue
+        }
+        if (Test-BinaryFile $rel) { continue }
         $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
         $text = [System.IO.File]::ReadAllText($full)
         $lfOnly = (($text -replace "`r`n", "") -match "`n")
@@ -319,6 +394,7 @@ function Test-Encodings {
             if ($lfOnly) { $hits += "$rel has LF-only line endings" }
         }
         elseif ($rel -match '\.(bat|cmd)$') {
+            if ($hasBom) { $hits += "$rel has a byte-order mark" }
             if ($lfOnly) { $hits += "$rel has LF-only line endings" }
         }
         elseif ($hasBom) {
@@ -414,11 +490,15 @@ function Invoke-Typos {
 # dir finds a secret on disk, git finds one committed and then deleted.
 function Invoke-Gitleaks {
     if (-not (Test-Tool "gitleaks")) { return $false }
-    $cfg = Join-Path $PSScriptRoot ".gitleaks.toml"
-    $ok = Invoke-Native "gitleaks" @("dir", "--no-banner", "--redact", "--exit-code", "1",
-        "-c", $cfg, $Root)
-    return (Invoke-Native "gitleaks" @("git", "--no-banner", "--redact", "--exit-code", "1",
-            "-c", $cfg, $Root)) -and $ok
+    $options = @("--no-banner", "--redact", "--exit-code", "1", "--ignore-gitleaks-allow",
+        "-c", (Join-Path $PSScriptRoot ".gitleaks.toml"), ".")
+    # From the root, or a clone under a folder named target or dist would be skipped as build output.
+    Push-Location $Root
+    try {
+        $ok = Invoke-Native "gitleaks" (@("dir") + $options)
+        return (Invoke-Native "gitleaks" (@("git") + $options)) -and $ok
+    }
+    finally { Pop-Location }
 }
 
 function Invoke-PipAudit {
@@ -442,7 +522,7 @@ function Test-PowerShellFormat {
         $text = [System.IO.File]::ReadAllText($full)
         $formatted = Invoke-Formatter -ScriptDefinition $text
         $formatted = ($formatted -replace "`r`n", "`n") -replace "`n", "`r`n"
-        if ($formatted -eq $text) { continue }
+        if ($formatted -ceq $text) { continue }
         if ($Script:AutoFix) {
             [System.IO.File]::WriteAllText($full, $formatted, $bom)
             continue
@@ -456,11 +536,29 @@ function Test-PowerShellFormat {
 }
 
 $SelfChecks = @("backend\encounter_log.py", "backend\history.py",
-    "backend\live_match.py", "backend\rounds.py", "backend\smurf.py", "backend\career.py",
-    "backend\offline_launch.py", "backend\party_detector.py", "backend\past_games.py",
+    "backend\live_match.py", "backend\lookups.py", "backend\read_depth.py",
+    "backend\match_tally.py", "backend\kept_matches.py", "backend\your_client.py",
+    "backend\match_lists.py", "backend\match_details.py", "backend\acts.py", "backend\ranks.py",
+    "backend\identity.py", "backend\parties.py", "backend\player_stats.py",
+    "backend\match_rows.py", "backend\row_fill.py", "backend\board.py", "backend\lobby.py",
+    "backend\career_reader.py",
+    "backend\rounds.py", "backend\smurf.py", "backend\career.py",
+    "backend\offline_cert.py", "backend\offline_config.py", "backend\offline_helper.py",
+    "backend\offline_launch.py", "backend\offline_line.py", "backend\offline_log.py",
+    "backend\offline_programs.py", "backend\offline_proxy.py", "backend\offline_relay.py",
+    "backend\offline_restart.py", "backend\offline_stand_in.py", "backend\offline_stream.py",
+    "backend\offline_web.py", "backend\party_detector.py", "backend\past_games.py",
     "backend\overseerlog.py", "backend\tags.py", "backend\cards.py",
+    "backend\atlas.py", "backend\clip_tools.py", "backend\clips.py", "backend\drawings.py",
+    "backend\lineup_store.py", "backend\lineup_codes.py",
     "backend\session_tracker.py", "backend\newest.py", "backend\agents.py", "backend\art.py",
-    "backend\riot_client.py", "backend\brief.py", "backend\match_cache.py", "backend\valapi.py",
+    "backend\riot_client.py", "backend\riot_budget.py", "backend\riot_chat.py",
+    "backend\riot_local.py", "backend\riot_log.py", "backend\riot_web.py",
+    "backend\board_pulse.py", "backend\brief.py", "backend\kill_log.py",
+    "backend\clean_match.py", "backend\peers.py", "backend\wording.py", "backend\match_reads.py",
+    "backend\shield_pick.py", "backend\round_economy.py", "backend\likely_buy.py",
+    "backend\player_lines.py", "backend\tendency_panel.py",
+    "backend\match_cache.py", "backend\valapi.py",
     "backend\presence.py", "backend\ws_server.py")
 
 $SelfCheckArgs = @{
@@ -544,15 +642,6 @@ function Invoke-Verifier([string]$Script) {
             (Join-Path $PSScriptRoot $Script)))
 }
 
-function Get-Cargo {
-    $onPath = Get-Command cargo -ErrorAction SilentlyContinue
-    if ($onPath) { return $onPath.Source }
-    # $home is read-only.
-    $installed = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
-    if (Test-Path $installed) { return $installed }
-    return $null
-}
-
 function Invoke-Cargo([string[]]$Arguments) {
     $cargo = Get-Cargo
     if (-not $cargo) {
@@ -568,16 +657,23 @@ function Invoke-CargoFormat {
 }
 
 function Invoke-Clippy {
-    return (Invoke-Cargo @("clippy", "--workspace", "--all-targets"))
+    return (Invoke-Cargo @("clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"))
 }
 
+# With UPDATE_SNAPSHOTS set, a picture that differs is overwritten and its test passes.
 function Invoke-CargoTest {
-    return (Invoke-Cargo @("test", "--workspace"))
+    $was = $env:UPDATE_SNAPSHOTS
+    $env:UPDATE_SNAPSHOTS = $null
+    try { return (Invoke-Cargo @("test", "--workspace", "--locked")) }
+    finally { $env:UPDATE_SNAPSHOTS = $was }
 }
 
 # Rustdoc lints only fire under rustdoc.
 function Invoke-CargoDoc {
-    return (Invoke-Cargo @("doc", "--workspace", "--no-deps", "--quiet"))
+    $was = $env:RUSTDOCFLAGS
+    $env:RUSTDOCFLAGS = "-D warnings"
+    try { return (Invoke-Cargo @("doc", "--workspace", "--no-deps", "--quiet", "--locked")) }
+    finally { $env:RUSTDOCFLAGS = $was }
 }
 
 function Invoke-CargoDeny {
@@ -589,45 +685,75 @@ function Invoke-CargoDeny {
     return (Invoke-Cargo @("deny", "check"))
 }
 
-Invoke-Step "no inline suppressions" { Test-NoSuppressions }
-Invoke-Step "no nested lint config" { Test-NoNestedConfig }
-Invoke-Step "nothing that emails anybody" { Test-NoMail }
-Invoke-Step "no attribution in tracked files" {
-    Invoke-Native "powershell.exe" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-        (Join-Path $PSScriptRoot "check-attribution.ps1"), "-Files")
+# git writes UTF-8, and PowerShell reads it in the console's old code page. The
+# console belongs to the terminal, so it gets that code page back.
+$codePage = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+
+    if ($Script:StagedOnly) {
+        $TrackedFiles = @(& git -c core.quotepath=off -C $Root diff --cached --name-only --diff-filter=ACMRT)
+    }
+    else {
+        $TrackedFiles = @(& git -c core.quotepath=off -C $Root ls-files)
+    }
+    if ($LASTEXITCODE -ne 0) { throw "git couldn't list the files to check." }
+    $TrackedFiles = @($TrackedFiles | Where-Object { $_ })
+
+    if ($Script:StagedOnly) {
+        $stale = @(Get-EditedSinceStaged)
+        if ($stale.Count -gt 0) {
+            Write-Host "  x changed after they were staged, so the commit isn't what would be checked:" -ForegroundColor Red
+            foreach ($s in $stale) { Write-Host "      $s" -ForegroundColor Red }
+            Write-Host "    Stage them again with git add." -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    Invoke-Step "no inline suppressions" { Test-NoSuppressions }
+    Invoke-Step "no nested lint config" { Test-NoNestedConfig }
+    Invoke-Step "nothing that emails anybody" { Test-NoMail }
+    Invoke-Step "no attribution in tracked files" {
+        Invoke-Native "powershell.exe" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            (Join-Path $PSScriptRoot "check-attribution.ps1"), "-Files")
+    }
+    Invoke-Step "windows is the only target" { Test-WindowsOnly }
+    Invoke-Step "no foreign names" { Test-NoForeignNames }
+    Invoke-Step "no host outside the allowlist" { Test-NoNewHosts }
+    Invoke-Step "nothing can update itself" { Test-NoSelfUpdate }
+    Invoke-Step "encodings" { Test-Encodings }
+    Invoke-Step "ruff (lint + format)" { Invoke-Ruff }
+    Invoke-Step "mypy" { Invoke-Mypy }
+    Invoke-Step "PSScriptAnalyzer" { Invoke-ScriptAnalyzerCheck }
+    Invoke-Step "PowerShell formatting" { Test-PowerShellFormat }
+    Invoke-Step "markdownlint" { Invoke-Markdownlint }
+    Invoke-Step "yamllint" { Invoke-Yamllint }
+    Invoke-Step "typos" { Invoke-Typos }
+    Invoke-Step "shellcheck (hook shims)" { Invoke-Shellcheck }
+    Invoke-Step "vulture (dead code)" { Invoke-Vulture }
+    Invoke-Step "rust format" { Invoke-CargoFormat }
+    if (-not $Script:StagedOnly) {
+        Invoke-Step "module self-checks" { Invoke-SelfChecks }
+        Invoke-Step "clippy" { Invoke-Clippy }
+        Invoke-Step "rust tests and snapshots" { Invoke-CargoTest }
+        Invoke-Step "rustdoc" { Invoke-CargoDoc }
+        Invoke-Step "cargo deny" { Invoke-CargoDeny }
+        Invoke-Step "dependency advisories" { Invoke-PipAudit }
+    }
+    Invoke-Step "comment strip round-trip" { Test-StripRoundTrip }
+    Invoke-Step "gitleaks (worktree + history)" { Invoke-Gitleaks }
+    Invoke-Step "secrets (project patterns)" { Test-Secrets }
+    Invoke-Step "VERSION agrees with runtime.json" { Invoke-Verifier "verify-version.ps1" }
+    Invoke-Step "requirements.txt is fully pinned" { Invoke-Verifier "verify-requirements-lock.ps1" }
+    Invoke-Step "startup path installs nothing" { Invoke-Verifier "verify-no-runtime-installs.ps1" }
 }
-Invoke-Step "windows is the only target" { Test-WindowsOnly }
-Invoke-Step "no foreign names" { Test-NoForeignNames }
-Invoke-Step "no host outside the allowlist" { Test-NoNewHosts }
-Invoke-Step "nothing can update itself" { Test-NoSelfUpdate }
-Invoke-Step "encodings" { Test-Encodings }
-Invoke-Step "ruff (lint + format)" { Invoke-Ruff }
-Invoke-Step "mypy" { Invoke-Mypy }
-Invoke-Step "PSScriptAnalyzer" { Invoke-ScriptAnalyzerCheck }
-Invoke-Step "PowerShell formatting" { Test-PowerShellFormat }
-Invoke-Step "markdownlint" { Invoke-Markdownlint }
-Invoke-Step "yamllint" { Invoke-Yamllint }
-Invoke-Step "typos" { Invoke-Typos }
-Invoke-Step "shellcheck (hook shims)" { Invoke-Shellcheck }
-Invoke-Step "vulture (dead code)" { Invoke-Vulture }
-Invoke-Step "module self-checks" { Invoke-SelfChecks }
-Invoke-Step "rust format" { Invoke-CargoFormat }
-Invoke-Step "clippy" { Invoke-Clippy }
-Invoke-Step "rust tests and snapshots" { Invoke-CargoTest }
-Invoke-Step "rustdoc" { Invoke-CargoDoc }
-Invoke-Step "cargo deny" { Invoke-CargoDeny }
-Invoke-Step "comment strip round-trip" { Test-StripRoundTrip }
-Invoke-Step "gitleaks (worktree + history)" { Invoke-Gitleaks }
-Invoke-Step "secrets (project patterns)" { Test-Secrets }
-Invoke-Step "dependency advisories" { Invoke-PipAudit }
-Invoke-Step "VERSION agrees with runtime.json" { Invoke-Verifier "verify-version.ps1" }
-Invoke-Step "requirements.txt is fully pinned" { Invoke-Verifier "verify-requirements-lock.ps1" }
-Invoke-Step "startup path installs nothing" { Invoke-Verifier "verify-no-runtime-installs.ps1" }
+finally { [Console]::OutputEncoding = $codePage }
 
 Write-Host ""
 if ($Failed.Count -gt 0) {
     Write-Host "FAILED: $($Failed -join ', ')" -ForegroundColor Red
     exit 1
 }
-Write-Host "all checks passed" -ForegroundColor Green
+if ($Script:StagedOnly) { Write-Host "the staged checks passed, and pre-push runs the rest" -ForegroundColor Green }
+else { Write-Host "all checks passed" -ForegroundColor Green }
 exit 0

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from common.check import check
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 WEAPONS: tuple[tuple[str, str, float, int], ...] = (
     ("Operator", "op", 0.08, 4),
@@ -71,102 +74,115 @@ KIND: dict[str, str] = {
     "strong map": "Map",
 }
 
+_WITHOUT_READS = ("encounter", "leaderboard", "rankTier", "previousRankTier", "previousRank")
+
 LEADERBOARD_MEANS = "Their place on the regional leaderboard."
 
 
-def tags_for(p: dict[str, Any], map_name: str | None) -> list[dict[str, str]]:
-    """Every tag this player has earned, most useful first."""
-    out: list[dict[str, str]] = []
-    if p.get("readsReady") is False:
-        return out
+def _tag(tag: str, why: str) -> dict[str, str]:
+    ranked = tag.startswith("#")
+    means = MEANS.get(tag, LEADERBOARD_MEANS if ranked else "")
+    return {"tag": tag, "why": why, "means": means, "kind": KIND.get(tag, "Rank" if ranked else "")}
 
-    def add(tag: str, why: str) -> None:
-        ranked = tag.startswith("#")
-        means = MEANS.get(tag, LEADERBOARD_MEANS if ranked else "")
-        kind = KIND.get(tag, "Rank" if ranked else "")
-        out.append({"tag": tag, "why": why, "means": means, "kind": kind})
 
-    h = p.get("habits") or {}
-    rounds = int(h.get("rounds") or 0)
-    matches = int(h.get("matches") or 0)
-    last = "their last game" if matches == 1 else f"their last {matches} games"
-
+def _weapon_tags(h: dict[str, Any], rounds: int, last: str) -> Iterator[dict[str, str]]:
     carried = h.get("carried") or {}
     for weapon, tag, share, least in WEAPONS:
         n = int(carried.get(weapon) or 0)
         if rounds and n >= least and n / rounds >= share:
-            add(tag, f"Carried the {weapon} in {n} of {rounds} rounds over {last}")
-
+            yield _tag(tag, f"Carried the {weapon} in {n} of {rounds} rounds over {last}")
     kills = int(h.get("kills") or 0)
     sheriff = int((h.get("killsWith") or {}).get("Sheriff") or 0)
     if kills >= 20 and sheriff >= 5 and sheriff / kills >= 0.15:
-        add("sheriff", f"{sheriff} of their {kills} kills with the Sheriff")
+        yield _tag("sheriff", f"{sheriff} of their {kills} kills with the Sheriff")
 
+
+def _round_tags(h: dict[str, Any], rounds: int) -> Iterator[dict[str, str]]:
     first, died = int(h.get("firstBloods") or 0), int(h.get("firstDeaths") or 0)
     if rounds >= ENOUGH_ROUNDS and (first + died) / rounds >= ENTRY_SHARE:
-        add(
+        yield _tag(
             "entry",
             f"In the round's first fight {first + died} times in {rounds} rounds and won {first}",
         )
-
     lost, forced = int(h.get("lostPistols") or 0), int(h.get("forced") or 0)
-    rounds_word = "round" if lost == 1 else "rounds"
+    pistols = f"{lost} lost pistol {'round' if lost == 1 else 'rounds'}"
     if lost and forced / lost >= FORCE_SHARE:
-        add("forces", f"Bought a gun after {forced} of {lost} lost pistol {rounds_word}")
+        yield _tag("forces", f"Bought a gun after {forced} of {pistols}")
     elif lost:
-        add("saves", f"Saved after {lost - forced} of {lost} lost pistol {rounds_word}")
+        yield _tag("saves", f"Saved after {lost - forced} of {pistols}")
 
+
+def _agent_tags(p: dict[str, Any], matches: int, last: str) -> Iterator[dict[str, str]]:
     agent = p.get("agent")
     top = [a for a in p.get("topAgents") or [] if isinstance(a, dict) and a.get("agent")]
-    if agent and matches >= 3 and top:
-        played = {str(a["agent"]): int(a.get("games") or 0) for a in top}
-        on = min(played.get(agent, 0), matches)
-        if on / matches >= ONE_TRICK_SHARE:
-            add("one-trick", f"{agent} in {on} of {last}")
-        elif agent not in played:
-            add("off main", f"{agent} isn't one they play most, mostly {top[0]['agent']}")
+    # "Unknown" is one valorant-api doesn't list yet, which can be their main.
+    if not agent or agent == "Unknown" or matches < 3 or not top:
+        return
+    played = {str(a["agent"]): int(a.get("games") or 0) for a in top}
+    on = min(played.get(agent, 0), matches)
+    if on / matches >= ONE_TRICK_SHARE:
+        yield _tag("one-trick", f"{agent} in {on} of {last}")
+    elif agent not in played:
+        yield _tag("off main", f"{agent} isn't one they play most, mostly {top[0]['agent']}")
 
+
+def _standing_tags(p: dict[str, Any], enc: dict[str, Any]) -> Iterator[dict[str, str]]:
+    """Give the tags for their form, your games against them, and their rank."""
     streak = p.get("streak") or {}
     run = int(streak.get("count") or 0)
     if run >= 3:
         won = str(streak.get("type") or "").upper().startswith("W")
-        add("hot" if won else "cold", f"{'Won' if won else 'Lost'} their last {run} games")
-
-    enc = p.get("encounter") or {}
+        yield _tag("hot" if won else "cold", f"{'Won' if won else 'Lost'} their last {run} games")
     against = int(enc.get("againstCount") or 0)
     if against >= 3:
         record = f"{int(enc.get('winsAgainst') or 0)}W-{int(enc.get('lossesAgainst') or 0)}L"
-        add("rival", f"Against you {against} times before, {record}")
-
+        yield _tag("rival", f"Against you {against} times before, {record}")
     place = int(p.get("leaderboard") or 0)
     if place > 0:
-        add(f"#{place}", f"#{place} on the leaderboard")
-
+        yield _tag(f"#{place}", f"#{place} on the leaderboard")
     now, before = int(p.get("rankTier") or 0), int(p.get("previousRankTier") or 0)
     if now >= 3 and before >= now + 3:
-        add("deranked", f"Was {p.get('previousRank')} last act")
+        yield _tag("deranked", f"Was {p.get('previousRank')} last act")
 
+
+def _feat_tags(h: dict[str, Any], rounds: int, matches: int, last: str) -> Iterator[dict[str, str]]:
     clutches = int(h.get("clutches") or 0)
     if clutches >= max(3, math.ceil(matches * CLUTCH_RATE)):
-        add("clutch", f"Won {clutches} clutches in {last}")
-
+        yield _tag("clutch", f"Won {clutches} clutches in {last}")
     aces = int(h.get("aces") or 0)
     if aces:
-        add("aced", f"Aced {'once' if aces == 1 else f'{aces} times'} in {last}")
-
+        yield _tag("aced", f"Aced {'once' if aces == 1 else f'{aces} times'} in {last}")
     plants = int(h.get("plants") or 0)
     if rounds >= ENOUGH_ROUNDS and plants >= 4 and plants / (rounds / 2) >= 0.3:
-        add("planter", f"Planted the spike {plants} times in {last}")
+        yield _tag("planter", f"Planted the spike {plants} times in {last}")
 
-    here = p.get("mapWinRate") or {}
+
+def _map_tags(here: dict[str, Any], map_name: str | None) -> Iterator[dict[str, str]]:
     games, rate = int(here.get("games") or 0), int(here.get("winRate") or 0)
     if map_name and games >= 3 and rate >= 67:
-        add("strong map", f"Won {rate}% of their last {games} games on {map_name}")
+        yield _tag("strong map", f"Won {rate}% of their last {games} games on {map_name}")
 
+
+def tags_for(p: dict[str, Any], map_name: str | None) -> list[dict[str, str]]:
+    """Every tag this player has earned, most useful first."""
+    if p.get("readsReady") is False:
+        # The rest come from their games, which aren't all read yet.
+        p = {key: p.get(key) for key in _WITHOUT_READS}
+    h = p.get("habits") or {}
+    rounds, matches = int(h.get("rounds") or 0), int(h.get("matches") or 0)
+    last = "their last game" if matches == 1 else f"their last {matches} games"
+    enc = p.get("encounter") or {}
+    out = [
+        *_weapon_tags(h, rounds, last),
+        *_round_tags(h, rounds),
+        *_agent_tags(p, matches, last),
+        *_standing_tags(p, enc),
+        *_feat_tags(h, rounds, matches, last),
+        *_map_tags(p.get("mapWinRate") or {}, map_name),
+    ]
     together = int(enc.get("withCount") or 0)
     if together >= 2:
-        add("teammate", f"On your side {together} times before")
-
+        out.append(_tag("teammate", f"On your side {together} times before"))
     return out
 
 
@@ -176,7 +192,6 @@ def attach(board: dict[str, Any]) -> dict[str, Any]:
         if isinstance(p, dict):
             p["autoTags"] = tags_for(p, board.get("map"))
             p.pop("habits", None)
-            p.pop("readsReady", None)
     return board
 
 
@@ -237,6 +252,8 @@ def _self_check() -> None:
 
     off = {**base, "agent": "Sage"}
     check("off main" in [t["tag"] for t in tags_for(off, None)])
+    unlisted = tags_for({**base, "agent": "Unknown"}, None)
+    check(not {"off main", "one-trick"} & {t["tag"] for t in unlisted}, unlisted)
     thin = {**off, "habits": {**base["habits"], "matches": 2}}
     check("off main" not in [t["tag"] for t in tags_for(thin, None)])
 
@@ -248,7 +265,8 @@ def _self_check() -> None:
     check("one-trick" in deep(15, 3) and "one-trick" not in deep(14, 3))
     check("clutch" not in deep(15, 3) and "clutch" in deep(15, 8))
 
-    check(tags_for({**base, "readsReady": False}, "Ascent") == [])
+    unread = tags_for({**base, "readsReady": False}, "Ascent")
+    check([t["tag"] for t in unread] == ["rival", "deranked"], unread)
 
     check(tags_for({}, None) == [])
 

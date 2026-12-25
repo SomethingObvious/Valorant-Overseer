@@ -1,10 +1,14 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
 use overseer_core::{Bridge, Game, Line, Player, Recent, Usual};
-use overseer_ui::{Face, caps_text, caps_width, colour, motion, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_text, caps_width};
+use overseer_ui::{colour, motion, size, space};
 
 use crate::board::{self, Side, paint};
+use crate::career::{ASK_AGAIN, FRESH};
 use crate::notes::Notes;
 use crate::{controls, header, view};
 
@@ -96,25 +100,31 @@ enum Past {
     Idle,
     Asking {
         id: u64,
-        kept: Option<Box<Recent>>,
+        kept: Option<Kept>,
     },
-    Have(Box<Recent>),
+    Have(Kept),
     Refused {
         why: String,
-        kept: Option<Box<Recent>>,
+        kept: Option<Kept>,
+        at: Instant,
     },
 }
+
+/// A list of games, and when to ask for a newer one.
+type Kept = (Box<Recent>, Instant);
 
 impl Past {
     fn shown(&self) -> Option<&Recent> {
         match self {
-            Self::Have(games) => Some(games),
-            Self::Asking { kept, .. } | Self::Refused { kept, .. } => kept.as_deref(),
+            Self::Have((games, _)) => Some(games),
+            Self::Asking { kept, .. } | Self::Refused { kept, .. } => {
+                kept.as_ref().map(|(games, _)| &**games)
+            }
             Self::Idle => None,
         }
     }
 
-    fn into_kept(self) -> Option<Box<Recent>> {
+    fn into_kept(self) -> Option<Kept> {
         match self {
             Self::Have(games) => Some(games),
             Self::Asking { kept, .. } | Self::Refused { kept, .. } => kept,
@@ -126,6 +136,8 @@ impl Past {
 #[derive(Debug, Default)]
 pub(crate) struct History {
     past: Past,
+    /// The account signed in when the games were asked for, once known.
+    whose: Option<String>,
     open: HashSet<String>,
     pub(crate) notes: Notes,
 }
@@ -138,13 +150,33 @@ impl History {
         }
     }
 
-    pub(crate) fn ask(&mut self, bridge: &Bridge, live: bool) {
+    /// Asks for the games of whoever is signed in, `me` when that's known.
+    pub(crate) fn ask(&mut self, bridge: &Bridge, live: bool, me: Option<&str>) {
+        let _others = self.not_mine(me);
         if !live {
             return;
         }
         let kept = std::mem::take(&mut self.past).into_kept();
         let id = bridge.ask("history", serde_json::json!({ "count": GAMES }));
         self.past = Past::Asking { id, kept };
+    }
+
+    /// Drops the games of an account other than `me`. True when yours should be asked for.
+    pub(crate) fn not_mine(&mut self, me: Option<&str>) -> bool {
+        let Some(me) = me.filter(|me| self.whose.as_deref() != Some(me)) else {
+            return false;
+        };
+        // Asked for before anybody was known, saved games are a guess at whose to show.
+        let guessed = match &self.past {
+            Past::Asking { .. } => true,
+            past => past.shown().is_some_and(|games| games.saved_at.is_some()),
+        };
+        let others = self.whose.replace(me.to_owned()).is_some() || guessed;
+        if others {
+            self.past = Past::Idle;
+            self.open.clear();
+        }
+        others
     }
 
     pub(crate) const fn waiting_on(&self, id: u64) -> bool {
@@ -159,15 +191,31 @@ impl History {
         let kept = std::mem::take(&mut self.past).into_kept();
         self.past = match read {
             Ok(games) => {
-                if self.open.is_empty()
+                let due = Instant::now() + lasts(&games, kept.as_ref().map(|(old, _)| &**old));
+                if kept.is_none()
+                    && self.open.is_empty()
                     && let Some(id) = games.games.first().and_then(|g| g.match_id.clone())
                 {
                     self.open.insert(id);
                 }
-                Past::Have(Box::new(games))
+                Past::Have((Box::new(games), due))
             }
-            Err(why) => Past::Refused { why, kept },
+            Err(why) => Past::Refused {
+                why,
+                kept,
+                at: Instant::now(),
+            },
         };
+    }
+
+    /// How long until History is worth asking for again.
+    pub(crate) fn asks_again(&self) -> Option<Duration> {
+        let due = match &self.past {
+            Past::Have((_, due)) => *due,
+            Past::Refused { at, .. } => *at + ASK_AGAIN,
+            Past::Idle | Past::Asking { .. } => return None,
+        };
+        Some(due.saturating_duration_since(Instant::now()))
     }
 
     #[cfg(test)]
@@ -188,6 +236,7 @@ impl History {
     pub(crate) fn show(&mut self, ui: &mut Ui, now_ms: i64, live: bool) -> bool {
         let mut noted = false;
         ScrollArea::vertical()
+            .id_salt("history")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(space::LG);
@@ -219,24 +268,54 @@ impl History {
     fn status(&self, live: bool, now_ms: i64) -> Option<String> {
         match &self.past {
             Past::Idle if !live => Some("Waiting for the backend to connect.".to_owned()),
-            Past::Refused { why, kept: None } => Some(why.clone()),
-            Past::Refused { why, kept: Some(_) } => Some(format!(
+            Past::Asking { kept: None, .. } => Some("Loading your games.".to_owned()),
+            Past::Refused {
+                why, kept: None, ..
+            } => Some(why.clone()),
+            Past::Refused {
+                why, kept: Some(_), ..
+            } => Some(format!(
                 "Couldn't load newer games, so these are the ones from before. {why}"
             )),
-            Past::Have(games) if games.games.is_empty() => {
-                Some("There are no games on this account yet.".to_owned())
-            }
-            Past::Have(games) if games.saved_at.is_some() => Some(format!(
-                "VALORANT isn't open or Riot can't be reached, so these are your saved games. The newest ended {}.",
-                kept_ago(now_ms, games.saved_at)
-            )),
-            Past::Have(games) if games.partial => Some(format!(
-                "Riot is limiting requests, so {} of {} came back. Open History again in a minute for the rest.",
-                games.games.len(),
-                games.asked.unwrap_or(GAMES)
-            )),
-            Past::Idle | Past::Asking { .. } | Past::Have(_) => None,
+            Past::Idle => None,
+            Past::Have((games, _))
+            | Past::Asking {
+                kept: Some((games, _)),
+                ..
+            } => said_of(games, now_ms),
         }
+    }
+}
+
+/// How long a list stands.
+// A saved one or a short one may have more to it in a minute. One that's still
+// short after that may be missing games Riot no longer has.
+fn lasts(games: &Recent, before: Option<&Recent>) -> Duration {
+    let fuller = before.is_none_or(|old| !old.partial || games.games.len() > old.games.len());
+    if games.saved_at.is_some() || (games.partial && fuller) {
+        ASK_AGAIN
+    } else {
+        FRESH
+    }
+}
+
+fn said_of(games: &Recent, now_ms: i64) -> Option<String> {
+    let listed = games.asked.is_some_and(|asked| asked > 0);
+    if games.saved_at.is_some() {
+        Some(format!(
+            "VALORANT isn't open or Riot can't be reached, so these are your saved games. The newest ended {}.",
+            kept_ago(now_ms, games.saved_at)
+        ))
+    } else if games.partial || (games.games.is_empty() && listed) {
+        Some(format!(
+            "Riot didn't send every game, so {} of {} came back. Overseer tries again between matches while History is open.",
+            games.games.len(),
+            games.asked.unwrap_or(GAMES)
+        ))
+    } else if games.games.is_empty() {
+        Some("There are no games on this account yet.".to_owned())
+    } else {
+        None
     }
 }
 
@@ -342,10 +421,17 @@ fn note(ui: &mut Ui, game: &Game, notes: &mut Notes) -> bool {
     };
     let open_id = egui::Id::new(("game-note-open", id));
     let text_id = egui::Id::new(("game-note", id));
-    let writing = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut writing = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let had_focus = ui.data(|d| d.get_temp::<bool>(text_id)).unwrap_or(false);
+    // A folded game isn't drawn, so its box can lose the keyboard unseen.
+    let left = writing && had_focus && !ui.memory(|m| m.has_focus(text_id));
+    if left {
+        writing = false;
+        close(ui, open_id, text_id);
+    }
     let mut kept = notes.get(id);
     ui.add_space(space::SM);
-    let mut done = false;
+    let mut done = left;
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(space::XL as i8, 0))
         .show(ui, |ui| {
@@ -363,7 +449,7 @@ fn note(ui: &mut Ui, game: &Game, notes: &mut Notes) -> bool {
                 text_id,
             );
             // Focus goes in once the box exists, on the frame it first shows.
-            if !ui.data(|d| d.get_temp::<bool>(text_id).unwrap_or(false)) {
+            if !had_focus {
                 response.request_focus();
                 ui.data_mut(|d| d.insert_temp(text_id, true));
             }
@@ -384,16 +470,19 @@ fn note(ui: &mut Ui, game: &Game, notes: &mut Notes) -> bool {
                     |ui| controls::button(ui, "Done", controls::Tone::Primary, true).clicked(),
                 )
                 .inner;
-            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if finished || escaped || response.lost_focus() {
-                ui.data_mut(|d| {
-                    d.insert_temp(open_id, false);
-                    d.insert_temp(text_id, false);
-                });
+            if finished || response.lost_focus() {
+                close(ui, open_id, text_id);
                 done = true;
             }
         });
     done
+}
+
+fn close(ui: &Ui, open_id: egui::Id, text_id: egui::Id) {
+    ui.data_mut(|d| {
+        d.insert_temp(open_id, false);
+        d.insert_temp(text_id, false);
+    });
 }
 
 fn written(ui: &mut Ui, text: &str) -> egui::Response {
@@ -420,8 +509,9 @@ fn written(ui: &mut Ui, text: &str) -> egui::Response {
         return response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     let pad = vec2(space::LG, space::MD);
-    let galley = ui.painter().layout(
-        text.to_owned(),
+    let galley = overseer_ui::text::prose(
+        ui.painter(),
+        text,
         Face::Body.at(size::BODY),
         colour::TEXT,
         2.0f32.mul_add(-pad.x, width),
@@ -487,8 +577,9 @@ fn against(ui: &mut Ui, game: &Game) {
     );
     let games = usual.games.unwrap_or_default();
     let over = format!(
-        "Your {games} {} games before this one",
-        game.mode.as_deref().unwrap_or("earlier")
+        "Your {games} {} {} before this one",
+        game.mode.as_deref().unwrap_or("earlier"),
+        if games == 1 { "game" } else { "games" }
     );
     let sub = caps_text(
         painter,
@@ -500,13 +591,13 @@ fn against(ui: &mut Ui, game: &Game) {
     );
     let mut x = rect.right() - space::LG;
     let limit = said.right().max(sub.right()) + space::LG;
-    for (head, now, then, unit) in figures(you, usual).into_iter().rev() {
-        let (Some(now), Some(then)) = (now, then) else {
-            continue;
-        };
-        if x - AGAINST_WIDE < limit {
-            break;
-        }
+    let fit = ((x - limit) / AGAINST_WIDE).max(0.0) as usize;
+    let mut known: Vec<_> = figures(you, usual)
+        .into_iter()
+        .filter_map(|(head, now, then, unit)| Some((head, now?, then?, unit)))
+        .collect();
+    known.truncate(fit);
+    for (head, now, then, unit) in known.into_iter().rev() {
         compared(painter, (x, rect.top()), head, (now, then), unit);
         x -= AGAINST_WIDE;
     }
@@ -541,6 +632,18 @@ impl Unit {
         }
     }
 
+    /// A difference with its sign, or none when it rounds away to nothing.
+    fn write_gap(self, gap: f64) -> String {
+        let size = self.write(gap.abs());
+        if !size.contains(|c| ('1'..='9').contains(&c)) {
+            size
+        } else if gap < 0.0 {
+            format!("-{size}")
+        } else {
+            format!("+{size}")
+        }
+    }
+
     const fn even(self) -> f64 {
         match self {
             Self::Ratio => 0.05,
@@ -564,7 +667,6 @@ fn compared(
     } else {
         colour::ENEMY
     };
-    let sign = if gap < 0.0 { "-" } else { "+" };
     let _head = caps_text(
         painter,
         pos2(x, top + 12.0),
@@ -576,7 +678,7 @@ fn compared(
     let numbers = Face::Number.at(size::BODY + 1.0);
     let moved = paint::numeral(
         painter,
-        &format!("{sign}{}", unit.write(gap.abs())),
+        &unit.write_gap(gap),
         pos2(x, top + 32.0),
         &numbers,
         tint,
@@ -626,6 +728,18 @@ const ACS_WIDE: f32 = 52.0;
 const KDA_WIDE: f32 = 108.0;
 const SCORE_WIDE: f32 = 88.0;
 
+/// How many figures fit in `room`: the score, your agent, the RR, K/D/A, ACS and the rank.
+fn shown(room: f32) -> usize {
+    let mut left = room + space::XL;
+    [SCORE_WIDE, CROP, RR_WIDE, KDA_WIDE, ACS_WIDE, RANK_WIDE]
+        .iter()
+        .take_while(|wide| {
+            left -= *wide + space::XL;
+            left > 0.0
+        })
+        .count()
+}
+
 fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32, f32)) {
     let end = rect.right() - space::LG;
     chevron_turned(
@@ -635,22 +749,24 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
         colour::TEXT_DIM,
     );
     let rr = end - 10.0 - space::XXL;
-    let fits = |right: f32, wide: f32| right - wide > limit + space::LG;
-    let rank_at = rr - RR_WIDE - space::XL;
-    let ranked = game.tier_after.is_some_and(|t| t >= 3) && fits(rank_at, RANK_WIDE);
+    let shown = shown(rr - limit - space::LG);
+    let ranked = game.tier_after.is_some_and(|t| t >= 3) && shown > 5;
+    // Each place starts where the one to its right ends, when that's drawn.
+    let after = |x: f32, wide: f32, drawn: bool| if drawn { x - wide - space::XL } else { x };
+    let rank_at = after(rr, RR_WIDE, shown > 2);
+    let acs = after(rank_at, RANK_WIDE, ranked);
+    let line_at = after(acs, ACS_WIDE, shown > 4);
+    let agent = after(line_at, KDA_WIDE, shown > 3);
+    let score_at = after(agent, CROP, shown > 1);
+    if shown > 0 {
+        score(painter, (score_at, rect), game);
+    }
     if ranked {
         rank_after(painter, (rank_at, rect), game);
     }
-    let acs = if ranked {
-        rank_at - RANK_WIDE - space::XL
-    } else {
-        rr - RR_WIDE - space::XL
-    };
-    let line_at = acs - ACS_WIDE - space::XL;
-    let agent = line_at - KDA_WIDE - space::XL;
-    let score_at = agent - CROP - space::XL;
-    if let Some(change) = game.rr_delta
-        && fits(rr, RR_WIDE)
+    let placing = game.tier_after.is_some_and(|t| t < 3);
+    if let Some(change) = game.rr_delta.filter(|_| !placing)
+        && shown > 2
     {
         let tint = match change.signum() {
             1 => colour::ALLY,
@@ -667,11 +783,11 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
     let Some(you) = game.players.iter().find(|p| p.is_subject) else {
         return;
     };
-    if fits(acs, ACS_WIDE) {
+    if shown > 4 {
         let value = you.acs.map_or_else(|| "-".to_owned(), |n| n.to_string());
         figure(painter, (acs, rect), (&value, "ACS"), colour::TEXT_STRONG);
     }
-    if fits(line_at, KDA_WIDE) {
+    if shown > 3 {
         figure(
             painter,
             (line_at, rect),
@@ -679,13 +795,10 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
             colour::TEXT_STRONG,
         );
     }
-    if fits(agent, CROP) {
+    if shown > 1 {
         let face =
             Rect::from_min_size(pos2(agent - CROP, rect.center().y - 15.0), vec2(CROP, 30.0));
         paint::crop(painter, &stand_in(you), face);
-    }
-    if fits(score_at, SCORE_WIDE) {
-        score(painter, (score_at, rect), game);
     }
 }
 
@@ -839,55 +952,70 @@ fn chevron_turned(painter: &egui::Painter, c: Pos2, turned: f32, tint: Color32) 
 
 fn scoreboard(ui: &mut Ui, game: &Game) {
     let width = 2.0f32.mul_add(-space::XL, ui.available_width());
-    let columns = fitting(width);
-    let mine = game.your_team.as_deref();
-    let sides: HashSet<&str> = game
-        .players
-        .iter()
-        .filter_map(|p| p.team.as_deref())
-        .collect();
+    let fitted = fitting(width);
     ui.add_space(space::SM);
-    if sides.len() == 2 && mine.is_some() {
-        let (ours, theirs): (Vec<&Line>, Vec<&Line>) =
-            game.players.iter().partition(|p| p.team.as_deref() == mine);
-        block(ui, ("Your Team", colour::ALLY, Side::Ally), &ours, columns);
-        block(
-            ui,
-            ("Enemy Team", colour::ENEMY, Side::Enemy),
-            &theirs,
-            columns,
-        );
+    if let Some((ours, theirs)) = sides(game) {
+        let playing = game.your_team.as_deref().is_some_and(board::is_side);
+        let (first, second) = if playing {
+            ("Your Team", "Enemy Team")
+        } else {
+            ("Blue Team", "Red Team")
+        };
+        block(ui, (first, colour::ALLY, Side::Ally), &ours, fitted);
+        block(ui, (second, colour::ENEMY, Side::Enemy), &theirs, fitted);
     } else {
         let everybody: Vec<&Line> = game.players.iter().collect();
         block(
             ui,
             ("The Lobby", colour::TEXT_STRONG, Side::Enemy),
             &everybody,
-            columns,
+            fitted,
         );
     }
 }
 
-fn fitting(width: f32) -> &'static [Column] {
-    let mut keep = COLUMNS.len();
-    while keep > 0
-        && CROP
-            + NAME
-            + STANDING
-            + COLUMNS.iter().take(keep).map(|c| c.width).sum::<f32>()
-            + space::LG
-            > width
-    {
-        keep -= 1;
-    }
-    COLUMNS.get(..keep).unwrap_or(&[])
+/// Your team and the other one, which is Red when you watched. An observer is on neither.
+fn sides(game: &Game) -> Option<(Vec<&Line>, Vec<&Line>)> {
+    let mine = game.your_team.as_deref()?;
+    let ours = if board::is_side(mine) { mine } else { "Blue" };
+    let (ours, theirs): (Vec<&Line>, Vec<&Line>) = game
+        .players
+        .iter()
+        .filter(|p| p.team.as_deref().is_some_and(board::is_side))
+        .partition(|p| p.team.as_deref() == Some(ours));
+    (!ours.is_empty() && !theirs.is_empty()).then_some((ours, theirs))
 }
+
+/// The columns that fit, and the room for times met, rank and peak before them.
+type Fitted = (&'static [Column], f32);
+
+/// Times met, rank and peak go when they would cost K, D, A, K/D or ACS.
+fn fitting(width: f32) -> Fitted {
+    let most = |standing: f32| {
+        let mut left = width - (CROP + NAME + standing + space::LG);
+        COLUMNS
+            .iter()
+            .take_while(|c| {
+                left -= c.width;
+                left >= 0.0
+            })
+            .count()
+    };
+    let (keep, standing) = match most(STANDING) {
+        keep if keep >= FIRST => (keep, STANDING),
+        _ => (most(0.0), 0.0),
+    };
+    (COLUMNS.get(..keep).unwrap_or(&[]), standing)
+}
+
+/// How many columns come before anybody's standing: K, D, A, K/D and ACS.
+const FIRST: usize = 5;
 
 fn block(
     ui: &mut Ui,
     (title, tint, side): (&str, Color32, Side),
     players: &[&Line],
-    columns: &[Column],
+    (columns, standing): Fitted,
 ) {
     let (outer, _response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
@@ -923,7 +1051,10 @@ fn block(
             ("Met", met_right(x), Align2::RIGHT_CENTER),
             ("Rank", x - RANK - RANK, Align2::LEFT_CENTER),
             ("Peak", x - RANK, Align2::LEFT_CENTER),
-        ] {
+        ]
+        .into_iter()
+        .filter(|_| standing > 0.0)
+        {
             let _head = caps_text(
                 painter,
                 pos2(at, rect.center().y + 1.0),
@@ -937,13 +1068,14 @@ fn block(
     for (n, player) in players.iter().enumerate() {
         let id = ui.id().with(("history-line", n, title));
         motion::arrive(ui, id, motion::stagger(n, players.len()), |ui| {
-            line(ui, player, side, columns, n.is_multiple_of(2));
+            let stripe = n.is_multiple_of(2);
+            line(ui, player, (side, stripe), (columns, standing));
         });
     }
     ui.add_space(space::MD);
 }
 
-fn line(ui: &mut Ui, player: &Line, side: Side, columns: &[Column], stripe: bool) {
+fn line(ui: &mut Ui, player: &Line, (side, stripe): (Side, bool), (columns, standing): Fitted) {
     let (outer, _response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let rect = outer.shrink2(vec2(space::XL, 0.0));
@@ -975,19 +1107,21 @@ fn line(ui: &mut Ui, player: &Line, side: Side, columns: &[Column], stripe: bool
         x -= column.width;
     }
     let middle = rect.center().y;
-    rank(
-        painter,
-        (player.tier, player.rank.as_deref()),
-        pos2(x - RANK - RANK, middle),
-        player.is_subject,
-    );
-    rank(
-        painter,
-        (player.peak, player.peak_rank.as_deref()),
-        pos2(x - RANK, middle),
-        player.is_subject,
-    );
-    if let Some(met) = player.met.filter(|&n| n > 0) {
+    if standing > 0.0 {
+        rank(
+            painter,
+            (player.tier, player.rank.as_deref()),
+            pos2(x - RANK - RANK, middle),
+            player.is_subject,
+        );
+        rank(
+            painter,
+            (player.peak, player.peak_rank.as_deref()),
+            pos2(x - RANK, middle),
+            player.is_subject,
+        );
+    }
+    if let Some(met) = player.met.filter(|&n| n > 0 && standing > 0.0) {
         let _met = paint::numeral(
             painter,
             &format!("{met}x"),
@@ -999,7 +1133,7 @@ fn line(ui: &mut Ui, player: &Line, side: Side, columns: &[Column], stripe: bool
     name(
         painter,
         &face,
-        (rect.left() + CROP + space::LG, x - STANDING - space::LG),
+        (rect.left() + CROP + space::LG, x - standing - space::LG),
         rect.center().y,
         player.is_subject,
     );
@@ -1131,26 +1265,53 @@ pub(crate) fn ago(now_ms: i64, then_ms: i64) -> String {
     }
     let minutes = (now_ms - then_ms).max(0) as f64 / 60_000.0;
     let hours = minutes / 60.0;
-    let days = hours / 24.0;
-    let count = |n: f64, unit: &str| {
-        let n = n.floor();
-        if n <= 1.0 {
-            format!("1 {unit} ago")
-        } else {
-            format!("{n} {unit}s ago")
-        }
-    };
     if minutes < 1.0 {
         "Just now".to_owned()
     } else if hours < 1.0 {
-        count(minutes, "minute")
-    } else if days < 1.0 {
-        count(hours, "hour")
+        some_ago(minutes, "minute")
+    } else if hours < 24.0 {
+        some_ago(hours, "hour")
+    } else {
+        let day = |ms: i64| overseer_native::local_day(ms.div_euclid(1000)).map(day_number);
+        // By the calendar, as 30 hours ago can be two days back.
+        let days = day(now_ms)
+            .zip(day(then_ms))
+            .map_or(hours / 24.0, |(now, then)| (now - then) as f64);
+        days_ago(hours, days)
+    }
+}
+
+// The day the clocks go back has 25 hours in it, so 24 of them can still be today.
+fn days_ago(hours: f64, days: f64) -> String {
+    if days < 1.0 {
+        some_ago(hours, "hour")
     } else if days < 2.0 {
         "Yesterday".to_owned()
     } else {
-        count(days, "day")
+        some_ago(days, "day")
     }
+}
+
+fn some_ago(n: f64, unit: &str) -> String {
+    let n = n.floor();
+    if n <= 1.0 {
+        format!("1 {unit} ago")
+    } else {
+        format!("{n} {unit}s ago")
+    }
+}
+
+/// Days since a fixed one long ago, so two dates can be counted between.
+// The year starts in March here, which puts a leap day at its end.
+fn day_number((year, month, day): (u16, u16, u16)) -> i64 {
+    let (year, month) = (i64::from(year), i64::from(month));
+    let (year, month) = if month < 3 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    365 * year + leaps + (153 * month + 2).div_euclid(5) + i64::from(day)
 }
 
 /// A week, in milliseconds. Past it a count of days reads worse than a date.
@@ -1171,7 +1332,196 @@ fn dated(now_ms: i64, then_ms: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Past};
+    use super::{ASK_AGAIN, FRESH, History, Past, Unit, ago, day_number, days_ago, fitting, shown};
+    use overseer_ui::space;
+
+    #[test]
+    fn another_accounts_games_are_not_shown_as_yours() {
+        let mut history = History::showing(serde_json::json!({ "games": [] }));
+        assert!(!history.not_mine(None), "nobody known to be signed in yet");
+        assert!(!history.not_mine(Some("a")), "a is the first one known");
+        assert!(!history.not_mine(Some("a")));
+        assert!(history.past.shown().is_some());
+        history.open.insert("a's game".to_owned());
+        assert!(history.not_mine(Some("b")), "worth asking for b's");
+        assert!(history.open.is_empty(), "b's newest opens in its place");
+        assert!(history.past.shown().is_none());
+        assert!(!history.not_mine(Some("b")), "only once");
+
+        let mut history = History::showing(serde_json::json!({ "games": [], "savedAt": 5.0 }));
+        assert!(history.not_mine(Some("a")), "whose they were was a guess");
+        assert!(history.past.shown().is_none());
+    }
+
+    #[test]
+    fn games_riot_listed_are_not_no_games() {
+        let says = |asked: u32, partial: bool| {
+            History::showing(serde_json::json!({
+                "games": [], "asked": asked, "partial": partial,
+            }))
+            .status(true, 0)
+            .unwrap_or_default()
+        };
+        assert!(says(1, true).contains("0 of 1 came back"));
+        assert!(says(1, false).contains("0 of 1 came back"));
+        assert!(says(0, false).contains("no games on this account"));
+    }
+
+    #[test]
+    fn a_lost_connection_stops_the_loading_words() {
+        let mut history = History {
+            past: Past::Asking { id: 1, kept: None },
+            ..History::default()
+        };
+        history.reconnected();
+        let said = history.status(false, 0);
+        assert_eq!(said.as_deref(), Some("Waiting for the backend to connect."));
+    }
+
+    #[test]
+    fn an_observer_does_not_mix_the_teams() {
+        let split = |yours: &str, teams: &[&str]| {
+            let line = |team: &&str| super::Line {
+                team: Some((*team).to_owned()),
+                ..super::Line::default()
+            };
+            let game = super::Game {
+                your_team: Some(yours.to_owned()),
+                players: teams.iter().map(line).collect(),
+                ..super::Game::default()
+            };
+            super::sides(&game).map(|(ours, theirs)| (ours.len(), theirs.len()))
+        };
+        assert_eq!(
+            split("Red", &["Red", "Blue", "Blue", "Neutral"]),
+            Some((1, 2))
+        );
+        assert_eq!(
+            split("Neutral", &["Red", "Blue", "Blue", "Neutral"]),
+            Some((2, 1))
+        );
+        assert_eq!(
+            split("a", &["a", "b", "c"]),
+            None,
+            "a deathmatch is one lobby"
+        );
+    }
+
+    #[test]
+    fn the_first_load_says_so() {
+        let history = History {
+            past: Past::Asking { id: 1, kept: None },
+            ..History::default()
+        };
+        assert_eq!(
+            history.status(true, 0).as_deref(),
+            Some("Loading your games.")
+        );
+    }
+
+    #[test]
+    fn yesterday_goes_by_the_calendar() {
+        const HOUR: i64 = 3_600_000;
+        let now = 1_796_000_000_000;
+        for back in 24..160 {
+            let then = now - back * HOUR;
+            let mut dates: Vec<_> = (0..=back)
+                .filter_map(|h| overseer_native::local_day((now - h * HOUR).div_euclid(1000)))
+                .collect();
+            dates.dedup();
+            let expected = match dates.len() - 1 {
+                0 => format!("{back} hours ago"),
+                1 => "Yesterday".to_owned(),
+                days => format!("{days} days ago"),
+            };
+            assert_eq!(ago(now, then), expected, "{back} hours back");
+        }
+        assert_eq!(ago(now, now - 23 * HOUR), "23 hours ago");
+        assert_eq!(days_ago(24.3, 0.0), "24 hours ago");
+        assert_eq!(days_ago(24.3, 1.0), "Yesterday");
+    }
+
+    #[test]
+    fn a_narrow_row_keeps_the_score() {
+        assert_eq!(shown(1000.0), 6);
+        assert_eq!(
+            shown(space::XL.mul_add(5.0, 495.0)),
+            5,
+            "the rank goes first"
+        );
+        assert_eq!(
+            shown(space::XL.mul_add(1.0, 150.0)),
+            2,
+            "the score and the agent"
+        );
+        assert_eq!(shown(90.0), 1);
+        assert_eq!(shown(80.0), 0);
+    }
+
+    #[test]
+    fn a_list_left_open_catches_up() {
+        let left = |recent: serde_json::Value| History::showing(recent).asks_again();
+        let saved = left(serde_json::json!({ "games": [], "savedAt": 1.0 }));
+        assert!(saved.is_some_and(|left| left <= ASK_AGAIN));
+        let live = left(serde_json::json!({ "games": [] }));
+        assert!(live.is_some_and(|left| left > ASK_AGAIN && left <= FRESH));
+    }
+
+    #[test]
+    fn a_game_riot_never_sends_is_not_asked_for_every_minute() {
+        let mut history = History::default();
+        let mut wait = |games: usize| {
+            let games = vec![serde_json::json!({}); games];
+            let kept = std::mem::take(&mut history.past).into_kept();
+            history.past = Past::Asking { id: 1, kept };
+            history.answered(Ok(serde_json::json!({ "games": games, "partial": true })));
+            history.asks_again().is_some_and(|left| left <= ASK_AGAIN)
+        };
+        assert!(wait(18), "a minute at first");
+        assert!(!wait(18), "nothing new came");
+        assert!(!wait(18));
+        assert!(wait(19), "more are coming in");
+    }
+
+    #[test]
+    fn a_newer_list_leaves_the_closed_games_closed() {
+        let games = || serde_json::json!({ "games": [{ "matchId": "a" }] });
+        let mut history = History::showing(games());
+        assert!(history.open.contains("a"), "the newest opens at first");
+        history.open.clear();
+        let kept = std::mem::take(&mut history.past).into_kept();
+        history.past = Past::Asking { id: 1, kept };
+        history.answered(Ok(games()));
+        assert!(history.open.is_empty());
+    }
+
+    #[test]
+    fn dates_are_counted_over_months_and_leap_days() {
+        let apart = |a, b| day_number(b) - day_number(a);
+        assert_eq!(apart((2026, 12, 31), (2027, 1, 1)), 1);
+        assert_eq!(apart((2026, 2, 28), (2026, 3, 1)), 1);
+        assert_eq!(apart((2028, 2, 28), (2028, 3, 1)), 2);
+        assert_eq!(apart((2026, 1, 1), (2027, 1, 1)), 365);
+    }
+
+    #[test]
+    fn a_difference_that_rounds_away_has_no_sign() {
+        assert_eq!(Unit::Whole.write_gap(-0.4), "0");
+        assert_eq!(Unit::Share.write_gap(0.3), "0%");
+        assert_eq!(Unit::Ratio.write_gap(-0.004), "0.00");
+        assert_eq!(Unit::Ratio.write_gap(-0.05), "-0.05");
+        assert_eq!(Unit::Whole.write_gap(12.0), "+12");
+    }
+
+    #[test]
+    fn a_narrow_scoreboard_keeps_the_game_over_the_ranks() {
+        for width in (440..1400).step_by(20) {
+            let (columns, standing) = fitting(width as f32);
+            assert!(columns.len() >= 5, "{width} wide loses ACS");
+            assert!(standing == 0.0 || width > 700, "{width} wide");
+        }
+        assert!(fitting(1200.0).1 > 0.0);
+    }
 
     #[test]
     fn a_failed_refresh_keeps_the_games_from_before() {
@@ -1190,5 +1540,57 @@ mod tests {
                 .status(true, 0)
                 .is_some_and(|said| said.contains("from before"))
         );
+    }
+
+    /// The box is open and has the keyboard after `act`, and whether it closed itself.
+    fn box_after(act: impl Fn(&mut egui_kittest::Harness<'_, (bool, bool, super::Notes)>)) -> bool {
+        use egui_kittest::kittest::Queryable as _;
+        let game = super::Game {
+            match_id: Some("m1".to_owned()),
+            ..super::Game::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(500.0, 300.0))
+            .build_ui_state(
+                move |ui, state: &mut (bool, bool, super::Notes)| {
+                    if state.0 {
+                        state.1 |= super::note(ui, &game, &mut state.2);
+                    }
+                },
+                (false, false, super::Notes::default()),
+            );
+        overseer_ui::fonts::install_fonts(&harness.ctx);
+        harness.state_mut().0 = true;
+        harness.run();
+        harness.get_by_label("Add a note").click();
+        harness.run();
+        assert!(
+            harness.ctx.text_edit_focused(),
+            "it opens with the keyboard"
+        );
+        assert!(!harness.state().1);
+        act(&mut harness);
+        harness.run();
+        assert!(!harness.ctx.text_edit_focused());
+        harness.query_by_label("Add a note").is_some() && harness.state().1
+    }
+
+    #[test]
+    fn a_note_box_closes_once_it_loses_the_keyboard() {
+        assert!(box_after(|h| h.key_press(egui::Key::Escape)));
+        assert!(
+            box_after(|h| {
+                h.drag_at(egui::pos2(250.0, 290.0));
+                h.drop_at(egui::pos2(250.0, 290.0));
+            }),
+            "a click away"
+        );
+        let folded = box_after(|h| {
+            h.state_mut().0 = false;
+            h.key_press(egui::Key::Escape);
+            h.run();
+            h.state_mut().0 = true;
+        });
+        assert!(folded, "folded while writing");
     }
 }

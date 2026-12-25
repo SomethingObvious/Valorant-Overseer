@@ -1,16 +1,12 @@
 use egui::{CentralPanel, Panel, Rect, Ui};
-use overseer_core::Status;
-
-use crate::board::{self, Place, Scene, Side};
-use crate::notes;
-use crate::overlay;
-use crate::settings::{self, Discord, Quality, Welcome};
-use crate::{panel, view};
 use overseer_ui::{self, colour, motion, space};
 
+use super::split::panel_width;
 use super::waiting::empty;
-use super::{Empty, Overseer, RESTATE, Screen, panel_width};
-use crate::board::Asked;
+use super::{Empty, Overseer, RESTATE, Screen};
+use crate::board::{self, Asked, Place, Scene, Side};
+use crate::settings::{self, Discord, Quality, Welcome};
+use crate::{notes, overlay, panel, view};
 
 impl Overseer {
     pub(super) fn detail(&mut self, ui: &mut Ui, width: f32) -> Rect {
@@ -37,33 +33,38 @@ impl Overseer {
                     .as_ref()
                     .map_or_else(|| self.current(), |kept| kept.players.first())
                     .and_then(|p| p.puuid.clone());
-                let settled = ui.ctx().animate_value_with_time(
+                let over = self.pace(motion::QUICK) / 2.0;
+                let mut settled = ui.ctx().animate_value_with_time(
                     egui::Id::new("panel-subject"),
-                    f32::from(wanted == self.panel_showing),
-                    self.pace(motion::QUICK) / 2.0,
+                    f32::from(wanted == self.picks.panel_showing),
+                    over,
                 );
-                if settled <= 0.02 && wanted != self.panel_showing {
-                    self.panel_showing = wanted;
+                if settled <= 0.02 && wanted != self.picks.panel_showing {
+                    self.picks.panel_showing = wanted;
                     ui.ctx().request_repaint();
+                    if over <= 0.0 {
+                        settled = 1.0;
+                    }
                 }
                 ui.multiply_opacity(0.92f32.mul_add(settled, 0.08));
                 ui.add_space(space::MD);
-                let mut lent = std::mem::take(&mut self.notes);
                 let showing = kept.as_ref().map_or_else(
                     || {
-                        let id = self.panel_showing.as_ref()?;
+                        let id = self.picks.panel_showing.as_ref()?;
                         board.players.iter().find(|p| p.puuid.as_ref() == Some(id))
                     },
                     |kept| kept.players.first(),
                 );
                 let side = showing.map_or(Side::Enemy, |p| board::side_of(board, p));
                 let still = self.quality() == Quality::Efficient;
-                if panel::show(ui, showing, side, &mut lent, &self.career, still)
-                    && !notes::save(&self.root, notes::About::Players, &lent)
+                // Lent and not taken, since a panic in here is survived and
+                // the next save would write whatever was left.
+                let seen = (board.match_id.as_deref(), still);
+                if panel::show(ui, showing, side, &mut self.notes, &self.career, seen)
+                    && !notes::save(&self.root, notes::About::Players, &self.notes)
                 {
-                    self.said = Some((super::UNSAVED.to_owned(), ui.input(|i| i.time)));
+                    self.save_all(ui.ctx());
                 }
-                self.notes = lent;
             })
             .response
             .rect
@@ -71,13 +72,13 @@ impl Overseer {
 
     fn settings_screen(&mut self, ui: &mut Ui, chrome: egui::Frame, turning: f32) {
         let quality = self.quality();
-        let why = if self.budget.calm == super::Calm::Software {
+        let why = if self.budget.calm == super::pace::Calm::Software {
             Some(
                 "Staying on Efficient because no graphics card is drawing the window, and Full would take most of a second a frame.",
             )
         } else if self.settings.quality != Quality::Auto {
             None
-        } else if self.budget.calm == super::Calm::Animations {
+        } else if self.budget.calm == super::pace::Calm::Animations {
             Some(
                 "Switched to Efficient because animation effects are off in Windows. Pick Full or Efficient to choose yourself.",
             )
@@ -97,7 +98,7 @@ impl Overseer {
             tray: self.tray.as_ref().err().map(String::as_str),
         };
         let mut changed = false;
-        self.offline.playing = matches!(self.board.state.as_deref(), Some("PREGAME" | "INGAME"));
+        self.offline.playing = super::feed::playing(self.board.state.as_deref());
         CentralPanel::default().frame(chrome).show(ui, |ui| {
             ui.multiply_opacity(0.90f32.mul_add(turning, 0.10));
             changed = view::settings(
@@ -120,8 +121,11 @@ impl Overseer {
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new(view::CLEAR_MET)))
             .is_some()
         {
-            let _asked = self.bridge.ask("clear_met", serde_json::Value::Null);
-            self.said = Some(("Cleared Who You've Met".to_owned(), ui.input(|i| i.time)));
+            if self.link.live() {
+                self.clearing_met = Some(self.bridge.ask("clear_met", serde_json::Value::Null));
+            } else {
+                self.say(ui.ctx(), super::NOT_CLEARED);
+            }
         }
         let catch = egui::Id::new(view::CATCH_KEY);
         if ui
@@ -133,19 +137,21 @@ impl Overseer {
             listener.catch();
         }
         if changed {
-            settings::save(&self.root, &self.settings);
+            self.save_settings(ui.ctx());
             self.retag();
             self.tell_games_read();
         }
         let now = ui.input(|i| i.time);
-        self.offline.ask(&self.bridge, now);
+        if self.link.live() {
+            self.offline.ask(&self.bridge, now);
+        }
         // Asked again every few seconds, so the switch follows the proxy.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(crate::offline::POLL));
     }
 
     pub(super) fn other_screen(&mut self, ui: &mut Ui, chrome: egui::Frame, turning: f32) -> bool {
-        let live = self.status == Status::Live;
+        let live = self.link.live();
         match self.screen_showing {
             Screen::Board => return false,
             Screen::Settings => self.settings_screen(ui, chrome, turning),
@@ -177,15 +183,15 @@ impl Overseer {
                 );
                 if let Some(agent) = self.lineups.new_default() {
                     self.settings.lineups.default_agent = agent;
-                    settings::save(&self.root, &self.settings);
+                    self.save_settings(ui.ctx());
                 }
                 if let Some(on) = self.lineups.new_looping() {
                     self.settings.lineups.clip_loop = on;
-                    settings::save(&self.root, &self.settings);
+                    self.save_settings(ui.ctx());
                 }
                 if let Some(redraw) = self.lineups.redraw_seen() {
                     self.settings.lineups.redraws.redraws_seen.push(redraw);
-                    settings::save(&self.root, &self.settings);
+                    self.save_settings(ui.ctx());
                 }
             }
         }
@@ -195,14 +201,18 @@ impl Overseer {
 
     fn history_screen(&mut self, ui: &mut Ui, chrome: egui::Frame, turning: f32) {
         let now_ms = now_ms();
-        let live = self.status == Status::Live;
+        let live = self.link.live();
         let mut noted = false;
+        let me = super::feed::me(&self.board);
+        if self.history.not_mine(me) {
+            self.history.ask(&self.bridge, live, me);
+        }
         CentralPanel::default().frame(chrome).show(ui, |ui| {
             ui.multiply_opacity(0.90f32.mul_add(turning, 0.10));
             noted = self.history.show(ui, now_ms, live);
         });
         if noted && !notes::save(&self.root, notes::About::Games, &self.history.notes) {
-            self.said = Some((super::UNSAVED.to_owned(), ui.input(|i| i.time)));
+            self.save_all(ui.ctx());
         }
     }
 
@@ -222,12 +232,15 @@ impl Overseer {
         if !self.overlay_up(now) {
             return;
         }
-        let last = self.overlay_drew.unwrap_or(overlay::DESIGNED);
+        let Some(screen) = overlay::Screen::of_the_game(ctx) else {
+            return;
+        };
+        let last = self.shown.drew.unwrap_or(overlay::DESIGNED);
         let mut drew = last;
         let mut hidden = false;
         {
             let this = &*self;
-            overlay::show(ctx, this.settings.overlay.corner, last, |ui| {
+            overlay::show(ctx, (this.settings.overlay.corner, screen), last, |ui| {
                 (drew, hidden) = this.overlay_view(ui);
             });
         }
@@ -236,17 +249,19 @@ impl Overseer {
             self.hide_overlay();
             ctx.request_repaint();
         }
-        let monitor = ctx
-            .input(|i| i.viewport().monitor_size)
-            .map_or(0.0, |m| m.y);
-        let drew = drew.min(overlay::tallest(monitor));
+        let drew = drew.min(screen.tallest());
         if (drew - last).abs() > 0.5 {
-            self.overlay_drew = Some(drew);
+            self.shown.drew = Some(drew);
             ctx.request_repaint();
         }
     }
 
     pub(super) fn tell_games_read(&self) {
+        // The backend deletes what is older than `keep`, so the defaults
+        // don't stand in for settings that couldn't be read.
+        if settings::unsure(&self.root) {
+            return;
+        }
         let _asked = self.bridge.ask(
             "games_read",
             serde_json::json!({
@@ -267,19 +282,23 @@ impl Overseer {
             && view::welcome(ui)
         {
             self.settings.welcome = Welcome::Seen;
-            settings::save(&self.root, &self.settings);
+            self.save_settings(ui.ctx());
         }
         let touched = self.rows(ui, Place::Window);
-        let typing = ui.memory(egui::Memory::focused).is_some();
+        let typing = ui.ctx().text_edit_focused();
         let now = ui.input(|i| i.time);
-        if !self.keyboard_owns && !typing && touched.hovered != self.hovered {
-            self.hovered = touched.hovered;
-            self.hovered_at = now;
+        if !self.picks.keyboard_owns && !typing && touched.hovered != self.picks.hovered {
+            self.picks.hovered = touched.hovered;
+            self.picks.hovered_at = now;
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(super::DWELL));
+                .request_repaint_after(std::time::Duration::from_secs_f64(super::picks::DWELL));
         }
         if touched.clicked.is_some() {
-            self.selected = touched.clicked;
+            self.picks.selected = touched.clicked;
+        }
+        // The waiting plate has no columns to go by.
+        if !self.board.players.is_empty() {
+            self.sorted = touched.sorted;
         }
         if let Some(head) = touched.heading {
             self.sort.clicked(head);
@@ -304,7 +323,7 @@ impl Overseer {
             .you
             .as_ref()
             .filter(|_| self.showing_kept())
-            .map(super::waiting::kept_board)
+            .map(|you| super::waiting::kept_board(you, &self.settings.tags))
     }
 
     fn rows(&self, ui: &mut Ui, place: Place) -> board::Touched {
@@ -315,11 +334,11 @@ impl Overseer {
             let Some(you) = self.board.you.as_ref().filter(|_| asked) else {
                 let waiting = empty(
                     ui,
-                    (&self.status, &self.board),
+                    (&self.link.status, &self.board),
                     self.reason(),
                     self.pace(RESTATE),
                     (place == Place::Window)
-                        .then_some(self.stopped.is_some() || self.broken.is_some()),
+                        .then_some(self.link.stopped.is_some() || self.link.broken.is_some()),
                 );
                 return board::Touched {
                     waiting,
@@ -330,7 +349,7 @@ impl Overseer {
                 "Your stats from {}. They're from the last match Overseer read, and the board comes back once you're in a lobby. Press Esc to go back.",
                 crate::history::kept_ago(now_ms(), you.at)
             ));
-            kept = super::waiting::kept_board(you);
+            kept = super::waiting::kept_board(you, &self.settings.tags);
             &kept
         } else {
             &self.board
@@ -338,15 +357,18 @@ impl Overseer {
         let now = ui.input(|i| i.time);
         let scene = Scene {
             board: shown,
-            sort: &self.sort,
-            selected: self.selected.as_deref(),
+            sort: match place {
+                Place::Window => &self.sort,
+                Place::Overlay => &self.sorted,
+            },
+            selected: self.picks.selected.as_deref(),
             notes: &self.notes,
             hidden: &self.settings.hidden_columns,
             enemies_first: self.settings.enemies_first,
             place,
             still: self.quality() == Quality::Efficient,
-            since: (now - self.roster_at) as f32,
-            lost: self.lost_at.is_some(),
+            since: (now - self.picks.roster_at) as f32,
+            lost: self.link.lost_at.is_some(),
         };
         let Some(said) = said else {
             return board::draw(ui, &scene);
@@ -365,9 +387,5 @@ impl Overseer {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
+    i64::try_from(crate::update::since_epoch().as_millis()).unwrap_or(i64::MAX)
 }

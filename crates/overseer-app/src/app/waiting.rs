@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::{Board, Saved, Status};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{self, colour, motion, size, space};
 
 use crate::board::{self, Asked};
 use crate::controls::{self, Tone};
-use overseer_ui::{self, Face, caps_text, colour, motion, size, space};
 
 const STEPS: [&str; 4] = ["Overseer", "Riot Client", "VALORANT", "Match"];
 
@@ -74,7 +76,9 @@ fn stage<'a>(
         ),
         (None, Status::Live, _) if board.state.as_deref() == Some("OFFLINE") => (
             "Couldn't Read VALORANT",
-            said.unwrap_or("Close VALORANT completely and open it again."),
+            said.unwrap_or(
+                "Overseer keeps trying by itself. If you're past the login screen and this lasts, close VALORANT and open it again.",
+            ),
             2,
             true,
         ),
@@ -128,14 +132,12 @@ pub(super) fn empty(
     }
     let painter = ui.painter().clone();
     let width = 440.0_f32.min(space::XXL.mul_add(-2.0, rect.width()));
-    let mut job = egui::text::LayoutJob::simple(
+    let job = egui::text::LayoutJob::simple(
         stage.detail.to_owned(),
         Face::Body.at(size::BODY),
         colour::TEXT_DIM,
         space::XL.mul_add(-2.0, width),
     );
-    job.wrap.max_rows = 3;
-    job.wrap.overflow_character = Some('\u{2026}');
     let sentence = painter.layout_job(job);
     let plate = Rect::from_center_size(
         pos2(
@@ -251,8 +253,9 @@ pub(crate) fn kept(root: &Path) -> Option<Saved> {
         .filter(|you| you.player.puuid.is_some())
 }
 
-pub(crate) fn kept_board(you: &Saved) -> Board {
+pub(crate) fn kept_board(you: &Saved, tags: &crate::settings::TagSettings) -> Board {
     let mut player = you.player.clone();
+    player.auto_tags = tags.applied(&player.auto_tags);
     (player.party, player.stack_guess, player.encounter) = (None, None, None);
     Board {
         state: Some("MENUS".to_owned()),

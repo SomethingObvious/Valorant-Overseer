@@ -1,7 +1,8 @@
 use egui::epaint::Vertex;
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, pos2, vec2};
 use overseer_core::Player;
-use overseer_ui::{Face, art, colour, hex, rank, shape, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::{art, colour, hex, rank, shape, size, space};
 
 use super::Side;
 
@@ -52,9 +53,7 @@ pub(crate) fn chip_edge(painter: &egui::Painter, chip: Rect, ink: Color32) {
     outline(painter, slanted(chip, true, true), (1.0, ink));
 }
 
-/// The mark before a games count that won't grow, ending at `right`,
-/// centred on `y` and `tall` high: a tick when every game was read, a cross
-/// when Riot stopped answering first. Returns where it starts.
+/// A tick when every game was read, or else a cross. Returns where it starts.
 pub(crate) fn games_mark(
     painter: &egui::Painter,
     right: f32,
@@ -128,7 +127,7 @@ pub(crate) fn crop(painter: &egui::Painter, player: &Player, rect: Rect) {
     };
     let tint = hex(player.agent_color.as_deref()).unwrap_or(colour::BG_INSET);
     let points = slanted(rect, false, true);
-    let Some(face) = art::killfeed(painter.ctx(), agent) else {
+    let Some(face) = art::killfeed(painter.ctx(), agent, rect.width()) else {
         painter.add(Shape::convex_polygon(
             points,
             shape::blend(tint, colour::BG, 0.35),
@@ -274,15 +273,15 @@ pub(crate) fn card_behind(
 }
 
 pub(crate) fn emblem(painter: &egui::Painter, tier: u32, centre: Pos2, side: f32, light: f32) {
-    let Some(art) = art::rank(painter.ctx(), tier) else {
+    let Some(art) = art::rank(painter.ctx(), tier, side) else {
         return;
     };
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if light > 0.0
         && let Some(bloom) = art::rank_glow(painter.ctx(), tier)
     {
-        let stored = art.size()[0] as f32;
-        let reach = side * 2.0f32.mul_add(art::GLOW_PAD as f32, stored) / stored;
+        let padded = bloom.size()[0] as f32;
+        let reach = side * padded / 2.0f32.mul_add(-(art::GLOW_PAD as f32), padded);
         let climb = (tier as f32 / 27.0).clamp(0.0, 1.0);
         let mut mesh = Mesh::with_texture(bloom.id());
         mesh.add_rect_with_uv(
@@ -383,8 +382,7 @@ fn vivid(tint: Color32) -> Color32 {
 pub(crate) struct Spine {
     pub(crate) tint: Color32,
     pub(crate) size: u32,
-    /// Whether the size is the app's guess rather than Riot's word. A guess
-    /// is drawn as an outline.
+    /// Whether it's a guess, from a size alone or from an earlier game.
     pub(crate) guessed: bool,
     pub(crate) rows: (usize, usize),
 }
@@ -408,13 +406,9 @@ pub(crate) fn party_tints(members: &[&Player], side: Side) -> Vec<(u32, Color32)
 }
 
 /// The party spines for a side, in the order its rows are drawn.
-///
-/// A party is a run of adjacent rows with one party number, so a sort can
-/// split it into pieces that share a colour. The colour comes from
-/// [`party_tints`] and not from the backend, so your parties always get your
-/// side's pair. Riot numbers a solo player too, and a party of one gets no
-/// tab. A guess covers one row, because the backend guesses a size and not
-/// who with.
+// A party is a run of adjacent rows with one party number, so a sort can split
+// it. One known from an earlier game is drawn as a guess over the same runs. A
+// guess of a size alone covers one row, as nobody knows who it's with.
 pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine> {
     let mut out: Vec<Spine> = Vec::new();
     for (i, player) in players.iter().enumerate() {
@@ -426,14 +420,16 @@ pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine
                 .find(|(n, _)| *n == number)
                 .map_or(colour::TEXT_FAINT, |(_, tint)| *tint);
             match out.last_mut() {
-                Some(run) if !run.guessed && run.tint == tint && run.rows.1 + 1 == i => {
+                Some(run)
+                    if run.guessed == party.earlier && run.tint == tint && run.rows.1 + 1 == i =>
+                {
                     run.rows.1 = i;
                     run.size = run.size.max(party.size.unwrap_or(0));
                 }
                 _ => out.push(Spine {
                     tint,
                     size: party.size.unwrap_or(0),
-                    guessed: false,
+                    guessed: party.earlier,
                     rows: (i, i),
                 }),
             }
@@ -491,9 +487,9 @@ pub(crate) fn spine(painter: &egui::Painter, spine: &Spine, rows: Rect) {
     let mark = if spine.guessed { "?" } else { "" };
     let font = Face::Display.at(size::LABEL);
     for text in [format!("{word}{mark}"), format!("{}{mark}", spine.size)] {
-        let long = overseer_ui::caps_width(painter, &text, font.clone());
-        if 2.0f32.mul_add(run + space::SM, long) <= tab.height() {
-            let galley = painter.layout_job(overseer_ui::caps(&text, font, ink));
+        let long = overseer_ui::text::caps_width(painter, &text, font.clone());
+        if 2.0f32.mul_add(run, long) + space::SM <= tab.height() {
+            let galley = painter.layout_job(overseer_ui::text::caps(&text, font, ink));
             let tall = galley.size().y;
             let at = pos2(tab.center().x - tall / 2.0, tab.center().y + long / 2.0);
             painter.add(
@@ -568,4 +564,29 @@ pub(crate) const fn win(side: Side) -> Color32 {
 
 pub(crate) fn kd_heat(side: Side, kd: Option<f64>) -> Color32 {
     kd.map_or(colour::TEXT_FAINT, |v| heat(side, (v as f32 - 0.9) / 0.8))
+}
+
+#[cfg(test)]
+mod tests {
+    use overseer_core::{Party, Player};
+
+    use super::spines;
+
+    #[test]
+    fn a_party_from_an_earlier_game_is_drawn_as_a_guess() {
+        let row = |earlier| Player {
+            party: Some(Party {
+                number: Some(1),
+                size: Some(2),
+                earlier,
+            }),
+            ..Player::default()
+        };
+        let (known, old) = (row(false), row(true));
+        for (players, guessed) in [([&known, &known], false), ([&old, &old], true)] {
+            let drawn = spines(&players, &[]);
+            let tabs: Vec<bool> = drawn.iter().map(|tab| tab.guessed).collect();
+            assert_eq!(tabs, [guessed], "one tab for the two of them");
+        }
+    }
 }

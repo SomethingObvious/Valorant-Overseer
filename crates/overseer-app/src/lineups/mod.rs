@@ -6,29 +6,41 @@
 //! rules rule out telling somebody where to go in the middle of a round.
 
 mod areas;
+mod clip;
+mod draft;
+mod drawing;
+mod export;
+mod faces;
 mod form;
 mod pick;
 mod pictures;
 mod plan;
 mod player;
+mod request;
 mod ruler;
 mod shapes;
 mod side;
 mod sight;
 mod sketch;
+mod unfinished;
+pub(crate) use unfinished::{OnItsWay, Unfinished};
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::time::Instant;
 
-use egui::{CentralPanel, Color32, Panel, Rect, Ui, pos2};
-use overseer_core::{Ability, Atlas, Bridge, Clip, Drawing, Kit, Lineup};
-use overseer_ui::{art, colour};
-use serde::Deserialize;
+use egui::{CentralPanel, Color32, Panel, Rect, Ui};
+use overseer_core::{Atlas, Bridge, Lineup};
+use overseer_ui::colour;
 
 use crate::settings::{MapTurn, RedrawSettings, Showing};
 use crate::view;
+use clip::uncut;
+use draft::Draft;
+use drawing::{Drawings, Sketch};
+use export::Export;
+use pick::{GUNS, SPIKE};
+use request::{Job, Load, Request, UNCONNECTED};
 
-use pick::{ANY, GUNS, SPIKE};
 pub(crate) use player::{Prefs, SIZES, SPEEDS, speed_name};
 pub(crate) use shapes::COLOURS;
 pub(crate) use sketch::swatch;
@@ -36,31 +48,7 @@ pub(crate) use sketch::swatch;
 const SIDE: f32 = 380.0;
 const SIDE_SHARE: f32 = 0.6;
 const NARROW: f32 = 760.0;
-const POLL: f64 = 2.0;
-const POLL_FOR: f64 = 900.0;
 const PASTE_MOST: usize = 512 * 1024;
-
-#[derive(Debug, Default)]
-enum Load {
-    #[default]
-    Idle,
-    Asking {
-        id: u64,
-        kept: Option<Box<Atlas>>,
-    },
-    Have(Box<Atlas>),
-    Refused(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Job {
-    Save,
-    Delete,
-    Drawing,
-    Share,
-    Import,
-    Confirm,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Order {
@@ -128,328 +116,7 @@ enum Mode {
     Draw(Box<Sketch>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Stand,
-    Land,
-    More,
-    Point(usize),
-}
-
-#[derive(Debug, Clone)]
-struct Draft {
-    lineup: Lineup,
-    placing: Place,
-    grab: Option<Place>,
-    thrown_from: Option<[f32; 2]>,
-    source: String,
-    from: String,
-    to: String,
-    volume: f32,
-    notes: String,
-    description: String,
-    find: String,
-    find_ability: String,
-    choosing: bool,
-    clip_open: bool,
-    notes_open: bool,
-    measure: Measure,
-    cut: Option<(String, f64)>,
-    opened: serde_json::Value,
-    discard: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct Measure {
-    length: Option<f64>,
-    of: String,
-    asking: bool,
-    failed: Option<String>,
-    wanted: bool,
-    held: Option<(f64, f64)>,
-    last: Option<f64>,
-    file: Option<String>,
-    fetching: bool,
-}
-
-impl Draft {
-    fn new(map: &str, agent: Option<&str>) -> Self {
-        Self {
-            lineup: Lineup {
-                map: map.to_owned(),
-                agent: agent.unwrap_or_default().to_owned(),
-                side: Some("attack".to_owned()),
-                ..Lineup::default()
-            },
-            placing: Place::Stand,
-            grab: None,
-            thrown_from: None,
-            source: String::new(),
-            from: String::new(),
-            to: String::new(),
-            volume: 100.0,
-            notes: String::new(),
-            description: String::new(),
-            find: String::new(),
-            find_ability: String::new(),
-            choosing: agent.is_none(),
-            clip_open: false,
-            notes_open: false,
-            measure: Measure::default(),
-            cut: None,
-            opened: serde_json::Value::Null,
-            discard: None,
-        }
-    }
-
-    fn started(&self) -> bool {
-        self.lineup.id.is_some()
-            || self.lineup.stand.is_some()
-            || self.lineup.land.is_some()
-            || [
-                &self.lineup.title,
-                &self.notes,
-                &self.source,
-                &self.description,
-            ]
-            .iter()
-            .any(|t| !t.trim().is_empty())
-    }
-
-    fn of(lineup: &Lineup) -> Self {
-        let clip = lineup.clip.clone().unwrap_or_default();
-        let cut = clip
-            .file
-            .clone()
-            .map(|file| (file, length(&clip).unwrap_or(form::LONGEST)));
-        let mut draft = Self {
-            lineup: Lineup {
-                clip: None,
-                notes: None,
-                ..lineup.clone()
-            },
-            placing: if lineup.stand.is_some() {
-                Place::Land
-            } else {
-                Place::Stand
-            },
-            grab: None,
-            thrown_from: None,
-            source: clip.source.unwrap_or_default(),
-            from: clip.from.map(clock).unwrap_or_default(),
-            to: clip.to.map(clock).unwrap_or_default(),
-            volume: clip.volume.map_or(100.0, |v| v as f32),
-            notes: lineup.notes.clone().unwrap_or_default(),
-            description: lineup.description.clone().unwrap_or_default(),
-            find: String::new(),
-            find_ability: String::new(),
-            choosing: false,
-            clip_open: lineup.clip.is_some(),
-            notes_open: lineup.notes.is_some(),
-            measure: Measure::default(),
-            cut,
-            opened: serde_json::Value::Null,
-            discard: None,
-        };
-        draft.opened = draft.clip();
-        draft
-    }
-
-    fn sent(&self) -> Lineup {
-        let notes = self.notes.trim();
-        let description = self.description.trim();
-        let title = self.lineup.title.trim();
-        Lineup {
-            notes: (!notes.is_empty()).then(|| notes.to_owned()),
-            description: (!description.is_empty()).then(|| description.to_owned()),
-            title: if title.is_empty() {
-                self.named()
-            } else {
-                title.to_owned()
-            },
-            ..self.lineup.clone()
-        }
-    }
-
-    fn named(&self) -> String {
-        let what = if self.lineup.agent == SPIKE {
-            "Spike Plant".to_owned()
-        } else if self.lineup.agent == GUNS {
-            self.lineup
-                .ability
-                .as_ref()
-                .map_or_else(|| "Wallbang".to_owned(), |gun| format!("{gun} Wallbang"))
-        } else {
-            self.lineup
-                .ability
-                .clone()
-                .unwrap_or_else(|| format!("{} Lineup", self.lineup.agent))
-        };
-        match self.lineup.site.as_deref() {
-            Some(site) => format!("{site} Site {what}"),
-            None => what,
-        }
-    }
-
-    fn missing(&self) -> Option<&'static str> {
-        if self.lineup.agent == SPIKE {
-            return self
-                .lineup
-                .land
-                .is_none()
-                .then_some("Click the map where the Spike is planted.");
-        }
-        match (
-            self.lineup.agent.is_empty(),
-            self.lineup.stand.is_some(),
-            self.lineup.land.is_some(),
-        ) {
-            (_, false, _) => Some("Click the map where you stand to throw it."),
-            (_, true, false) => Some("Click the map where it lands."),
-            (true, true, true) => Some("Pick the agent who throws it, or Any Agent."),
-            (false, true, true) => None,
-        }
-    }
-
-    fn clip(&self) -> serde_json::Value {
-        if self.source.trim().is_empty() {
-            return if self.opened.is_object() {
-                serde_json::json!({ "source": "" })
-            } else {
-                serde_json::Value::Null
-            };
-        }
-        let clip = serde_json::json!({
-            "source": self.source.trim(),
-            "from": self.from.trim(),
-            "to": self.to.trim(),
-            "volume": self.volume.round(),
-        });
-        if clip == self.opened && self.cut.is_some() {
-            serde_json::Value::Null
-        } else {
-            clip
-        }
-    }
-
-    fn same_source(&self) -> bool {
-        self.opened
-            .get("source")
-            .and_then(serde_json::Value::as_str)
-            == Some(self.source.trim())
-    }
-}
-
 pub(crate) const ARMED: f64 = 5.0;
-
-const UNDO_STEPS: usize = 100;
-
-#[derive(Debug, Clone)]
-struct Sketch {
-    shapes: Vec<Drawing>,
-    kind: usize,
-    colour: usize,
-    spread: f32,
-    opacity: f32,
-    width: f32,
-    stroke: Vec<[f32; 2]>,
-    picked: Option<usize>,
-    dragging: Option<[f32; 2]>,
-    words: String,
-    moving: Option<(usize, [f32; 2], Drawing)>,
-    resizing: Option<(usize, usize, Drawing)>,
-    confirm: Option<f64>,
-    history: Vec<Vec<Drawing>>,
-    /// The shapes as of the last change that finished, which the next one
-    /// is measured against.
-    settled: Vec<Drawing>,
-    scratch: bool,
-    stamp: Option<String>,
-}
-
-impl Sketch {
-    fn drawing(&self, start: [f32; 2], end: [f32; 2]) -> Drawing {
-        Drawing {
-            kind: self.tool().to_owned(),
-            colour: COLOURS
-                .get(self.colour)
-                .copied()
-                .unwrap_or("#FF4655")
-                .to_owned(),
-            a: start,
-            b: end,
-            spread: self.spread,
-            opacity: self.opacity,
-            text: match self.tool() {
-                "text" => self.words.trim().to_owned(),
-                "textbox" => self.words.trim_end().to_owned(),
-                "stamp" => self.stamp.clone().unwrap_or_default(),
-                _ => String::new(),
-            },
-            points: if self.tool() == "brush" {
-                self.stroke.clone()
-            } else {
-                Vec::new()
-            },
-            width: self.width,
-        }
-    }
-
-    fn tool(&self) -> &'static str {
-        if self.stamp.is_some() {
-            return "stamp";
-        }
-        shapes::KINDS
-            .get(self.kind)
-            .map_or("brush", |(kind, _)| kind)
-    }
-
-    fn lettering(&self) -> bool {
-        self.tool() == "text"
-    }
-
-    const fn stamping(&self) -> bool {
-        self.stamp.is_some()
-    }
-
-    fn pick(&mut self, index: usize) {
-        self.picked = Some(index);
-        let Some(shape) = self.shapes.get(index) else {
-            return;
-        };
-        if let Some(at) = COLOURS
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(&shape.colour))
-        {
-            self.colour = at;
-        }
-        self.opacity = shape.opacity;
-        if matches!(shape.kind.as_str(), "text" | "textbox") {
-            self.words.clone_from(&shape.text);
-        }
-        if shape.kind == "brush" {
-            self.width = shape.width;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Request {
-    Save,
-    Delete,
-    Measure,
-    Watch,
-    Share,
-    ShareMap,
-    Paste,
-    Confirm,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Export {
-    Save,
-    Copy,
-}
 
 #[derive(Debug, Default)]
 struct View {
@@ -467,10 +134,17 @@ struct View {
     mode: Mode,
     pending: Option<(u64, Job)>,
     saving: Option<Box<Draft>>,
-    failed: Option<Box<Draft>>,
-    late: Option<Lineup>,
-    measuring: Option<u64>,
-    watching: Option<u64>,
+    /// Forms to open again, once no other one is.
+    failed: Vec<Draft>,
+    deleting: Option<String>,
+    /// What came back while the list was being asked for again, which that
+    /// list may be too old to have.
+    landed: Vec<(Job, serde_json::Value)>,
+    /// Whether the backend has sent its list since launch. Until then the
+    /// one on screen may be older than what is on disk.
+    fresh: bool,
+    measuring: Option<(u64, String)>,
+    watching: Option<(u64, String)>,
     player: Option<player::Player>,
     prefs: Prefs,
     viewing: Option<(Vec<String>, usize)>,
@@ -486,12 +160,13 @@ struct View {
     /// top of the way the settings turn each map.
     turned: u8,
     said: Option<(String, bool)>,
-    confirm: Option<f64>,
+    confirm: Option<crate::controls::Armed>,
     default_agent: String,
     new_default: Option<String>,
     main: Option<String>,
-    unsaved: std::collections::BTreeMap<String, Vec<Drawing>>,
-    drawing_out: Option<(String, Vec<Drawing>)>,
+    drawings: Drawings,
+    /// When to ask for the first list again, once it has failed.
+    list_again: Option<Instant>,
     export: Option<Export>,
     shot: Option<Rect>,
     saved_to: Option<PathBuf>,
@@ -558,7 +233,11 @@ impl Lineups {
         if let Some(map) = map
             && matches!(self.view.mode, Mode::Browse)
         {
-            self.view.map = Some(map.to_owned());
+            if self.atlas().is_some() {
+                self.follow(map);
+            } else {
+                self.view.map = Some(map.to_owned());
+            }
         }
         if !live || matches!(self.load, Load::Asking { .. }) {
             return;
@@ -566,24 +245,10 @@ impl Lineups {
         self.ask(bridge);
     }
 
-    fn ask(&mut self, bridge: &Bridge) {
-        let kept = match std::mem::take(&mut self.load) {
-            Load::Have(atlas) => Some(atlas),
-            Load::Asking { kept, .. } => kept,
-            Load::Idle | Load::Refused(_) => None,
-        };
-        let id = bridge.ask("lineups", serde_json::json!({}));
-        self.load = Load::Asking { id, kept };
-    }
-
     pub(crate) fn follow(&mut self, map: &str) {
-        let known = match &self.load {
-            Load::Have(atlas)
-            | Load::Asking {
-                kept: Some(atlas), ..
-            } => atlas.maps.iter().any(|m| m.name == map),
-            _ => false,
-        };
+        let known = self
+            .atlas()
+            .is_some_and(|atlas| atlas.maps.iter().any(|m| m.name == map));
         if known && matches!(self.view.mode, Mode::Browse) && self.view.map.as_deref() != Some(map)
         {
             self.view.map = Some(map.to_owned());
@@ -604,16 +269,16 @@ impl Lineups {
     }
 
     pub(crate) fn step_down(&mut self) {
-        self.step(plan::Way::Down);
+        self.step(plan::step::Way::Down);
     }
 
-    fn step(&mut self, way: plan::Way) {
+    fn step(&mut self, way: plan::step::Way) {
         if let Load::Have(atlas)
         | Load::Asking {
             kept: Some(atlas), ..
         } = &self.load
             && matches!(self.view.mode, Mode::Browse)
-            && let Some(next) = plan::stepped(atlas, &self.view, way)
+            && let Some(next) = plan::step::stepped(atlas, &self.view, way)
         {
             self.view.selected = Some(next);
             self.view.confirm = None;
@@ -627,15 +292,17 @@ impl Lineups {
         if !matches!(self.view.mode, Mode::Browse)
             || self.fullscreen()
             || egui::Popup::is_any_open(ui.ctx())
+            // The arrows move on from a control that has the keyboard.
+            || ui.memory(|m| m.focused().is_some())
         {
             return;
         }
         let pressed = ui.input_mut(|i| {
             [
-                (egui::Key::ArrowUp, plan::Way::Up),
-                (egui::Key::ArrowDown, plan::Way::Down),
-                (egui::Key::ArrowLeft, plan::Way::Left),
-                (egui::Key::ArrowRight, plan::Way::Right),
+                (egui::Key::ArrowUp, plan::step::Way::Up),
+                (egui::Key::ArrowDown, plan::step::Way::Down),
+                (egui::Key::ArrowLeft, plan::step::Way::Left),
+                (egui::Key::ArrowRight, plan::step::Way::Right),
             ]
             .map(|(key, way)| (i.consume_key(egui::Modifiers::NONE, key), way))
         });
@@ -650,75 +317,6 @@ impl Lineups {
         self.view.viewing.is_some() || self.view.player.as_ref().is_some_and(player::Player::big)
     }
 
-    pub(crate) fn waiting_on(&self, id: u64) -> bool {
-        matches!(self.load, Load::Asking { id: waiting, .. } if waiting == id)
-            || self.view.pending.is_some_and(|(waiting, _)| waiting == id)
-            || self.view.measuring == Some(id)
-            || self.view.watching == Some(id)
-    }
-
-    pub(crate) fn answered(&mut self, id: u64, result: Result<serde_json::Value, String>) {
-        if let Load::Asking { id: waiting, .. } = self.load
-            && waiting == id
-        {
-            let read = result.and_then(|value| {
-                let atlas = serde_json::from_value::<Atlas>(value.clone()).map_err(|_| {
-                    "The lineups came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned()
-                })?;
-                self.kept.write = Some(value.to_string());
-                Ok(atlas)
-            });
-            if let (Err(why), Load::Asking { kept: Some(_), .. }) = (&read, &self.load) {
-                self.view.said = Some((format!("Couldn't refresh the lineups. {why}"), true));
-                if let Load::Asking {
-                    kept: Some(atlas), ..
-                } = std::mem::take(&mut self.load)
-                {
-                    self.load = Load::Have(atlas);
-                }
-                return;
-            }
-            self.load = match read {
-                Ok(mut atlas) => {
-                    if let Some(saved) = self.view.late.take() {
-                        replace(&mut atlas.lineups, saved);
-                    }
-                    self.view.settle(&atlas);
-                    Load::Have(Box::new(atlas))
-                }
-                Err(why) => Load::Refused(why),
-            };
-            return;
-        }
-        if self.view.measuring == Some(id) {
-            self.view.measuring = None;
-            self.view.measured(result);
-            return;
-        }
-        if self.view.watching == Some(id) {
-            self.view.watching = None;
-            self.view.watched(result);
-            return;
-        }
-        let Some((waiting, job)) = self.view.pending else {
-            return;
-        };
-        if waiting != id {
-            return;
-        }
-        self.view.pending = None;
-        let saving = self.view.saving.take();
-        let drawing = self.view.drawing_out.take();
-        match result {
-            Err(why) => {
-                self.view.unsent(drawing);
-                self.view.reopen(saving);
-                self.view.said = Some((why, true));
-            }
-            Ok(value) => self.done(job, &value),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn placed(&self) -> Option<&Lineup> {
         match &self.view.mode {
@@ -728,7 +326,7 @@ impl Lineups {
     }
 
     #[cfg(test)]
-    pub(crate) fn sketched(&self) -> Option<&[Drawing]> {
+    pub(crate) fn sketched(&self) -> Option<&[overseer_core::Drawing]> {
         match &self.view.mode {
             Mode::Draw(sketch) => Some(&sketch.shapes),
             Mode::Browse | Mode::Edit(_) => None,
@@ -736,14 +334,29 @@ impl Lineups {
     }
 
     #[cfg(test)]
+    pub(crate) fn pick_another(&mut self, text: &str) {
+        if let Mode::Draw(sketch) = &mut self.view.mode {
+            sketch.shapes.push(overseer_core::Drawing {
+                kind: "text".to_owned(),
+                text: text.to_owned(),
+                ..overseer_core::Drawing::default()
+            });
+            sketch.pick(sketch.shapes.len() - 1);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn unsaved_maps(&self) -> usize {
-        self.view.unsaved.len()
+        self.view.drawings.unsaved.len()
     }
 
     #[cfg(test)]
     pub(crate) fn showing(atlas: serde_json::Value, picked: Option<&str>, mode: &str) -> Self {
         let atlas: Atlas = serde_json::from_value(atlas).unwrap_or_default();
-        let mut view = View::default();
+        let mut view = View {
+            fresh: true,
+            ..View::default()
+        };
         view.settle(&atlas);
         view.selected = picked.map(ToOwned::to_owned);
         if mode == "draw" {
@@ -795,7 +408,7 @@ impl Lineups {
             view.mode = Mode::Edit(Box::new(view.draft()));
         }
         if mode == "write" || mode == "any" {
-            let agent = if mode == "any" { ANY } else { "Viper" };
+            let agent = if mode == "any" { pick::ANY } else { "Viper" };
             if mode == "any" {
                 view.main = Some("Brimstone".to_owned());
             }
@@ -804,7 +417,7 @@ impl Lineups {
             draft.lineup.ability = Some("Snake Bite".to_owned());
             draft.lineup.site = Some("B".to_owned());
             draft.lineup.stand = Some([0.42, 0.70]);
-            draft.placing = Place::Land;
+            draft.placing = draft::Place::Land;
             draft.source = "https://www.youtube.com/watch?v=DVfq4OV4veg".to_owned();
             draft.from = "2:31".to_owned();
             draft.to = "2:38".to_owned();
@@ -824,25 +437,49 @@ impl Lineups {
         let Mode::Edit(draft) = &mut self.view.mode else {
             return;
         };
-        let mut files: Vec<PathBuf> = ui.input(|i| {
+        let mut files: Vec<Result<PathBuf, String>> = ui.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
-                .map(|f| f.path().to_path_buf())
+                .map(|f| Ok(f.path().to_path_buf()))
                 .collect()
         });
-        files.extend(overseer_native::take_pictures());
-        for path in &files {
-            if pictures::is_picture(path) && draft.lineup.images.len() < pictures::MOST {
-                draft
-                    .lineup
-                    .images
-                    .push(path.to_string_lossy().into_owned());
-            }
+        files.extend(overseer_native::take_pictures(draft.form));
+        if let Some(why) = pictures::add(&mut draft.lineup.images, files) {
+            draft.refused = None;
+            overseer_ui::fonts::cover(ui.ctx(), &why);
+            self.view.said = Some((why, true));
         }
     }
 
+    /// What runs in every frame, whichever screen is up.
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, bridge: &Bridge, live: bool) {
+        if let Some(at) = self.view.drawings.again {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.view.drawings.again = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+        if live {
+            self.view.unsay(UNCONNECTED);
+        } else {
+            self.lost();
+        }
+        if let Some(code) = self.view.copy.take() {
+            ctx.copy_text(code);
+        }
+        if let Some(player) = &mut self.view.player
+            && overseer_native::hidden()
+        {
+            player.wait();
+        }
+        self.keep_shapes(bridge, live);
+    }
+
     pub(crate) fn leave(&mut self) {
+        self.view.viewing = None;
         self.view.player = None;
         // Ends the video process, which gives back what Windows' media
         // engine and its drivers took.
@@ -850,30 +487,7 @@ impl Lineups {
         self.view.names = None;
         self.view.showing = None;
         self.view.turned = 0;
-    }
-
-    /// Drops questions the socket lost, going back to what was showing, then
-    /// asks for everything again.
-    pub(crate) fn reconnected(&mut self, bridge: &Bridge) {
-        if let Load::Asking { kept, .. } = &mut self.load {
-            let restored = kept.take().map_or(Load::Idle, Load::Have);
-            self.load = restored;
-        }
-        let lost = self.view.measuring.take().is_some() | self.view.watching.take().is_some();
-        if lost && let Mode::Edit(draft) = &mut self.view.mode {
-            draft.measure = Measure::default();
-        }
-        if self.view.pending.take().is_some() {
-            let saving = self.view.saving.take();
-            let drawing = self.view.drawing_out.take();
-            self.view.unsent(drawing);
-            self.view.reopen(saving);
-            self.view.said = Some((
-                "The backend restarted before it answered. Try again.".to_owned(),
-                true,
-            ));
-        }
-        self.ask(bridge);
+        (self.view.export, self.view.shot) = (None, None);
     }
 
     fn keep(&mut self, root: &Path) {
@@ -892,7 +506,8 @@ impl Lineups {
         }
         let read = || {
             let raw = std::fs::read(&file).ok()?;
-            serde_json::from_slice::<Atlas>(&raw).ok().map(Box::new)
+            let sent = serde_json::from_slice(&raw).ok()?;
+            Atlas::read(&sent).ok().map(Box::new)
         };
         match &mut self.load {
             Load::Idle => {
@@ -913,80 +528,6 @@ impl Lineups {
         }
     }
 
-    fn done(&mut self, job: Job, value: &serde_json::Value) {
-        let view = &mut self.view;
-        let added: Vec<Lineup> = value
-            .get("added")
-            .filter(|_| job == Job::Import)
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or_default();
-        let saved = matches!(job, Job::Save | Job::Confirm)
-            .then(|| Lineup::deserialize(value).ok())
-            .flatten();
-        let later = view.wait_for(added.iter().chain(&saved));
-        match job {
-            Job::Save => {
-                let title = saved.as_ref().map_or("the lineup", |l| l.title.as_str());
-                let later = if later {
-                    " Its clip plays once it's cut."
-                } else {
-                    ""
-                };
-                view.said = Some((format!("Saved {title}.{later}"), false));
-            }
-            Job::Delete => {
-                view.selected = None;
-                view.said = Some(("Deleted.".to_owned(), false));
-            }
-            Job::Share | Job::Import => {
-                let said = value.get("said").and_then(serde_json::Value::as_str);
-                view.said = said.map(|s| (s.to_owned(), false));
-                let text = |key| value.get(key).and_then(serde_json::Value::as_str);
-                if job == Job::Share {
-                    view.copy = text("code").map(ToOwned::to_owned);
-                } else if let Some(map) = text("map")
-                    && matches!(view.mode, Mode::Browse)
-                {
-                    view.map = Some(map.to_owned());
-                    view.selected = None;
-                }
-            }
-            Job::Drawing | Job::Confirm => {}
-        }
-        let Load::Have(atlas) = &mut self.load else {
-            if job == Job::Save {
-                view.late = saved;
-            }
-            return;
-        };
-        match job {
-            Job::Save | Job::Confirm => {
-                if let Some(saved) = saved {
-                    replace(&mut atlas.lineups, saved);
-                }
-            }
-            Job::Delete => {
-                let gone = value.get("deleted").and_then(serde_json::Value::as_str);
-                atlas.lineups.retain(|l| l.id.as_deref() != gone);
-            }
-            Job::Drawing => {
-                let map = value.get("map").and_then(serde_json::Value::as_str);
-                let kept = value
-                    .get("shapes")
-                    .and_then(|s| serde_json::from_value::<Vec<Drawing>>(s.clone()).ok());
-                if let (Some(map), Some(kept)) = (map, kept) {
-                    atlas.drawings.insert(map.to_owned(), kept);
-                }
-            }
-            Job::Import => {
-                for lineup in added {
-                    replace(&mut atlas.lineups, lineup);
-                }
-            }
-            Job::Share => {}
-        }
-    }
-
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -1002,11 +543,14 @@ impl Lineups {
                 pictures::viewer(ui.ctx(), shown, *at).map(|next| (shown.clone(), next));
         }
         self.dropped(ui);
-        if ui.memory(|m| m.focused().is_none()) {
-            self.view.letters(ui);
+        if !ui.ctx().text_edit_focused() {
+            if !self.fullscreen() {
+                self.view.letters(ui);
+            }
             self.arrows(ui);
         }
         self.poll(ui, bridge, live);
+        self.list_again(ui, bridge, live);
         let atlas = match &self.load {
             Load::Have(atlas)
             | Load::Asking {
@@ -1057,26 +601,11 @@ impl Lineups {
         if let Some(request) = asked {
             self.send(bridge, live, request);
         }
-        self.keep_shapes(bridge, live);
         self.paste(ui, bridge, live);
-        if self.view.export.is_some() {
-            let picture = ui.input(|i| {
-                i.raw.events.iter().find_map(|e| match e {
-                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
-                    _ => None,
-                })
-            });
-            match picture {
-                Some(image) => self.view.exported(ui.ctx(), &image, root),
-                None => ui.ctx().request_repaint(),
-            }
-        }
+        self.export(ui, root);
     }
 
     fn paste(&mut self, ui: &Ui, bridge: &Bridge, live: bool) {
-        if let Some(code) = self.view.copy.take() {
-            ui.ctx().copy_text(code);
-        }
         let Some(asked_on) = self.view.pasting else {
             return;
         };
@@ -1107,126 +636,15 @@ impl Lineups {
             ui.ctx().request_repaint();
         }
     }
-
-    fn poll(&mut self, ui: &Ui, bridge: &Bridge, live: bool) {
-        if self.view.cutting.is_empty() || !live {
-            return;
-        }
-        let now = ui.input(|i| i.time);
-        let (began, last) = *self.view.polled.get_or_insert((now, now));
-        if now - began > POLL_FOR {
-            self.view.cutting.clear();
-            self.view.polled = None;
-            return;
-        }
-        if now - last >= POLL && !matches!(self.load, Load::Asking { .. }) {
-            self.view.polled = Some((began, now));
-            self.ask(bridge);
-        }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(POLL));
-    }
-
-    fn keep_shapes(&mut self, bridge: &Bridge, live: bool) {
-        if !live || self.view.pending.is_some() {
-            return;
-        }
-        if let Some((map, shapes)) = self.view.unsaved.pop_first() {
-            let id = bridge.ask(
-                "lineup_drawing",
-                serde_json::json!({ "map": &map, "shapes": &shapes }),
-            );
-            self.view.pending = Some((id, Job::Drawing));
-            self.view.drawing_out = Some((map, shapes));
-        }
-    }
-
-    fn send(&mut self, bridge: &Bridge, live: bool, request: Request) {
-        let view = &mut self.view;
-        if !live {
-            view.said = Some(("Overseer isn't connected to its backend.".to_owned(), true));
-            return;
-        }
-        if let (Mode::Edit(draft), Request::Measure) = (&mut view.mode, request) {
-            let source = draft.source.trim().to_owned();
-            draft.measure = Measure {
-                of: source.clone(),
-                asking: true,
-                ..Measure::default()
-            };
-            view.measuring =
-                Some(bridge.ask("lineup_probe", serde_json::json!({ "source": source })));
-            return;
-        }
-        if let (Mode::Edit(draft), Request::Watch) = (&mut view.mode, request) {
-            draft.measure.fetching = true;
-            let source = draft.measure.of.clone();
-            view.watching =
-                Some(bridge.ask("lineup_watch", serde_json::json!({ "source": source })));
-            return;
-        }
-        if view.pending.is_some() {
-            view.said = Some((
-                "Overseer is still on the last one. Try again once it's done.".to_owned(),
-                true,
-            ));
-            return;
-        }
-        let map = view.map.clone().unwrap_or_default();
-        let picked = serde_json::json!({ "map": map, "id": view.selected });
-        let (name, params, job) = match (&view.mode, request) {
-            (Mode::Edit(draft), Request::Save) => (
-                "lineup_save",
-                serde_json::json!({
-                    "lineup": draft.sent(),
-                    "clip": draft.clip(),
-                    "small": view.slow,
-                }),
-                Job::Save,
-            ),
-            (_, Request::Delete) => ("lineup_delete", picked, Job::Delete),
-            (_, Request::Confirm) => ("lineup_confirm", picked, Job::Confirm),
-            (_, Request::Share) => (
-                "lineup_export",
-                serde_json::json!({ "ids": [view.selected] }),
-                Job::Share,
-            ),
-            (_, Request::ShareMap) => (
-                "lineup_export",
-                serde_json::json!({ "map": map }),
-                Job::Share,
-            ),
-            (_, Request::Paste) => (
-                "lineup_import",
-                serde_json::json!({ "code": view.pasted.take(), "small": view.slow }),
-                Job::Import,
-            ),
-            _ => return,
-        };
-        if matches!(job, Job::Save | Job::Delete) {
-            // Ends the player's ffmpeg, which has the clip open, before the
-            // backend replaces or deletes it.
-            view.player = None;
-        }
-        view.pending = Some((bridge.ask(name, params), job));
-        view.said = (job == Job::Import).then(|| ("Bringing in the lineups.".to_owned(), false));
-        view.confirm = None;
-        if job == Job::Save
-            && let Mode::Edit(draft) = std::mem::take(&mut view.mode)
-        {
-            view.said = Some((format!("Saving {}.", draft.sent().title), false));
-            view.saving = Some(draft);
-        }
-    }
 }
 
 impl View {
     fn letters(&mut self, ui: &Ui) {
         let (names, turn, ruler) = ui.input(|i| {
             (
-                i.key_pressed(egui::Key::T),
-                i.key_pressed(egui::Key::R),
-                i.key_pressed(egui::Key::M),
+                crate::controls::tapped(i, egui::Key::T),
+                crate::controls::tapped(i, egui::Key::R),
+                crate::controls::tapped(i, egui::Key::M),
             )
         });
         if names {
@@ -1242,20 +660,6 @@ impl View {
 
     fn marked(&self, atlas: &Atlas, lineup: &Lineup) -> bool {
         self.redraws.mark_redrawn && from_before(atlas, lineup)
-    }
-
-    fn wait_for<'a>(&mut self, lineups: impl Iterator<Item = &'a Lineup>) -> bool {
-        let before = self.cutting.len();
-        self.cutting.extend(
-            lineups
-                .filter(|l| l.clip.as_ref().is_some_and(uncut))
-                .filter_map(|l| l.id.clone()),
-        );
-        let more = self.cutting.len() > before;
-        if more {
-            self.polled = None;
-        }
-        more
     }
 
     fn naming(&self) -> bool {
@@ -1291,86 +695,27 @@ impl View {
         side.default_size(wanted)
     }
 
-    fn unsent(&mut self, drawing: Option<(String, Vec<Drawing>)>) {
-        if let Some((map, shapes)) = drawing {
-            self.unsaved.entry(map).or_insert(shapes);
-        }
-    }
-
-    fn reopen(&mut self, saving: Option<Box<Draft>>) {
-        if let Some(draft) = saving {
-            if matches!(self.mode, Mode::Browse) {
-                self.mode = Mode::Edit(draft);
-            } else {
-                self.failed = Some(draft);
-            }
-        }
-    }
-
-    fn reopen_failed(&mut self) {
-        if matches!(self.mode, Mode::Browse)
-            && let Some(draft) = self.failed.take()
-        {
-            self.mode = Mode::Edit(draft);
-        }
-    }
-
-    fn measured(&mut self, result: Result<serde_json::Value, String>) {
-        let Mode::Edit(draft) = &mut self.mode else {
-            return;
-        };
-        draft.measure.asking = false;
-        match result {
-            Ok(value) => {
-                let source = value.get("source").and_then(serde_json::Value::as_str);
-                if source == Some(draft.measure.of.as_str()) {
-                    draft.measure.length = value
-                        .get("length")
-                        .and_then(serde_json::Value::as_f64)
-                        .filter(|l| *l > 0.0);
-                }
-            }
-            Err(why) => draft.measure.failed = Some(why),
-        }
-    }
-
-    fn watched(&mut self, result: Result<serde_json::Value, String>) {
-        let Mode::Edit(draft) = &mut self.mode else {
-            return;
-        };
-        draft.measure.fetching = false;
-        match result {
-            Ok(value) => {
-                let source = value.get("source").and_then(serde_json::Value::as_str);
-                if source == Some(draft.measure.of.as_str()) {
-                    draft.measure.file = value
-                        .get("file")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToOwned::to_owned);
-                }
-            }
-            Err(why) => draft.measure.failed = Some(why),
-        }
-    }
-
     fn settle(&mut self, atlas: &Atlas) {
         let known = self
             .map
             .as_ref()
             .is_some_and(|m| atlas.maps.iter().any(|p| &p.name == m));
-        if !known {
+        // An open form or drawing is for the map it was opened on.
+        if !known && matches!(self.mode, Mode::Browse) {
             self.map = atlas.maps.first().map(|p| p.name.clone());
         }
         if self.main.is_none() {
             self.main.clone_from(&atlas.main);
         }
+        let waiting = self.cutting.len();
         self.cutting.retain(|id| {
             atlas
                 .lineups
                 .iter()
                 .any(|l| l.id.as_ref() == Some(id) && l.clip.as_ref().is_some_and(uncut))
         });
-        if self.cutting.is_empty() {
+        // The wait is for the clip being cut now, so each one done starts it over.
+        if self.cutting.is_empty() || self.cutting.len() < waiting {
             self.polled = None;
         }
     }
@@ -1386,22 +731,12 @@ impl View {
         let shapes = self.shapes(atlas).to_vec();
         Sketch {
             settled: shapes.clone(),
-            history: Vec::new(),
             shapes,
-            kind: 0,
-            colour: 0,
             spread: 60.0,
             opacity: 1.0,
             width: 0.008,
-            stroke: Vec::new(),
-            picked: None,
-            dragging: None,
-            words: String::new(),
-            moving: None,
-            resizing: None,
-            confirm: None,
-            scratch: false,
-            stamp: None,
+            other_words: true,
+            ..Sketch::default()
         }
     }
 
@@ -1412,22 +747,6 @@ impl View {
             scratch: true,
             ..self.sketch(atlas)
         }
-    }
-
-    fn shapes<'a>(&'a self, atlas: &'a Atlas) -> &'a [Drawing] {
-        let map = self.map.as_deref().unwrap_or_default();
-        if let Mode::Draw(sketch) = &self.mode {
-            return &sketch.shapes;
-        }
-        if let Some(shapes) = self.unsaved.get(map) {
-            return shapes;
-        }
-        if let Some((changed, shapes)) = &self.drawing_out
-            && changed == map
-        {
-            return shapes;
-        }
-        atlas.drawings.get(map).map_or(&[], Vec::as_slice)
     }
 
     fn shown<'a>(&self, atlas: &'a Atlas) -> Vec<&'a Lineup> {
@@ -1445,219 +764,6 @@ impl View {
         shown.sort_by(|a, b| self.order.compare(a, b).then_with(|| a.title.cmp(&b.title)));
         shown
     }
-
-    fn exported(&mut self, ctx: &egui::Context, image: &egui::ColorImage, root: &Path) {
-        let (Some(export), Some(rect)) = (self.export.take(), self.shot.take()) else {
-            return;
-        };
-        let map = image.region(&rect, Some(ctx.pixels_per_point()));
-        if export == Export::Copy {
-            ctx.copy_image(map);
-            self.said = Some(("Copied the map. Paste it anywhere.".to_owned(), false));
-            return;
-        }
-        let folder = root.join("lineups").join("exports");
-        let name: String = self
-            .map
-            .as_deref()
-            .unwrap_or("map")
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .flat_map(char::to_lowercase)
-            .collect();
-        let path = (1..10_000)
-            .map(|n| folder.join(format!("{name}-{n}.png")))
-            .find(|p| !p.exists());
-        let saved = path
-            .ok_or_else(|| std::io::Error::other("no free file name"))
-            .and_then(|path| {
-                std::fs::create_dir_all(&folder)?;
-                art::save_png(&path, &map)?;
-                Ok(path)
-            });
-        self.said = Some(match saved {
-            Ok(path) => {
-                self.saved_to = Some(folder);
-                (format!("Saved {}.", path.display()), false)
-            }
-            Err(why) => (format!("Couldn't save the picture: {why}."), true),
-        });
-    }
-}
-
-fn face(painter: &egui::Painter, rect: Rect, agent: &str, lit: f32, main: Option<&str>) {
-    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    if agent == SPIKE {
-        spike(
-            painter,
-            rect.center(),
-            rect.height() * 0.4,
-            Color32::WHITE.gamma_multiply(lit),
-        );
-    } else if agent == GUNS {
-        painter.rect_filled(rect, 0, colour::BG_INSET.gamma_multiply(lit));
-        gun(
-            painter,
-            rect.scale_from_center(ROOM),
-            ("Vandal", false),
-            (Color32::WHITE.gamma_multiply(lit), TILT),
-        );
-    } else if agent == ANY {
-        painter.rect_filled(rect, 0, colour::BG_INSET.gamma_multiply(lit));
-        let figure = main
-            .and_then(|m| art::agent(painter.ctx(), m))
-            .or_else(|| art::stand_in_portrait(painter.ctx(), 3));
-        if let Some(figure) = figure {
-            painter.image(figure.id(), rect, whole, Color32::BLACK.gamma_multiply(lit));
-        }
-        let _mark = overseer_ui::caps_text(
-            painter,
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "?",
-            overseer_ui::Face::Heavy.at(rect.height() * 0.5),
-            colour::TEXT_DIM.gamma_multiply(lit),
-        );
-    } else if let Some(texture) = art::agent(painter.ctx(), agent) {
-        painter.image(
-            texture.id(),
-            rect,
-            whole,
-            Color32::WHITE.gamma_multiply(lit),
-        );
-    }
-}
-
-/// Who throws a lineup, or for a wallbang the gun it is for.
-fn portrait(painter: &egui::Painter, rect: Rect, lineup: &Lineup, lit: f32, main: Option<&str>) {
-    if lineup.agent == GUNS {
-        gun(
-            painter,
-            rect.scale_from_center(ROOM),
-            (weapon(lineup.ability.as_deref()), false),
-            (Color32::WHITE.gamma_multiply(lit), TILT),
-        );
-    } else {
-        face(painter, rect, &lineup.agent, lit, main);
-    }
-}
-
-fn spike(painter: &egui::Painter, at: egui::Pos2, half: f32, ink: Color32) {
-    if let Some(icon) = art::spike(painter.ctx()) {
-        let [x, y] = art::SPIKE_CORE;
-        let shift = egui::vec2(0.5 - x, 0.5 - y) * (half * 2.0);
-        painter.image(
-            icon.id(),
-            Rect::from_center_size(at + shift, egui::vec2(half, half) * 2.0),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            ink,
-        );
-    }
-}
-
-/// How far a gun in a square is turned, muzzle up and to the left, which
-/// fits it along the diagonal about two fifths longer than lying flat.
-const TILT: f32 = std::f32::consts::FRAC_PI_4;
-
-/// How much of a square a gun gets, so it keeps clear of the edges.
-const ROOM: f32 = 0.95;
-
-/// A gun turned `angle` clockwise and balanced in the middle of `rect`,
-/// as big as fits whole. `solid` draws it as a white shape, like an
-/// ability icon.
-fn gun(
-    painter: &egui::Painter,
-    rect: Rect,
-    (weapon, solid): (&str, bool),
-    (ink, angle): (Color32, f32),
-) {
-    let picture = if solid {
-        art::weapon_shape(painter.ctx(), weapon)
-    } else {
-        art::weapon(painter.ctx(), weapon)
-    };
-    let Some(texture) = picture else {
-        return;
-    };
-    let size = texture.size_vec2().max(egui::vec2(1.0, 1.0));
-    // Halfway between its middle and its weight looks balanced, and keeps
-    // it about a fifth bigger than centring on the weight alone.
-    let core = (egui::Vec2::from(art::weapon_core(weapon)) + egui::vec2(0.5, 0.5)) / 2.0 * size;
-    let turn = egui::emath::Rot2::from_angle(angle);
-    let reach = [
-        egui::vec2(0.0, 0.0),
-        egui::vec2(size.x, 0.0),
-        egui::vec2(0.0, size.y),
-        size,
-    ]
-    .map(|corner| turn * (corner - core))
-    .iter()
-    .fold(egui::vec2(1e-3, 1e-3), |most, c| most.max(c.abs()));
-    let scale = (rect.width() / reach.x).min(rect.height() / reach.y) / 2.0;
-    let mut mesh = egui::Mesh::with_texture(texture.id());
-    mesh.add_rect_with_uv(
-        Rect::from_min_size(rect.center() - core * scale, size * scale),
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        ink,
-    );
-    mesh.rotate(turn, rect.center());
-    painter.add(mesh);
-}
-
-/// A round standing on its base, where a wallbang's shot ends.
-fn bullet(painter: &egui::Painter, at: egui::Pos2, tall: f32, ink: Color32) {
-    let half = tall * 0.17;
-    let (top, bottom) = (at.y - tall / 2.0, at.y + tall / 2.0);
-    let shoulder = tall.mul_add(0.42, top);
-    let mut outline = vec![pos2(at.x - half, bottom), pos2(at.x + half, bottom)];
-    outline.extend((0..=8u8).map(|step| {
-        let turn = std::f32::consts::FRAC_PI_2 * f32::from(step) / 8.0;
-        pos2(
-            half.mul_add(turn.cos(), at.x),
-            (shoulder - top).mul_add(-turn.sin(), shoulder),
-        )
-    }));
-    outline.extend((1..=8u8).rev().map(|step| {
-        let turn = std::f32::consts::FRAC_PI_2 * f32::from(step) / 8.0;
-        pos2(
-            half.mul_add(-turn.cos(), at.x),
-            (shoulder - top).mul_add(-turn.sin(), shoulder),
-        )
-    }));
-    painter.add(egui::Shape::convex_polygon(
-        outline,
-        ink,
-        egui::Stroke::NONE,
-    ));
-    let rim = tall.mul_add(-0.2, bottom);
-    painter.hline(
-        at.x - half..=at.x + half,
-        rim,
-        egui::Stroke::new((tall * 0.07).max(1.0), colour::VOID),
-    );
-}
-
-/// The gun that stands for a wallbang's class, the Vandal when it has none.
-fn weapon(class: Option<&str>) -> &'static str {
-    pick::CLASSES
-        .iter()
-        .find(|(c, _)| Some(*c) == class)
-        .map_or("Vandal", |(_, w)| w)
-}
-
-fn ability<'a>(atlas: &'a Atlas, agent: &str, name: &str) -> Option<(&'a Kit, &'a Ability)> {
-    let owns = |kit: &'a Kit| {
-        kit.abilities
-            .iter()
-            .find(|a| a.name.as_deref() == Some(name))
-            .map(|a| (kit, a))
-    };
-    atlas
-        .agents
-        .iter()
-        .find(|k| k.name == agent)
-        .and_then(owns)
-        .or_else(|| atlas.agents.iter().find_map(owns))
 }
 
 fn waiting(ui: &mut Ui, load: &Load, live: bool) {
@@ -1681,44 +787,6 @@ fn waiting(ui: &mut Ui, load: &Load, live: bool) {
     }
 }
 
-/// Seconds as a clock, 70.5 as 1:10.5, the way a video player shows them.
-/// Rounded to a tenth first, so 59.96 is 1:00 and never 0:60.
-fn clock(seconds: f64) -> String {
-    let tenths = (seconds.max(0.0) * 10.0).round();
-    let minutes = (tenths / 600.0).floor();
-    let rest = (tenths - minutes * 600.0) / 10.0;
-    if rest.fract() == 0.0 {
-        format!("{minutes}:{rest:02}")
-    } else {
-        format!("{minutes}:{rest:04.1}")
-    }
-}
-
-/// A typed time as seconds: 75, 75.5, 1:15, 1:15.5 or 1:01:15. Only the last
-/// part may have a fraction, the same as the backend reads it.
-fn seconds(text: &str) -> Option<f64> {
-    let parts: Vec<&str> = text.trim().split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    let last = parts.len() - 1;
-    let mut total = 0.0;
-    for (at, part) in parts.iter().enumerate() {
-        let whole = part.chars().all(|c| c.is_ascii_digit());
-        let fraction = at == last
-            && part.split_once('.').is_some_and(|(a, b)| {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && (a.to_owned() + b).chars().all(|c| c.is_ascii_digit())
-            });
-        if part.is_empty() || !(whole || fraction) {
-            return None;
-        }
-        total = total * 60.0 + part.parse::<f64>().ok()?;
-    }
-    Some(total)
-}
-
 fn from_before(atlas: &Atlas, lineup: &Lineup) -> bool {
     let changed = atlas
         .maps
@@ -1728,23 +796,54 @@ fn from_before(atlas: &Atlas, lineup: &Lineup) -> bool {
     changed.is_some_and(|at| lineup.saved.is_some_and(|saved| saved < at))
 }
 
-fn replace(lineups: &mut Vec<Lineup>, lineup: Lineup) {
-    lineups.retain(|l| l.id != lineup.id);
-    lineups.push(lineup);
-}
-
-const fn uncut(clip: &Clip) -> bool {
-    clip.file.is_none() && clip.failed.is_none()
-}
-
-fn length(clip: &Clip) -> Option<f64> {
-    Some(clip.to? - clip.from?).filter(|s| *s > 0.0)
+#[cfg(test)]
+fn offline() -> Bridge {
+    Bridge::start(Path::new("."), || {})
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Draft, Lineups, Load, Mode};
+    use super::draft::Draft;
+    use super::request::Load;
+    use super::{Lineups, Mode, offline};
     use overseer_core::{Clip, Lineup};
+
+    #[test]
+    fn a_picture_that_is_there_isnt_called_missing() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let said = |file: &str| super::pictures::absent(&folder.join(file).to_string_lossy());
+        assert_eq!(said("tests/snapshots/normal.png"), "Can't Be Read");
+        assert_eq!(said("Cargo.toml"), "Shows Once Saved");
+        assert_eq!(said("gone.png"), "Missing");
+    }
+
+    #[test]
+    fn a_form_shows_its_own_trouble_and_what_came_after() {
+        let words = |refused: &str, said: &str| {
+            let mut draft = Draft::new("Ascent", Some("Viper"));
+            draft.refused = Some(refused.to_owned());
+            let mut view = super::View {
+                mode: Mode::Edit(Box::new(draft)),
+                said: Some((said.to_owned(), true)),
+                ..super::View::default()
+            };
+            let ctx = egui::Context::default();
+            overseer_ui::fonts::install_fonts(&ctx);
+            let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::form::footer(ui, &mut view);
+            });
+            drawn.textures_delta.clear();
+            let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            };
+            let all: Vec<String> = drawn.shapes.iter().filter_map(text).collect();
+            let count = |what: &str| all.iter().filter(|t| *t == what).count();
+            (count(refused), count(said))
+        };
+        assert_eq!(words("A broke.", "Couldn't save B."), (1, 1));
+        assert_eq!(words("A broke.", "A broke."), (1, 1));
+    }
 
     #[test]
     fn a_saved_lineup_round_trips_through_the_editor() {
@@ -1761,7 +860,7 @@ mod tests {
                 to: Some(77.5),
                 volume: Some(60),
                 file: Some("C:/clip.mp4".to_owned()),
-                failed: None,
+                ..Clip::default()
             }),
             ..Lineup::default()
         };
@@ -1787,40 +886,6 @@ mod tests {
             ..saved
         };
         assert!(!Draft::of(&uncut).clip().is_null());
-    }
-
-    #[test]
-    fn a_save_lands_in_the_list_or_says_why_not() {
-        let mut screen = Lineups {
-            load: Load::Have(Box::default()),
-            ..Lineups::default()
-        };
-        screen.view.mode = Mode::Edit(Box::new(Draft::new("Ascent", None)));
-        screen.view.pending = Some((7, super::Job::Save));
-        screen.answered(7, Err("A lineup needs a title and an agent.".to_owned()));
-        assert!(matches!(screen.view.mode, Mode::Edit(_)));
-        assert!(screen.view.said.as_ref().unwrap().1);
-
-        if let Mode::Edit(draft) = std::mem::take(&mut screen.view.mode) {
-            screen.view.saving = Some(draft);
-        }
-        screen.view.pending = Some((8, super::Job::Save));
-        screen.answered(
-            8,
-            Ok(serde_json::json!({ "id": "b-1", "map": "Ascent", "agent": "Brimstone", "title": "A Main" })),
-        );
-        let Load::Have(atlas) = &screen.load else {
-            panic!("the atlas went away");
-        };
-        assert_eq!(atlas.lineups.len(), 1);
-        assert_eq!(screen.view.selected, None, "the list, with nothing picked");
-        assert!(matches!(screen.view.mode, Mode::Browse));
-
-        screen.view.mode = Mode::Browse;
-        screen.view.saving = Some(Box::new(Draft::new("Ascent", Some("Viper"))));
-        screen.view.pending = Some((9, super::Job::Save));
-        screen.answered(9, Err("yt-dlp couldn't download that video.".to_owned()));
-        assert!(matches!(screen.view.mode, Mode::Edit(_)));
     }
 
     #[test]
@@ -1862,7 +927,8 @@ mod tests {
 
     #[test]
     fn the_last_lineups_show_before_the_backend_answers() {
-        let root = std::env::temp_dir().join("overseer-kept-lineups-test");
+        let root =
+            std::env::temp_dir().join(format!("overseer-kept-lineups-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&root));
         let mut first = Lineups {
             load: Load::Asking { id: 3, kept: None },
@@ -1889,49 +955,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_refresh_keeps_the_lineups_on_screen() {
-        let mut screen = Lineups {
-            load: Load::Asking {
-                id: 30,
-                kept: Some(Box::default()),
-            },
-            ..Lineups::default()
-        };
-        screen.answered(30, Err("The backend went away.".to_owned()));
-        assert!(
-            matches!(screen.load, Load::Have(_)),
-            "the lineups went away"
-        );
-        assert!(
-            screen.view.said.as_ref().is_some_and(|s| s.1),
-            "it didn't say so"
-        );
-
-        screen.load = Load::Asking { id: 31, kept: None };
-        screen.answered(31, Err("The backend went away.".to_owned()));
-        assert!(matches!(screen.load, Load::Refused(_)));
+    fn a_code_is_copied_whichever_screen_is_up() {
+        let mut screen = Lineups::default();
+        screen.view.copy = Some("a code".to_owned());
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            screen.tick(ui.ctx(), &offline(), true);
+        });
+        frame.textures_delta.clear();
+        assert!(matches!(
+            frame.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(code)] if code == "a code"
+        ));
     }
 
     #[test]
-    fn a_save_that_lands_while_the_list_reloads_still_shows() {
-        let mut screen = Lineups {
-            load: Load::Asking { id: 20, kept: None },
-            ..Lineups::default()
+    fn a_volume_between_two_steps_is_left_alone() {
+        let mut volume = 33.0;
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::form::loudness(ui, &mut volume);
+        });
+        frame.textures_delta.clear();
+        assert!((volume - 33.0_f32).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn an_open_form_keeps_its_map_through_a_list_without_it() {
+        let mut view = super::View {
+            map: Some("Ascent".to_owned()),
+            ..super::View::default()
         };
-        screen.view.said = Some(("Saving A Main.".to_owned(), false));
-        screen.view.pending = Some((21, super::Job::Save));
-        screen.answered(
-            21,
-            Ok(serde_json::json!({ "id": "b-1", "map": "Ascent", "agent": "Brimstone", "title": "A Main" })),
-        );
-        assert_eq!(
-            screen.view.said.as_ref().map(|s| s.0.as_str()),
-            Some("Saved A Main.")
-        );
-        screen.answered(20, Ok(serde_json::json!({ "lineups": [] })));
-        let Load::Have(atlas) = &screen.load else {
-            panic!("the list didn't come back");
-        };
-        assert_eq!(atlas.lineups.len(), 1, "the saved lineup is missing");
+        view.mode = Mode::Edit(Box::new(view.draft()));
+        view.settle(&overseer_core::Atlas::default());
+        assert_eq!(view.map.as_deref(), Some("Ascent"));
+        view.mode = Mode::Browse;
+        view.settle(&overseer_core::Atlas::default());
+        assert_eq!(view.map, None);
     }
 }

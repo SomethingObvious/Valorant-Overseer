@@ -1,3 +1,5 @@
+use std::os::windows::process::CommandExt as _;
+
 use egui::{Align2, ScrollArea, Sense, Ui, pos2, vec2};
 
 #[cfg(test)]
@@ -7,7 +9,7 @@ use crate::board::grid::Column;
 use crate::controls;
 use crate::hotkey;
 use crate::lineups::{COLOURS, SIZES, SPEEDS, speed_name, swatch};
-use crate::offline::Offline;
+use crate::offline::{Look, Offline};
 use crate::overlay::Corner;
 use crate::settings::{Discord, MapTurn, Quality, Settings, Showing};
 #[cfg(test)]
@@ -18,7 +20,9 @@ use crate::{app, panel};
 use egui::{CentralPanel, Panel};
 #[cfg(test)]
 use overseer_core::Board;
-use overseer_ui::{Face, caps_at, caps_text, caps_width, colour, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_at, caps_text, caps_width};
+use overseer_ui::{colour, size, space};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Trouble<'a> {
@@ -35,6 +39,7 @@ pub(crate) fn settings(
     let mut changed = false;
     let still = quality == Quality::Efficient;
     ScrollArea::vertical()
+        .id_salt("settings")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(space::LG);
@@ -97,6 +102,7 @@ pub(crate) fn settings(
 
 pub(crate) fn help(ui: &mut Ui) {
     ScrollArea::vertical()
+        .id_salt("help")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(space::LG);
@@ -141,7 +147,7 @@ fn updates(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
         ui.add_space(space::XL);
         if controls::button(ui, "Open Release Page", controls::Tone::Plain, true).clicked() {
             drop(overseer_native::launch(
-                std::process::Command::new("explorer").arg(crate::update::LATEST),
+                crate::explorer().arg(crate::update::LATEST),
             ));
         }
     });
@@ -166,31 +172,29 @@ fn offline_chat(ui: &mut Ui, offline: &mut Offline, still: bool) {
         "Appear offline to your friends in Riot chat. Nothing changes in the game.",
     );
     let on = offline.on();
-    let restarts = offline.state.is_some_and(|s| !s.running) && !on;
-    let now = ui.input(|i| i.time);
-    if offline.playing || offline.armed.is_some_and(|at| now - at > ARMED) {
+    let restarts = offline.restarts();
+    if offline.playing {
         offline.armed = None;
     }
-    if offline.armed.is_some() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(ARMED));
-    }
+    let armed = controls::is_armed(ui.ctx(), &mut offline.armed);
     let about = match offline.state {
         _ if restarts && offline.playing => {
             "Finish this match first. Turning it on restarts the Riot Client and VALORANT"
         }
-        _ if restarts && offline.armed.is_some() => {
-            "Press again to restart the Riot Client and VALORANT"
-        }
-        None => "Asking the backend whether the chat proxy is running",
+        _ if restarts && armed => "Press again to restart the Riot Client and VALORANT",
+        None => "Overseer doesn't know yet whether the chat proxy is running",
         Some(s) if !s.running => "Restarts the Riot Client and VALORANT through Overseer",
-        Some(s) if s.enabled && s.connected => "Your friends see you as offline",
+        Some(s) if s.enabled && s.connected => match s.status {
+            Look::Offline => "Your friends see you as offline",
+            Look::Away => "Your friends see you as away",
+            Look::Mobile => "Your friends see you as on mobile",
+        },
         Some(s) if s.enabled => "On, from the moment the Riot Client signs in to chat",
         Some(_) => "Your friends see you online. Switch it back on without a restart",
     };
     let pressed = ui
         .add_enabled_ui(!(restarts && offline.playing), |ui| {
-            let name = if offline.armed.is_some() {
+            let name = if restarts && armed {
                 "Press Again to Restart"
             } else {
                 "Appear Offline"
@@ -198,11 +202,11 @@ fn offline_chat(ui: &mut Ui, offline: &mut Offline, still: bool) {
             switch(ui, name, about, on, false, still)
         })
         .inner;
-    if pressed && offline.state.is_some() {
-        offline.armed = (restarts && offline.armed.is_none()).then_some(now);
-        if offline.armed.is_none() {
-            offline.wanted = Some(!on);
-        }
+    if pressed {
+        offline.press(ui.ctx());
+    }
+    if let Some(fault) = offline.fault.as_deref() {
+        note(ui, fault);
     }
     if let Some(said) = offline.said.as_deref() {
         note(ui, said);
@@ -236,29 +240,27 @@ fn discord(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
     flipped
 }
 
-const ARMED: f64 = 5.0;
-
 fn data(ui: &mut Ui, root: &std::path::Path) {
     section(
         ui,
         "Your Data",
         "Everything Overseer keeps is plain files on this PC, yours to open and change.",
     );
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space(space::XL);
-        for (label, folder) in [
-            ("Settings and Notes", root.join(".overseer")),
-            ("Lineups", root.join("lineups")),
-            ("Match History", root.join("backend").join("data")),
-            ("App Folder", root.to_path_buf()),
-        ] {
-            if controls::button(ui, label, controls::Tone::Plain, true).clicked() {
-                drop(std::fs::create_dir_all(&folder));
-                drop(overseer_native::launch(
-                    std::process::Command::new("explorer").arg(&folder),
-                ));
+        ui.horizontal_wrapped(|ui| {
+            for (label, folder) in [
+                ("Settings and Notes", root.join(".overseer")),
+                ("Lineups", root.join("lineups")),
+                ("Match History", root.join("backend").join("data")),
+                ("App Folder", root.to_path_buf()),
+            ] {
+                if controls::button(ui, label, controls::Tone::Plain, true).clicked() {
+                    drop(std::fs::create_dir_all(&folder));
+                    crate::open_folder(&folder);
+                }
             }
-        }
+        });
     });
     note(
         ui,
@@ -282,13 +284,51 @@ fn data(ui: &mut Ui, root: &std::path::Path) {
     );
 }
 
+/// What cmd runs to open the uninstaller.
+// Quoted by hand, because cmd takes an ampersand in a folder's name for the
+// start of another command otherwise. With /s it takes off the outer quotes.
+fn uninstall_line(powershell: &std::path::Path, script: &std::path::Path) -> std::ffi::OsString {
+    let mut line = std::ffi::OsString::from(r#"/d /s /c "start "Uninstall Valorant Overseer" ""#);
+    line.push(powershell);
+    line.push(r#"" -NoProfile -ExecutionPolicy Bypass -File ""#);
+    line.push(script);
+    line.push(r#""""#);
+    line
+}
+
+fn uninstaller(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("scripts").join("uninstall.ps1")
+}
+
+pub(crate) fn open_uninstaller(root: &std::path::Path) -> bool {
+    let windows = crate::windows().join("System32");
+    // Through start, so the uninstaller's parent is cmd and not this window:
+    // it spares its parent, which would keep overseer.exe locked.
+    overseer_native::launch(std::process::Command::new(windows.join("cmd.exe")).raw_arg(
+        uninstall_line(
+            &windows.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            &uninstaller(root),
+        ),
+    ))
+    .is_ok()
+}
+
+fn cannot_uninstall(root: &std::path::Path) -> Option<&'static str> {
+    if root.join(".git").exists() {
+        Some("This is a copy of the source, so there's nothing to uninstall.")
+    } else if uninstaller(root).is_file() {
+        None
+    } else {
+        Some(
+            "The uninstaller is missing from Overseer's folder. Installing Overseer again puts it back.",
+        )
+    }
+}
+
 fn uninstall(ui: &mut Ui, root: &std::path::Path) {
     section(ui, "Uninstall", "Take Overseer off this PC.");
-    if root.join(".git").exists() {
-        note(
-            ui,
-            "This is a copy of the source, so there's nothing to uninstall.",
-        );
+    if let Some(why) = cannot_uninstall(root) {
+        note(ui, why);
         return;
     }
     if twice(
@@ -297,24 +337,9 @@ fn uninstall(ui: &mut Ui, root: &std::path::Path) {
         "Uninstall Overseer",
         "Click Again to Uninstall",
     ) {
-        let windows = std::env::var_os("SystemRoot")
-            .map_or_else(
-                || std::path::PathBuf::from(r"C:\Windows"),
-                std::path::PathBuf::from,
-            )
-            .join("System32");
-        // Through start, so the uninstaller's parent is cmd and not this
-        // window: it spares its parent, which would keep overseer.exe locked.
-        let started = overseer_native::launch(
-            std::process::Command::new(windows.join("cmd.exe"))
-                .args(["/d", "/c", "start", "Uninstall Valorant Overseer"])
-                .arg(windows.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(root.join("scripts").join("uninstall.ps1")),
-        );
-        if started.is_ok() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        let now = ui.input(|i| i.time);
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(UNINSTALL), now));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
     note(
         ui,
@@ -325,31 +350,25 @@ fn uninstall(ui: &mut Ui, root: &std::path::Path) {
 
 fn twice(ui: &mut Ui, id: &str, label: &str, again: &str) -> bool {
     let armed_at = egui::Id::new(id);
-    let now = ui.input(|i| i.time);
-    let armed = ui
-        .data(|d| d.get_temp::<f64>(armed_at))
-        .is_some_and(|at| now - at < ARMED);
+    let mut first = ui
+        .data(|d| d.get_temp::<Option<controls::Armed>>(armed_at))
+        .flatten();
+    let armed = controls::is_armed(ui.ctx(), &mut first);
     let mut confirmed = false;
     ui.horizontal_wrapped(|ui| {
         ui.add_space(space::XL);
         let label = if armed { again } else { label };
         if controls::button(ui, label, controls::Tone::Danger, true).clicked() {
-            ui.data_mut(|d| {
-                if armed {
-                    d.remove::<f64>(armed_at);
-                } else {
-                    d.insert_temp(armed_at, now);
-                }
-            });
-            confirmed = armed;
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(ARMED));
+            confirmed = controls::pressed_twice(ui.ctx(), &mut first);
         }
     });
+    ui.data_mut(|d| d.insert_temp(armed_at, first));
     confirmed
 }
 
 pub(crate) const CLEAR_MET: &str = "clear-met";
+/// When Uninstall was confirmed, for the close it asks for.
+pub(crate) const UNINSTALL: &str = "uninstall";
 
 const MARKS: [(&str, &str); 13] = [
     (
@@ -375,11 +394,11 @@ const MARKS: [(&str, &str); 13] = [
     ),
     (
         "Mark by Games",
-        "A tick means Overseer found every recent game of theirs. A cross means Riot stopped answering first. Rest on either for why.",
+        "A tick means Overseer found every recent game of theirs. A cross means some couldn't be read. Rest on either for why.",
     ),
     (
         "Blue Tag",
-        "The gun an enemy will likely hold this round, in agent select and the first two rounds of each half.",
+        "The gun an enemy will likely hold this round, in the first two rounds of each half.",
     ),
     (
         "Number Colours",
@@ -412,34 +431,45 @@ fn legend(ui: &mut Ui) {
         .map(|(mark, _)| caps_width(ui.painter(), mark, font.clone()))
         .fold(0.0, f32::max);
     for (mark, what) in MARKS {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::hover());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{mark}. {what}"))
+        meaning(ui, widest, (mark, what), |painter, at| {
+            let _mark = caps_text(
+                painter,
+                at,
+                Align2::LEFT_CENTER,
+                mark,
+                font.clone(),
+                colour::TEXT,
+            );
         });
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let painter = ui.painter();
-        let _mark = caps_text(
-            painter,
-            pos2(rect.left() + space::XL, rect.center().y),
-            Align2::LEFT_CENTER,
-            mark,
-            font.clone(),
-            colour::TEXT,
-        );
-        painter.text(
-            pos2(
-                rect.left() + space::XL + widest + space::LG,
-                rect.center().y,
-            ),
-            Align2::LEFT_CENTER,
-            what,
-            Face::Body.at(size::LABEL + 1.0),
-            colour::TEXT_FAINT,
-        );
     }
+}
+
+/// One mark or key drawn by `draw`, at most `widest`, and what it means beside it.
+fn meaning(
+    ui: &mut Ui,
+    widest: f32,
+    (name, what): (&str, &str),
+    draw: impl FnOnce(&egui::Painter, egui::Pos2),
+) {
+    let at = space::XL + widest + space::LG;
+    let galley = ui.painter().layout(
+        what.to_owned(),
+        Face::Body.at(size::LABEL + 1.0),
+        colour::TEXT_FAINT,
+        (ui.available_width() - at - space::XL).max(120.0),
+    );
+    let tall = (galley.size().y + space::MD).max(space::ROW);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name}. {what}"))
+    });
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    draw(ui.painter(), pos2(rect.left() + space::XL, rect.center().y));
+    let top = rect.center().y - galley.size().y / 2.0;
+    ui.painter()
+        .galley(pos2(rect.left() + at, top), galley, colour::TEXT_FAINT);
 }
 
 fn keys(ui: &mut Ui) {
@@ -458,10 +488,13 @@ fn keys(ui: &mut Ui) {
         ("l", "Open or close your lineups"),
         ("w", "Jump to the next player worth a look"),
         ("o", overlay.as_str()),
-        ("arrows", "Select the previous or next player"),
+        (
+            "arrows",
+            "Select the previous or next player. On Lineups, pick the next lineup that way",
+        ),
         ("home, end", "Select the first or last player"),
-        ("n", "Write a note about the selected player"),
-        ("ctrl c", "Copy the selected player's Riot ID"),
+        ("n", "On the board, write a note about the selected player"),
+        ("ctrl c", "On the board, copy the selected player's Riot ID"),
         (
             "?",
             "Open this list and what the marks on the board mean. F1 does the same",
@@ -474,38 +507,24 @@ fn keys(ui: &mut Ui) {
             "On the board, jump to the other team. On Lineups, show or hide every lineup's name",
         ),
         ("r", "Turn the lineup map a quarter turn"),
+        ("m", "Measure on the lineup map, or put the ruler away"),
         (
             "f",
             "Show a lineup's clip full screen, or leave full screen",
         ),
-        ("left, right", "Skip a lineup's clip back or on 5 seconds"),
+        (
+            "left, right",
+            "Skip a clip back or on 5 seconds, in full screen or while you fill in a lineup",
+        ),
     ];
     let widest = keys
         .iter()
-        .map(|(key, _)| overseer_ui::keycap_width(ui.painter(), key))
+        .map(|(key, _)| overseer_ui::widgets::keycap_width(ui.painter(), key))
         .fold(0.0, f32::max);
     for (key, what) in keys {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::hover());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{key}. {what}"))
+        meaning(ui, widest, (key, what), |painter, at| {
+            let _plate = overseer_ui::widgets::keycap(painter, at, key);
         });
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let painter = ui.painter();
-        let _plate =
-            overseer_ui::keycap(painter, pos2(rect.left() + space::XL, rect.center().y), key);
-        painter.text(
-            pos2(
-                rect.left() + space::XL + widest + space::LG,
-                rect.center().y,
-            ),
-            Align2::LEFT_CENTER,
-            what,
-            Face::Body.at(size::LABEL + 1.0),
-            colour::TEXT_FAINT,
-        );
     }
 }
 
@@ -611,7 +630,7 @@ fn kind_about(settings: &Settings, words: &[&str], off: bool) -> String {
         return "Hidden".to_owned();
     }
     if words.is_empty() {
-        return "Agent select and the first two rounds of each half".to_owned();
+        return "The first two rounds of each half".to_owned();
     }
     let shown = words
         .iter()
@@ -862,7 +881,6 @@ fn clip_tools(ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_space(space::XL);
         if controls::button(ui, "Update Clip Tools", controls::Tone::Plain, true).clicked() {
-            use std::os::windows::process::CommandExt as _;
             // CREATE_NEW_CONSOLE. winget installs a missing package and
             // upgrades one that is already there.
             let get = |id: &str| {
@@ -872,8 +890,11 @@ fn clip_tools(ui: &mut Ui) {
                 )
             };
             let script = format!("{} & {} & pause", get("yt-dlp.yt-dlp"), get("Gyan.FFmpeg"));
+            let system = crate::windows().join("System32");
             drop(overseer_native::launch(
-                std::process::Command::new("cmd")
+                std::process::Command::new(system.join("cmd.exe"))
+                    // cmd looks for winget in the folder it starts in first.
+                    .current_dir(&system)
                     .raw_arg(format!("/c {script}"))
                     .creation_flags(0x0000_0010),
             ));
@@ -997,48 +1018,53 @@ fn lineup_maps(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
 
 fn area_colour(ui: &mut Ui, settings: &mut Settings) -> bool {
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.set_min_height(space::ROW + space::SM);
+    ui.horizontal_top(|ui| {
         ui.add_space(space::XL);
         row_name(ui, "Area Colour");
-        if controls::chip(ui, "By Side", settings.lineups.area_colour.is_none()).clicked() {
-            settings.lineups.area_colour = None;
-            changed = true;
-        }
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for hex in COLOURS {
-            let on = settings
-                .lineups
-                .area_colour
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(hex));
-            if swatch(ui, hex, on).clicked() {
-                settings.lineups.area_colour = Some(hex.to_owned());
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(space::ROW + space::SM);
+            if controls::chip(ui, "By Side", settings.lineups.area_colour.is_none()).clicked() {
+                settings.lineups.area_colour = None;
                 changed = true;
             }
-        }
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for hex in COLOURS {
+                let on = settings
+                    .lineups
+                    .area_colour
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(hex));
+                if swatch(ui, hex, on).clicked() {
+                    settings.lineups.area_colour = Some(hex.to_owned());
+                    changed = true;
+                }
+            }
+        });
     });
     changed
 }
 
 fn choice(ui: &mut Ui, name: &str, options: &[(f32, String)], value: &mut f32) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.set_height(space::ROW + space::SM);
+    ui.horizontal_top(|ui| {
         ui.add_space(space::XL);
         row_name(ui, name);
-        for (option, label) in options {
-            if controls::chip(ui, label, (*value - option).abs() < 0.001).clicked() {
-                *value = *option;
-                changed = true;
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(space::ROW + space::SM);
+            for (option, label) in options {
+                if controls::chip(ui, label, (*value - option).abs() < 0.001).clicked() {
+                    *value = *option;
+                    changed = true;
+                }
             }
-        }
+        });
     });
     changed
 }
 
 fn row_name(ui: &mut Ui, name: &str) {
-    let (rect, _response) = ui.allocate_exact_size(vec2(96.0, space::ROW), Sense::hover());
+    let (rect, _response) =
+        ui.allocate_exact_size(vec2(96.0, space::ROW + space::SM), Sense::hover());
     let _drawn = caps_text(
         ui.painter(),
         pos2(rect.left(), rect.center().y),
@@ -1123,16 +1149,21 @@ pub(crate) fn title(ui: &mut Ui, text: &str, about: &str) {
             colour::TEXT_STRONG,
         );
     }
+    let galley = ui.painter().layout(
+        about.to_owned(),
+        Face::Display.at(size::TITLE),
+        colour::TEXT_DIM,
+        2.0f32.mul_add(-space::XL, ui.available_width()).max(120.0),
+    );
+    // Each line past the first adds its own height.
+    let lines = galley.rows.len().max(1) as f32;
+    let tall = galley.size().y.mul_add(1.0 - 1.0 / lines, space::XL);
     let (rect, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), space::XL), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.painter().text(
-            pos2(rect.left() + space::XL, rect.center().y),
-            Align2::LEFT_CENTER,
-            about,
-            Face::Display.at(size::TITLE),
-            colour::TEXT_DIM,
-        );
+        let top = rect.center().y - galley.size().y / 2.0;
+        ui.painter()
+            .galley(pos2(rect.left() + space::XL, top), galley, colour::TEXT_DIM);
     }
 }
 
@@ -1167,7 +1198,7 @@ fn jumps(ui: &mut Ui) {
         .inner_margin(egui::Margin::symmetric(space::XL as i8, 0))
         .show(ui, |ui| {
             for (group, names) in SECTIONS {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = vec2(space::SM, space::SM);
                     let (rect, _response) =
                         ui.allocate_exact_size(vec2(GROUP, space::ROW - space::SM), Sense::hover());
@@ -1179,11 +1210,14 @@ fn jumps(ui: &mut Ui) {
                         Face::Display.at(size::MICRO),
                         colour::TEXT_FAINT,
                     );
-                    for &name in names {
-                        if controls::chip(ui, name, false).clicked() {
-                            open_at(ui.ctx(), name);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_min_height(space::ROW - space::SM);
+                        for &name in names {
+                            if controls::chip(ui, name, false).clicked() {
+                                open_at(ui.ctx(), name);
+                            }
                         }
-                    }
+                    });
                 });
             }
         });
@@ -1199,9 +1233,6 @@ fn section(ui: &mut Ui, text: &str, about: &str) {
         ui.ctx()
             .data_mut(|d| d.remove::<String>(egui::Id::new(JUMP)));
     }
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
     let painter = ui.painter().clone();
     let drawn = caps_text(
         &painter,
@@ -1211,16 +1242,37 @@ fn section(ui: &mut Ui, text: &str, about: &str) {
         Face::Heavy.at(17.0),
         colour::TEXT_STRONG,
     );
-    let about_at = painter.text(
-        pos2(drawn.right() + space::LG, rect.center().y + 1.0),
-        Align2::LEFT_CENTER,
-        about,
-        Face::Body.at(size::MICRO + 1.0),
-        colour::TEXT_FAINT,
-    );
-    if about_at.right() + space::MD < rect.right() - space::XL {
+    let font = Face::Body.at(size::MICRO + 1.0);
+    let beside = painter.layout_no_wrap(about.to_owned(), font.clone(), colour::TEXT_FAINT);
+    let mut end = drawn.right();
+    if end + space::LG + beside.size().x <= rect.right() - space::XL {
+        let at = pos2(
+            end + space::LG,
+            rect.center().y + 1.0 - beside.size().y / 2.0,
+        );
+        end = at.x + beside.size().x;
+        painter.galley(at, beside, colour::TEXT_FAINT);
+    } else {
+        // No room beside the name, so it goes under it.
+        let under = painter.layout(
+            about.to_owned(),
+            font,
+            colour::TEXT_FAINT,
+            2.0f32.mul_add(-space::XL, rect.width()).max(120.0),
+        );
+        let (below, _response) = ui.allocate_exact_size(
+            vec2(rect.width(), under.size().y + space::SM),
+            Sense::hover(),
+        );
+        painter.galley(
+            pos2(below.left() + space::XL, below.top()),
+            under,
+            colour::TEXT_FAINT,
+        );
+    }
+    if end + space::MD < rect.right() - space::XL {
         painter.hline(
-            about_at.right() + space::MD..=rect.right() - space::XL,
+            end + space::MD..=rect.right() - space::XL,
             rect.center().y + 1.0,
             (1.0, colour::LINE),
         );
@@ -1230,7 +1282,7 @@ fn section(ui: &mut Ui, text: &str, about: &str) {
 /// One switch, true when clicked. `one_of` draws it as one choice among
 /// siblings instead of an on/off pip, so nobody tries to pick two corners.
 fn switch(ui: &mut Ui, name: &str, about: &str, on: bool, one_of: bool, still: bool) -> bool {
-    overseer_ui::choice(ui, name, about, on, one_of, still)
+    overseer_ui::widgets::choice(ui, name, about, on, one_of, still)
 }
 
 pub(crate) fn note(ui: &mut Ui, text: &str) {
@@ -1344,7 +1396,7 @@ fn beside(
     notes: &mut crate::notes::Notes,
     career: &crate::career::Career,
 ) {
-    let panel_width = app::panel_width(width, None);
+    let panel_width = app::split::panel_width(width, None);
     Panel::right("detail")
         .exact_size(panel_width)
         .frame(egui::Frame::NONE)
@@ -1366,7 +1418,7 @@ fn beside(
             let player = selected
                 .and_then(|id| board.players.iter().find(|p| p.name.as_deref() == Some(id)));
             let side = player.map_or(board::Side::Enemy, |p| board::side_of(board, p));
-            panel::show(ui, player, side, notes, career, false);
+            panel::show(ui, player, side, notes, career, (None, false));
         });
 }
 
@@ -1425,4 +1477,31 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
                 },
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{cannot_uninstall, uninstall_line, uninstaller};
+
+    #[test]
+    fn a_folder_without_the_uninstaller_says_so() {
+        let root =
+            std::env::temp_dir().join(format!("overseer-no-uninstall-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        assert!(cannot_uninstall(&root).is_some_and(|why| why.contains("missing")));
+        std::fs::write(uninstaller(&root), "").unwrap();
+        assert_eq!(cannot_uninstall(&root), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_uninstaller_opens_from_a_folder_with_an_ampersand() {
+        let line = uninstall_line(Path::new(r"C:\ps.exe"), Path::new(r"D:\Me & You\u.ps1"));
+        assert_eq!(
+            line.to_string_lossy(),
+            r#"/d /s /c "start "Uninstall Valorant Overseer" "C:\ps.exe" -NoProfile -ExecutionPolicy Bypass -File "D:\Me & You\u.ps1"""#
+        );
+    }
 }

@@ -4,12 +4,13 @@
 //! test -p overseer-app site -- --ignored`, then crop and save them as WebP
 //! into `docs/assets/shots`. `SITE_ATLAS=<file>` adds the Lineups picture,
 //! from a JSON file with a map and an agent the way the backend's
-//! `lineups.overview()` gives them, since the minimap is fetched onto this
+//! `lineup_store.overview()` gives them, since the minimap is fetched onto this
 //! machine.
 
 use egui::{Ui, Vec2, vec2};
 use egui_kittest::Harness;
 use overseer_core::{Board, Bridge, Player};
+use overseer_ui as design;
 
 use super::{
     A_HISTORY, NOW_MS, Scene, career, draw, evidence, machine, overlay_board, past_games, sample,
@@ -19,7 +20,6 @@ use crate::history::History;
 use crate::lineups::Lineups;
 use crate::settings::{MapTurn, Quality, Settings};
 use crate::view;
-use overseer_ui as design;
 
 /// The snapshots' players as the site shows them: well-known pros' handles
 /// bent far enough that none is a real Riot ID, with the short custom tags
@@ -243,7 +243,7 @@ fn set(p: &mut Player, line: &Line) {
     p.history_done = line.name == "Aspasito#777";
     p.history_note = p
         .history_done
-        .then(|| "Found only 19 of 20 games in the last 30 days. That's all of them.".to_owned());
+        .then(|| "Found only 19 of 20 Competitive games in the last 30 days. Other modes weren't counted.".to_owned());
     p.smurf = false;
     p.smurf_reasons.clear();
     p.smurf_evidence.clear();
@@ -296,7 +296,6 @@ fn vexlyn(p: &mut Player) {
     });
     p.stack_guess = Some(overseer_core::StackGuess {
         size: Some(3),
-        confidence: Some(81),
         shared: Some(6),
         same: Some(5),
     });
@@ -432,7 +431,7 @@ fn tendencies() -> overseer_core::Tendencies {
             pos: Some(1.4 * (pct - 0.5) / 0.4),
             left: Some(ends.0.to_owned()),
             right: Some(ends.1.to_owned()),
-            share: Some(crate::panel::ordinal(pct)),
+            share: Some(crate::panel::ladder::ordinal(pct)),
             ..overseer_core::TendencyFinding::default()
         }
     };
@@ -834,7 +833,7 @@ fn the_site_pictures_render_to_the_folder() {
                 },
                 (false, shot),
             );
-        design::install_fonts(&harness.ctx);
+        design::fonts::install_fonts(&harness.ctx);
         harness.ctx.set_style_of(egui::Theme::Dark, design::style());
         harness.run();
         harness.state_mut().0 = true;

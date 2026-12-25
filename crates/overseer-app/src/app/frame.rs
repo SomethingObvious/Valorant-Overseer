@@ -1,33 +1,43 @@
 use egui::{CentralPanel, Panel, Ui};
-use overseer_core::Status;
-
-use crate::board;
-use crate::header;
-use crate::settings::{self, Quality};
 use overseer_ui::{self, colour, motion, space};
 
-use super::{COMPACT, DWELL, Overseer, Screen, panel_grip};
+use super::keys::Hint;
+use super::picks::DWELL;
+use super::split::panel_grip;
+use super::{COMPACT, Overseer, Screen};
+use crate::settings::Quality;
+use crate::{board, header};
 
 impl Overseer {
-    pub(super) fn window(&mut self, ui: &mut Ui, edge: bool) {
-        self.keys(ui);
-        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-            self.keyboard_owns = false;
-        }
-        let now = ui.input(|i| i.time);
-        if self.hovered.is_some() && now - self.hovered_at < DWELL {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(DWELL));
+    fn ask_for_frames(&self, ctx: &egui::Context, now: f64) {
+        if self.picks.hovered.is_some() && now - self.picks.hovered_at < DWELL {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(DWELL));
         }
         // The rows land from a timestamp, not egui's animator, so nothing
         // else asks for these frames.
         if board::settling(
-            (now - self.roster_at) as f32,
+            (now - self.picks.roster_at) as f32,
             self.quality() == Quality::Efficient,
         ) {
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
+    }
 
+    fn footer_note(&mut self, ctx: &egui::Context, noted: bool) {
+        if noted {
+            self.perform(ctx, Hint::Note);
+            // The box has to be there in the frame that gives it the keyboard.
+            ctx.request_discard("a note was opened");
+        }
+    }
+
+    pub(super) fn window(&mut self, ui: &mut Ui, edge: bool) {
+        self.keys(ui);
+        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            self.picks.keyboard_owns = false;
+        }
+        let now = ui.input(|i| i.time);
+        self.ask_for_frames(ui.ctx(), now);
         self.appear(ui, now);
 
         let chrome = egui::Frame::NONE.fill(colour::BG);
@@ -44,23 +54,38 @@ impl Overseer {
         if let Some(pressed) = pressed {
             self.chrome(ui.ctx(), pressed);
         }
-        if refresh && self.status == Status::Live {
-            let _asked = self.bridge.ask("refresh", serde_json::Value::Null);
+        if refresh {
+            self.look_again(ui.ctx());
         }
-        if let Some(hint) = clicked {
+        // A click takes the keyboard from every box it lands outside of, so the
+        // note is opened once the panel has been drawn.
+        let noted = clicked == Some(Hint::Note) && self.screen_showing == Screen::Board;
+        if let Some(hint) = clicked.filter(|_| !noted) {
             self.perform(ui.ctx(), hint);
         }
 
-        let turning = ui.ctx().animate_value_with_time(
+        let over = self.pace(motion::QUICK) / 2.0;
+        let mut turning = ui.ctx().animate_value_with_time(
             egui::Id::new("screen"),
             f32::from(self.screen == self.screen_showing),
-            self.pace(motion::QUICK) / 2.0,
+            over,
         );
         if turning <= 0.02 && self.screen != self.screen_showing {
+            if self.screen_showing == Screen::Settings {
+                self.offline.leave();
+            }
             if self.screen_showing == Screen::Lineups {
                 self.lineups.leave();
+                self.drop_pictures(ui.ctx());
             }
             self.screen_showing = self.screen;
+            if self.screen == Screen::Settings {
+                self.offline.opened();
+            }
+            // With nothing to fade, a frame at this strength is a flash.
+            if over <= 0.0 {
+                turning = 1.0;
+            }
         }
         if self.other_screen(ui, chrome, turning) {
             return;
@@ -75,6 +100,7 @@ impl Overseer {
             ui.ctx().request_repaint();
         }
         let panel = self.panel_visible.then(|| self.detail(ui, width));
+        self.footer_note(ui.ctx(), noted);
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -90,7 +116,7 @@ impl Overseer {
         if let Some(panel) = panel
             && panel_grip(ui, panel, width, &mut self.settings.panel_width)
         {
-            settings::save(&self.root, &self.settings);
+            self.save_settings(ui.ctx());
         }
     }
 }

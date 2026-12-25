@@ -6,7 +6,9 @@
 //! default borderless mode, and nothing can draw over exclusive fullscreen.
 
 use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2, ViewportBuilder, ViewportId, pos2, vec2};
-use overseer_ui::{Face, caps_text, colour, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, space};
 use serde::{Deserialize, Serialize};
 
 const MARGIN: f32 = 16.0;
@@ -56,6 +58,44 @@ impl Corner {
     }
 }
 
+/// The monitor the overlay goes on, in this window's points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Screen {
+    /// Its top left on the desktop, in physical pixels.
+    origin: [i32; 2],
+    /// How many physical pixels a point is there.
+    dense: f32,
+    size: Vec2,
+}
+
+impl Screen {
+    fn of(screen: overseer_native::Screen, zoom: f32) -> Self {
+        let [left, top, right, bottom] = screen.area;
+        let dense = screen.scale * zoom;
+        Self {
+            origin: [left, top],
+            dense,
+            size: vec2((right - left) as f32, (bottom - top) as f32) / dense,
+        }
+    }
+
+    pub(crate) fn of_the_game(ctx: &egui::Context) -> Option<Self> {
+        overseer_native::game_screen().map(|screen| Self::of(screen, ctx.zoom_factor()))
+    }
+
+    pub(crate) fn tallest(self) -> f32 {
+        (self.size.y * 0.8).max(CEILING)
+    }
+
+    fn pixels(self, at: Pos2) -> [i32; 2] {
+        let [left, top] = self.origin;
+        [
+            left + (at.x * self.dense).round() as i32,
+            top + (at.y * self.dense).round() as i32,
+        ]
+    }
+}
+
 fn place(corner: Corner, monitor: Vec2, size: Vec2) -> Pos2 {
     let right = (monitor.x - size.x - MARGIN).max(MARGIN);
     let bottom = (monitor.y - size.y - MARGIN - TASKBAR).max(MARGIN);
@@ -73,30 +113,25 @@ pub(crate) const DESIGNED: f32 = crate::board::OVERLAY_HEIGHT;
 
 pub(crate) const CEILING: f32 = 700.0;
 
-pub(crate) fn tallest(monitor: f32) -> f32 {
-    (monitor * 0.8).max(CEILING)
-}
-
 const PLATE: f32 = 32.0;
 
 pub(crate) const GREETING: f32 = PLATE + 2.0 * space::MD;
 
 pub(crate) fn show(
     ctx: &egui::Context,
-    corner: Corner,
+    (corner, screen): (Corner, Screen),
     height: f32,
     mut board: impl FnMut(&mut Ui),
 ) {
-    let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
-        ctx.request_repaint();
-        return;
-    };
-    let size = vec2(WIDTH, height.clamp(GREETING, tallest(monitor.y)));
-    let at = place(corner, monitor, size);
+    let size = vec2(WIDTH, height.clamp(GREETING, screen.tallest()));
+    let [x, y] = screen.pixels(place(corner, screen.size, size));
     ctx.show_viewport_immediate(
-        id_for(corner, size.y),
-        attributes(at, size),
+        id_for([x, y], screen.dense),
+        attributes(pos2(x as f32, y as f32) / screen.dense, size),
         |ui, _class| {
+            // Before its first frame, as a window moved once it shows stops
+            // being composited.
+            overseer_native::hold_at(TITLE, x, y);
             contents(ui, &mut board);
         },
     );
@@ -196,10 +231,9 @@ pub(crate) fn hide_button(ui: &Ui, rect: Rect) -> bool {
     response.clicked()
 }
 
-fn id_for(corner: Corner, height: f32) -> ViewportId {
-    let bottom = matches!(corner, Corner::BottomLeft | Corner::BottomRight);
-    let placed_by = bottom.then(|| height.to_bits());
-    ViewportId::from_hash_of(("overseer-overlay", corner.label(), placed_by))
+/// A new window for every place, since one can't be moved once it shows.
+fn id_for(at: [i32; 2], dense: f32) -> ViewportId {
+    ViewportId::from_hash_of(("overseer-overlay", at, dense.to_bits()))
 }
 
 fn attributes(at: Pos2, size: Vec2) -> ViewportBuilder {
@@ -221,22 +255,51 @@ mod tests {
     use super::{Corner, DESIGNED};
 
     #[test]
+    fn it_goes_on_the_games_monitor() {
+        let screen = super::Screen::of(
+            overseer_native::Screen {
+                area: [-1920, 100, 0, 1180],
+                scale: 1.5,
+            },
+            1.0,
+        );
+        assert_eq!(screen.size, egui::vec2(1280.0, 720.0));
+        let size = egui::vec2(super::WIDTH, 300.0);
+        let [x, y] = screen.pixels(super::place(Corner::TopRight, screen.size, size));
+        assert_eq!(y, 124);
+        assert_eq!(x + (super::WIDTH * 1.5).round() as i32, -24);
+    }
+
+    #[test]
     fn a_corner_is_part_of_the_windows_identity() {
+        let screen = |area| super::Screen::of(overseer_native::Screen { area, scale: 1.0 }, 1.0);
+        let on = |screen: super::Screen, corner, height| {
+            let at = super::place(corner, screen.size, egui::vec2(super::WIDTH, height));
+            super::id_for(screen.pixels(at), screen.dense)
+        };
+        let id_for = |corner, height| on(screen([0, 0, 1920, 1080]), corner, height);
         let mut seen = std::collections::HashSet::new();
         for corner in Corner::ALL {
             assert!(
-                seen.insert(super::id_for(corner, DESIGNED)),
+                seen.insert(id_for(corner, DESIGNED)),
                 "{corner:?} shares a window with another corner"
             );
         }
         let taller = DESIGNED + 200.0;
         assert_ne!(
-            super::id_for(Corner::BottomRight, DESIGNED),
-            super::id_for(Corner::BottomRight, taller)
+            id_for(Corner::BottomRight, DESIGNED),
+            id_for(Corner::BottomRight, taller)
         );
         assert_eq!(
-            super::id_for(Corner::TopRight, DESIGNED),
-            super::id_for(Corner::TopRight, taller)
+            id_for(Corner::TopRight, DESIGNED),
+            id_for(Corner::TopRight, taller)
         );
+        for other in [[1920, 0, 3840, 1080], [0, 0, 1280, 960]] {
+            assert_ne!(
+                id_for(Corner::TopRight, DESIGNED),
+                on(screen(other), Corner::TopRight, DESIGNED),
+                "it is never moved to another monitor or resolution"
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
-﻿# One-time developer setup: hooks, merge policy, tools. Idempotent, safe to
+﻿# Developer setup: hooks, merge policy, identity, and tools. It is safe to run again.
 
 $ErrorActionPreference = "Stop"
 
@@ -17,8 +17,14 @@ Step "Setting the merge policy"
 & git -C $Root config commit.cleanup strip
 Ok "Rebase, never merge, and fast-forward only."
 
-$who = (& git -C $Root config --get user.name)
-if (-not $who) { Warn "git user.name isn't set. Set it before you commit." }
+# The hooks of an old version don't check who commits, so the clone has to be right itself.
+Step "Setting who commits"
+foreach ($key in "name", "email") {
+    $value = (& git config --file (Join-Path $Root ".githooks\policy") --get "overseer.$key")
+    if (-not $value) { Fail ".githooks\policy has no $key."; exit 1 }
+    & git -C $Root config "user.$key" $value
+}
+Ok "Commits in this clone are made as .githooks\policy says."
 
 Step "Checking tools"
 # Every one of these is a fatal step in lint.ps1, so a missing one is a
@@ -28,8 +34,16 @@ foreach ($tool in "ruff", "mypy", "yamllint", "pip-audit", "typos", "gitleaks",
     "vulture", "shellcheck", "markdownlint-cli2") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { $missing += $tool }
 }
+foreach ($tool in "cargo", "cargo-deny") {
+    if (Get-Command $tool -ErrorAction SilentlyContinue) { continue }
+    if (-not (Test-Path (Join-Path $env:USERPROFILE ".cargo\bin\$tool.exe"))) { $missing += $tool }
+}
 if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { $missing += "PSScriptAnalyzer" }
 if (-not (Test-Path $VenvPy)) { $missing += ".venv (run install.bat)" }
+$info = Join-Path (& git -C $Root rev-parse --path-format=absolute --git-common-dir).Trim() "info"
+foreach ($list in "banned-patterns.txt", "foreign-names.txt") {
+    if (-not (Test-Path -LiteralPath (Join-Path $info $list))) { $missing += "$list (yours to write, one pattern a line, in $info)" }
+}
 
 if ($missing.Count -gt 0) {
     Warn "Missing: $($missing -join ', ')"
@@ -40,6 +54,8 @@ if ($missing.Count -gt 0) {
     Write-Host "  winget install gitleaks.gitleaks   # or the release zip from github.com/gitleaks" -ForegroundColor Gray
     Write-Host "  winget install crate-ci.typos      # or cargo install typos-cli" -ForegroundColor Gray
     Write-Host "  winget install koalaman.shellcheck" -ForegroundColor Gray
+    Write-Host "  winget install Rustlang.Rustup" -ForegroundColor Gray
+    Write-Host "  cargo install cargo-deny" -ForegroundColor Gray
     Write-Host "  install.bat" -ForegroundColor Gray
     Write-Host ""
     exit 1

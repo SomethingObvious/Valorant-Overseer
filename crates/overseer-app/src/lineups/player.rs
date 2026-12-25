@@ -7,17 +7,25 @@
 //! bar under the video has play and pause, a timeline to skim along, the
 //! volume, the speed and full screen.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::windows::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+mod bar;
+mod ffmpeg;
+pub(super) mod icons;
+mod mp4;
+mod strip;
+
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use egui::{
-    Align2, Color32, ColorImage, CursorIcon, Id, Key, Rect, Sense, Shape, Stroke, TextureHandle,
-    TextureOptions, Ui, pos2, vec2,
+    Color32, ColorImage, CursorIcon, Id, Key, Rect, Sense, TextureHandle, TextureOptions, Ui, pos2,
+    vec2,
 };
-use overseer_ui::{Face, colour, size};
+use overseer_ui::colour;
+
+use crate::controls;
+use ffmpeg::{Frame, Process, decode, sound};
+use icons::{cross, mark};
+use strip::Strip;
 
 /// The most pixels a frame has on its longest side, which is 1080p either
 /// way up. Each keeps the video's own shape, so a short is as tall as a wide
@@ -27,7 +35,6 @@ const LONGEST_SIDE: usize = 1920;
 /// restart ffmpeg on every frame of the drag.
 const SIDE_STEP: f32 = 240.0;
 const FPS: f64 = 30.0;
-const AHEAD: usize = 4;
 pub(crate) const SIZES: [(f32, &str); 4] = [
     (0.5, "Small"),
     (0.63, "Medium"),
@@ -43,16 +50,14 @@ const STRIP: f32 = 46.0;
 /// every frame.
 const TICK: f64 = 0.25;
 const REST: f64 = 0.6;
-const STRIP_SIDE: usize = 360;
-/// The most frames one scrub strip keeps, about 50 MB at its size.
-const STRIP_MOST: f64 = 240.0;
 const SHORTEST: f32 = 180.0;
 /// The room kept either side of a full screen video Windows' engine plays,
 /// for the X beside its top right corner.
 const CLOSE_ASIDE: f32 = 40.0;
 const SKIP: f64 = 5.0;
-
-type Frame = ([usize; 2], Vec<u8>);
+/// A clip lower than this has its controls under it, since there is no room
+/// for them on it.
+const FLAT: f32 = 1.5 * STRIP;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Prefs {
@@ -93,7 +98,11 @@ pub(crate) struct Player {
     /// freezes while a new ffmpeg seeks back.
     ahead: Option<Run>,
     rest: Option<f64>,
-    sound: Option<Child>,
+    /// Set once it has played to the end and stopped, so the next play starts
+    /// over even where the file ends a little before its part does.
+    finished: bool,
+
+    sound: Option<Process>,
     next_still: Option<f64>,
     at: f64,
     span: (f64, f64),
@@ -127,20 +136,15 @@ enum Engine {
     Native {
         video: overseer_native::Video,
         held: bool,
+        /// Set from Play until a pause or the end. The video process can say
+        /// that a clip ended before it hears of a pause.
+        going: bool,
     },
-    Failed,
-}
-
-/// Small frames of a stretch of the video, decoded ahead on a thread of their
-/// own, so dragging a trim handle or the timeline shows the frame under it at
-/// once. Each full size frame is its own ffmpeg seeking and decoding, which
-/// takes a fifth of a second or more.
-struct Strip {
-    from: f64,
-    to: f64,
-    fps: f64,
-    frames: std::sync::Arc<std::sync::Mutex<Vec<Frame>>>,
-    child: Option<Child>,
+    /// ffmpeg plays it. `held` is set while its run is stopped because
+    /// nothing shows it, for the same reason.
+    Failed {
+        held: bool,
+    },
 }
 
 impl std::fmt::Debug for Player {
@@ -154,7 +158,7 @@ impl std::fmt::Debug for Player {
 }
 
 struct Run {
-    child: Child,
+    _process: Process,
     frames: Receiver<Frame>,
     from: f64,
     /// When the first frame went on screen, on egui's clock, while playing.
@@ -166,8 +170,26 @@ struct Run {
 #[derive(Debug, Clone, Copy)]
 struct Clock {
     started: Option<f64>,
+    /// When it was last looked at.
+    seen: f64,
     speed: f32,
 }
+
+impl Clock {
+    /// Leaves out a long gap between two looks, which the PC slept through.
+    fn look(&mut self, now: f64) {
+        let gap = now - std::mem::replace(&mut self.seen, now);
+        if let Some(started) = &mut self.started
+            && gap > ASLEEP
+        {
+            *started += gap;
+        }
+    }
+}
+
+/// How long a clip that plays can go without a frame, in seconds, before the
+/// PC must have slept.
+const ASLEEP: f64 = 2.0;
 
 pub(super) fn of<'slot>(
     slot: &'slot mut Option<Player>,
@@ -185,18 +207,21 @@ pub(super) fn of<'slot>(
     player
 }
 
+/// How long the volume sits still before it is heard, in seconds, rather than
+/// one ffplay for each step.
+const SETTLED: f64 = 0.25;
+
 impl Player {
     fn new(file: &str, prefs: Prefs) -> Self {
         Self {
             file: file.to_owned(),
-            header: std::fs::File::open(file).ok().and_then(|mut f| {
-                let end = f.metadata().ok()?.len();
-                track_size(&mut f, 0, end)
-            }),
+            header: mp4::picture_size(file),
             texture: None,
             run: None,
             ahead: None,
             rest: None,
+            finished: false,
+
             sound: None,
             next_still: None,
             at: 0.0,
@@ -235,26 +260,39 @@ impl Player {
     /// A clip that was playing plays on, and one that wasn't shows the
     /// frame it was on.
     fn open_native(&mut self, ctx: &egui::Context) {
-        if let Engine::Native { video, held } = &self.engine
-            && video.failed()
-        {
-            if *held || video.playing() {
+        // Windows' engine stops at 100 percent, and ffplay doesn't.
+        let loud = !self.muted && self.gain * self.prefs.volume > 100.0 * 100.0;
+        if self.video().is_some_and(|video| loud || video.failed()) {
+            let unseen = self.video().is_some_and(|video| !video.seen());
+            if self.playing() {
                 self.prefs.autoplay = true;
+                if unseen {
+                    self.at = self.span.0;
+                }
             } else {
                 self.first = Some(self.at);
             }
-            self.engine = Engine::Failed;
+            self.rest = None;
+            self.engine = Engine::Failed { held: false };
         }
         if !matches!(self.engine, Engine::Wanted) {
+            return;
+        }
+        if loud {
+            self.engine = Engine::Failed { held: false };
             return;
         }
         let ctx = ctx.clone();
         match overseer_native::Video::open(&self.file, move || ctx.request_repaint()) {
             Ok(video) => {
-                self.engine = Engine::Native { video, held: false };
+                self.engine = Engine::Native {
+                    video,
+                    held: false,
+                    going: false,
+                };
                 self.sound();
             }
-            Err(_) => self.engine = Engine::Failed,
+            Err(_) => self.engine = Engine::Failed { held: false },
         }
     }
 
@@ -262,53 +300,22 @@ impl Player {
         self.video().is_some_and(|video| !video.on_screen())
     }
 
-    fn playing(&self) -> bool {
-        self.rest.is_some()
-            || self.run.as_ref().is_some_and(|r| r.clock.is_some())
-            || matches!(&self.engine, Engine::Native { video, held } if *held || video.playing())
+    const fn away(&self) -> bool {
+        matches!(self.engine, Engine::Failed { held: true })
     }
 
-    pub(super) fn prepare(&mut self, (from, to): (f64, f64)) {
+    fn playing(&self) -> bool {
+        self.away()
+            || self.rest.is_some()
+            || self.run.as_ref().is_some_and(|r| r.clock.is_some())
+            || matches!(&self.engine, Engine::Native { video, held, .. } if *held || video.playing())
+    }
+
+    pub(super) fn prepare(&mut self, part: (f64, f64)) {
         // Windows' engine seeks fast enough to need none.
-        if to <= from
-            || self.video().is_some()
-            || self
-                .strip
-                .as_ref()
-                .is_some_and(|s| s.from <= from + 0.05 && s.to >= to - 0.05)
-        {
-            return;
+        if self.video().is_none() {
+            Strip::prepare(&mut self.strip, &self.file, part);
         }
-        if let Some(mut child) = self.strip.take().and_then(|s| s.child) {
-            end(&mut child);
-        }
-        let fps = (STRIP_MOST / (to - from)).clamp(2.0, 10.0);
-        let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let child = decode(
-            &self.file,
-            (from, Some(to - from), false),
-            (STRIP_SIDE, fps),
-        )
-        .ok()
-        .map(|(child, made)| {
-            let kept = std::sync::Arc::clone(&frames);
-            drop(std::thread::spawn(move || {
-                for frame in made {
-                    let Ok(mut list) = kept.lock() else {
-                        return;
-                    };
-                    list.push(frame);
-                }
-            }));
-            child
-        });
-        self.strip = Some(Strip {
-            from,
-            to,
-            fps,
-            frames,
-            child,
-        });
     }
 
     pub(super) fn preview(&mut self, ctx: &egui::Context, at: f64) {
@@ -316,30 +323,22 @@ impl Player {
             if self.playing() {
                 self.stop();
             }
-            self.at = at;
+            (self.at, self.finished) = (at, false);
             if let Some(video) = self.video() {
                 video.scrub(at);
             }
             return;
         }
-        let image = self.strip.as_ref().and_then(|strip| {
-            let index = ((at - strip.from) * strip.fps).round();
-            if at < strip.from || at > strip.to || index < 0.0 {
-                return None;
-            }
-            strip
-                .frames
-                .lock()
-                .ok()?
-                .get(index as usize)
-                .map(|(size, pixels)| ColorImage::from_rgb(*size, pixels))
-        });
+        let image = self.strip.as_ref().and_then(|strip| strip.frame(at));
         let Some(image) = image else {
-            self.still(at);
+            // The one on screen, or on its way, isn't asked for again.
+            if self.playing() || (self.at - at).abs() > f64::EPSILON {
+                self.still(at);
+            }
             return;
         };
         self.stop();
-        self.at = at;
+        (self.at, self.finished) = (at, false);
         self.put(ctx, image);
     }
 
@@ -364,13 +363,16 @@ impl Player {
         self.followed = Some(volume);
         (self.prefs.volume, self.muted) = (volume, false);
         if self.playing() {
-            // Once the slider sits still, rather than one ffplay a step.
-            self.resound = Some(now + 0.25);
+            self.resound = Some(now + SETTLED);
         }
     }
 
     pub(super) const fn big(&self) -> bool {
         self.big
+    }
+
+    pub(super) const fn shrink(&mut self) {
+        self.big = false;
     }
 
     pub(super) fn playhead(&self) -> Option<f64> {
@@ -381,12 +383,13 @@ impl Player {
     /// still is being made this one waits for it, so dragging a handle runs
     /// one ffmpeg at a time and not one a frame.
     pub(super) fn still(&mut self, at: f64) {
+        self.finished = false;
         if self.playing() {
             self.stop();
         }
+        self.at = at;
         if let Some(video) = self.video() {
             video.seek(at);
-            self.at = at;
             return;
         }
         if self.run.is_some() {
@@ -398,12 +401,14 @@ impl Player {
 
     fn play(&mut self, from: f64, to: f64) {
         self.stop();
+        self.finished = false;
         self.till = to;
         self.at = from;
-        if let Some(video) = self.video() {
+        if let Engine::Native { video, going, .. } = &mut self.engine {
             video.set_rate(f64::from(self.prefs.speed));
             video.seek(from);
             video.play();
+            *going = true;
         } else {
             self.start(from, Some(to - from));
         }
@@ -418,7 +423,7 @@ impl Player {
             return;
         }
         let (from, to) = self.span;
-        let on = (from..to - 1.0 / FPS).contains(&self.at);
+        let on = !self.finished && (from..to - 1.0 / FPS).contains(&self.at);
         self.play(if on { self.at } else { from }, to);
     }
 
@@ -431,6 +436,12 @@ impl Player {
             return;
         }
         let longest = rect.width().max(rect.height()) * pixels_per_point;
+        // Frames of two sizes differ a little in shape, and so does the box,
+        // so at the edge of a step each size would ask for the other.
+        let side = self.side as f32;
+        if longest <= side && longest > side - SIDE_STEP - 8.0 {
+            return;
+        }
         let steps = (longest / SIDE_STEP).ceil().max(1.0) as usize;
         let side = (steps * SIDE_STEP as usize).min(LONGEST_SIDE);
         if side == self.side {
@@ -438,24 +449,33 @@ impl Player {
         }
         self.side = side;
         if self.run.is_some() || self.texture.is_some() {
+            let finished = self.finished;
             self.seek(self.at);
+            self.finished |= finished && !self.playing();
         }
     }
 
-    fn seek(&mut self, at: f64) {
+    /// `at` kept inside the part, and short of its end so there is something
+    /// left to play.
+    fn inside(&self, at: f64) -> f64 {
         let (from, to) = self.span;
-        let at = at.min(to).max(from);
+        at.min(to - 2.0 / FPS).max(from)
+    }
+
+    fn seek(&mut self, at: f64) {
+        let (_, to) = self.span;
+        let inside = self.inside(at);
         if self.playing() {
-            self.play(at, to);
+            self.play(inside, to);
         } else {
-            self.still(at);
+            self.still(inside);
+            // Play starts over from there, since nothing is left to play.
+            self.finished = at > inside;
         }
     }
 
     fn sound(&mut self) {
-        if let Some(mut sound) = self.sound.take() {
-            end(&mut sound);
-        }
+        self.sound = None;
         let volume = if self.muted {
             0.0
         } else {
@@ -465,24 +485,39 @@ impl Player {
             video.set_volume(f64::from(volume) / 100.0);
             return;
         }
-        if self.playing() && volume > 0.0 {
+        if self.heard() && volume > 0.0 {
             let length = self.till - self.at;
             self.sound = sound(&self.file, self.at, length, volume, self.prefs.speed).ok();
         }
     }
 
+    /// Whether it plays where it can be seen, which is when it makes a sound.
+    fn heard(&self) -> bool {
+        self.playing() && !self.away()
+    }
+
     fn stop(&mut self) {
-        for mut run in [self.run.take(), self.ahead.take()].into_iter().flatten() {
-            end(&mut run.child);
-        }
-        self.rest = None;
-        if let Some(mut sound) = self.sound.take() {
-            end(&mut sound);
-        }
-        self.next_still = None;
-        if let Engine::Native { video, held } = &mut self.engine {
-            video.pause();
+        (self.run, self.ahead, self.rest) = (None, None, None);
+        if let Engine::Failed { held } = &mut self.engine {
             *held = false;
+        }
+        (self.sound, self.next_still) = (None, None);
+        if let Engine::Native { video, held, going } = &mut self.engine {
+            video.pause();
+            (*held, *going) = (false, false);
+        }
+    }
+
+    /// Holds what is playing until it can be seen again.
+    pub(super) fn wait(&mut self) {
+        if let Engine::Native { video, held, .. } = &mut self.engine {
+            if video.playing() {
+                video.pause();
+                *held = true;
+            }
+        } else if self.playing() && !self.away() {
+            self.stop();
+            self.engine = Engine::Failed { held: true };
         }
     }
 
@@ -499,12 +534,13 @@ impl Player {
             (self.side, FPS),
         )
         .ok()
-        .map(|(child, frames)| Run {
-            child,
+        .map(|(process, frames)| Run {
+            _process: process,
             frames,
             from,
             clock: length.map(|_| Clock {
                 started: None,
+                seen: 0.0,
                 speed,
             }),
             taken: 0,
@@ -532,12 +568,16 @@ impl Player {
             return;
         };
         let now = ctx.input(|i| i.time);
+        if let Some(clock) = &mut run.clock {
+            clock.look(now);
+        }
         let mut newest = None;
         let mut ended = false;
         loop {
             if let Some(Clock {
                 started: Some(started),
                 speed,
+                ..
             }) = run.clock
                 && f64::from(run.taken) > (now - started) * FPS * f64::from(speed)
             {
@@ -560,9 +600,13 @@ impl Player {
         }
         // Only a run that showed something starts over, or a file ffmpeg
         // can't read would start a new ffmpeg every frame.
-        let played = run.clock.is_some() && run.taken > 0;
+        // One started part way through may have had nothing left to show.
+        let played = run.clock.is_some() && (run.taken > 0 || run.from > self.span.0);
         if let Some((size, pixels)) = newest {
-            self.at = run.from + f64::from(run.taken.saturating_sub(1)) / FPS;
+            // A newer still that waits for this one is already where it is.
+            if self.next_still.is_none() {
+                self.at = run.from + f64::from(run.taken.saturating_sub(1)) / FPS;
+            }
             self.put(ctx, ColorImage::from_rgb(size, &pixels));
         }
         let (from, to) = self.span;
@@ -579,8 +623,8 @@ impl Player {
                 self.ahead = ahead;
                 self.rest = Some(ctx.input(|i| i.time) + REST);
                 ctx.request_repaint_after(Duration::from_secs_f64(REST));
-            } else if let Some(mut ahead) = ahead {
-                end(&mut ahead.child);
+            } else {
+                self.finished |= played;
             }
         } else {
             ctx.request_repaint_after(Duration::from_secs_f64(1.0 / FPS));
@@ -592,7 +636,7 @@ impl Player {
     /// A part of a longer video, as the trimming form plays, stops at its
     /// end rather than at the end of the file.
     fn advance_native(&mut self, ctx: &egui::Context) {
-        let Engine::Native { video, .. } = &self.engine else {
+        let Engine::Native { video, going, .. } = &mut self.engine else {
             return;
         };
         let now = ctx.input(|i| i.time);
@@ -606,23 +650,34 @@ impl Player {
             video.seek(from);
             video.play();
         }
-        let past = self.till > from && video.playing() && video.time() >= self.till - 1.0 / FPS;
+        // Its clock runs before the first frame is up.
+        let past = self.till > from
+            && video.on_screen()
+            && video.playing()
+            && video.time() >= self.till - 1.0 / FPS;
         let ended = video.take_ended();
         if ended || past {
             video.pause();
-            if self.prefs.looping {
+            if self.prefs.looping && *going {
                 self.rest = Some(now + REST);
                 ctx.request_repaint_after(Duration::from_secs_f64(REST));
                 return;
             }
+            *going = false;
             if ended {
                 video.seek((video.time() - 1.0 / FPS).max(from));
             }
+            self.finished = true;
         }
         self.at = video.time();
         if video.playing() {
-            let left = (self.till - self.at) / f64::from(self.prefs.speed);
-            ctx.request_repaint_after(Duration::from_secs_f64(TICK.min(left).max(0.005)));
+            let wait = if self.till > from {
+                let left = (self.till - self.at) / f64::from(self.prefs.speed);
+                TICK.min(left).max(0.005)
+            } else {
+                TICK
+            };
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
     }
 
@@ -651,9 +706,9 @@ impl Player {
             Color32::BLACK
         };
         painter.rect_filled(rect, 0, ground);
+        self.spot = Some((rect, painter.clip_rect(), painter.layer_id()));
         if self.video().is_some() {
             // Windows' engine draws over this, once it is placed.
-            self.spot = Some((rect, painter.clip_rect(), painter.layer_id()));
             return;
         }
         if let Some(texture) = &self.texture {
@@ -695,8 +750,10 @@ impl Player {
             .mul_add(ui.ctx().content_rect().height(), -room)
             .max(SHORTEST);
         let high = (wide / aspect).min(cap);
-        let (row, _) = ui.allocate_exact_size(vec2(wide, high), Sense::hover());
-        let rect = Rect::from_center_size(row.center(), vec2(high * aspect, high));
+        let below = under(high);
+        let (row, _) = ui.allocate_exact_size(vec2(wide, high + below), Sense::hover());
+        let middle = row.center() - vec2(0.0, below / 2.0);
+        let rect = Rect::from_center_size(middle, vec2(high * aspect, high));
         if !self.big {
             self.fit(rect, ui.ctx().pixels_per_point());
         }
@@ -704,7 +761,9 @@ impl Player {
         if std::mem::take(&mut self.prefs.autoplay) {
             self.toggle();
         } else if let Some(at) = first {
+            let finished = self.finished;
             self.still(at);
+            self.finished = finished;
         }
         if self.big {
             if ui.is_rect_visible(rect) {
@@ -714,14 +773,26 @@ impl Player {
         } else {
             self.screen(ui, rect, "panel");
         }
+        self.keep_in_sight(ui.ctx());
+        if self.run.is_some() {
+            // One just started has no frame yet, and nothing else says when.
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(1.0 / FPS));
+        }
+    }
+
+    /// Pauses what plays while it can't be seen, and plays it on after.
+    fn keep_in_sight(&mut self, ctx: &egui::Context) {
         let spot = self.spot.take();
-        if let Engine::Native { video, held } = &mut self.engine {
-            // Minimized, or behind a full screen game on its monitor, counts as
-            // out of sight too, and nothing redraws to look again until it is back.
-            let hidden = overseer_native::hidden();
+        // Minimized, or behind a full screen game on its monitor, counts as
+        // out of sight too. Nothing says when it is back, so it looks again.
+        let hidden = overseer_native::hidden();
+        let covered = covered(ctx);
+        let in_sight = spot.is_some_and(|(rect, seen, _)| rect.intersect(seen).is_positive());
+        if let Engine::Native { video, held, .. } = &mut self.engine {
             let shown = spot
-                .filter(|_| !hidden)
-                .and_then(|(rect, seen, layer)| placed(ui.ctx(), rect, seen, layer));
+                .filter(|_| !hidden && !covered)
+                .and_then(|(rect, seen, layer)| placed(ctx, rect, seen, layer));
             if shown.is_none() && video.playing() {
                 video.pause();
                 *held = true;
@@ -730,26 +801,40 @@ impl Player {
             }
             // Hidden under a menu, it looks again shortly, since egui only
             // knows a menu has gone a frame after it has.
-            let in_sight = spot.is_some_and(|(rect, seen, _)| rect.intersect(seen).is_positive());
-            if in_sight && !hidden && shown.is_none() {
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            if in_sight && shown.is_none() {
+                let wait = if hidden { 1000 } else { 250 };
+                ctx.request_repaint_after(Duration::from_millis(wait));
             }
             video.place(shown);
+            return;
+        }
+
+        if !in_sight || hidden || covered {
+            self.wait();
+            if self.away() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        } else if self.away() {
+            self.play(self.inside(self.at), self.till);
         }
     }
 
     /// Space plays or pauses, F goes full screen and back, and the arrows
-    /// skip [`SKIP`] seconds, while no text box has the keyboard.
+    /// skip [`SKIP`] seconds, while no text box has the keyboard and nothing
+    /// else is open over it.
     fn keys(&mut self, ui: &Ui) {
-        if ui.memory(|m| m.focused().is_some()) {
+        if covered(ui.ctx()) || ui.ctx().text_edit_focused() {
             return;
         }
+        // Space presses the button that has the keyboard, when one does, and
+        // the arrows move on from it.
+        let free = ui.memory(|m| m.focused().is_none());
         let (space, f, left, right) = ui.input(|i| {
             (
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::F) && !i.modifiers.command,
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
+                free && controls::tapped(i, Key::Space),
+                controls::tapped(i, Key::F) && !i.modifiers.command,
+                free && i.key_pressed(Key::ArrowLeft),
+                free && i.key_pressed(Key::ArrowRight),
             )
         });
         if space {
@@ -772,12 +857,15 @@ impl Player {
         let aside = if native { CLOSE_ASIDE } else { 0.0 };
         let room = ctx.content_rect().shrink2(vec2(40.0 + aside, 40.0));
         let high = room.height().min(room.width() / aspect);
+        let below = under(high);
         let mut close = false;
-        let shown = egui::Modal::new(Id::new("lineup-video-big"))
+        let shown = egui::Modal::new(Id::new(BIG))
             .frame(egui::Frame::NONE)
             .backdrop_color(Color32::from_black_alpha(215))
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(high * aspect, high), Sense::hover());
+                let whole = vec2(high * aspect, high + below);
+                let (whole, _) = ui.allocate_exact_size(whole, Sense::hover());
+                let rect = whole.with_max_y(whole.bottom() - below);
                 self.fit(rect, ctx.pixels_per_point());
                 self.screen(ui, rect, "big");
                 let corner = if native {
@@ -814,14 +902,19 @@ impl Player {
         video.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Play or pause the clip")
         });
-        let busy = ui.rect_contains_pointer(rect)
-            || self.scrub.is_some()
-            || egui::Popup::is_id_open(ui.ctx(), id.with("speed"));
-        let near = busy || self.lingers(ui.ctx(), id, busy);
+        let menu = egui::Popup::is_id_open(ui.ctx(), id.with("speed"));
+        let below = under(rect.height());
+        let flat = below > 0.0;
+        let dragged = self.scrub.is_some() || ui.ctx().is_being_dragged(id.with("volume"));
+        let busy = ui.rect_contains_pointer(rect) || dragged || menu;
+        let lingers = self.lingers(ui.ctx(), id, busy);
+        let near = flat || busy || lingers;
         let fade = ui.ctx().animate_bool(id.with("fade"), near);
         if ui.is_rect_visible(rect) {
             self.picture(ui.painter(), rect);
             if fade > 0.0
+                && !flat
+                && self.video().is_some()
                 && let Some((_, seen, _)) = &mut self.spot
             {
                 seen.max.y = seen.max.y.min(rect.bottom() - STRIP);
@@ -833,375 +926,45 @@ impl Player {
         if video.clicked() {
             self.toggle();
         }
-        if fade > 0.0 && !self.coming() {
-            self.controls(ui, rect, id, fade);
+        // Scrolled until only the controls' own strip is in sight.
+        let strip = self
+            .spot
+            .is_some_and(|(rect, seen, _)| rect.intersect(seen).height() < 1.0);
+        // The menu hides the video under it, and has to outlast that.
+        if fade > 0.0 && (menu || flat || strip || !self.coming()) {
+            let whole = rect.with_max_y(rect.bottom() + below);
+            self.controls(ui, whole, id, fade);
         }
     }
 
     fn lingers(&self, ctx: &egui::Context, id: Id, busy: bool) -> bool {
-        let playing = self.playing();
+        let active = busy || self.playing();
         let now = ctx.input(|i| i.time);
         let key = id.with("linger");
         let (mut since, was) = ctx
             .data(|d| d.get_temp::<(f64, bool)>(key))
-            .unwrap_or((now, playing));
-        if busy || was != playing {
+            .unwrap_or((now, active));
+        if active || was {
             since = now;
         }
-        ctx.data_mut(|d| d.insert_temp(key, (since, playing)));
+        ctx.data_mut(|d| d.insert_temp(key, (since, active)));
         let left = LINGER - (now - since);
-        let on = !playing && left > 0.0;
+        let on = !active && left > 0.0;
         if on {
             ctx.request_repaint_after(Duration::from_secs_f64(left));
         }
         on
     }
-
-    /// The bar over the bottom of the video: the timeline along its top,
-    /// then play and the time on the left, and the volume, the speed and
-    /// full screen on the right.
-    fn controls(&mut self, ui: &Ui, rect: Rect, id: Id, fade: f32) {
-        let painter = ui.painter_at(rect);
-        let strip = Rect::from_min_max(pos2(rect.left(), rect.bottom() - STRIP), rect.max);
-        shade(
-            &painter,
-            Rect::from_min_max(strip.min - vec2(0.0, 24.0), strip.max),
-            fade,
-        );
-        let line = Rect::from_min_max(
-            pos2(strip.left() + 10.0, strip.top()),
-            pos2(strip.right() - 10.0, strip.top() + 14.0),
-        );
-        self.timeline(ui, &painter, line, id, fade);
-        let y = f32::midpoint(line.bottom(), strip.bottom());
-        let ink = |hot: bool| {
-            if hot {
-                colour::TEXT_STRONG
-            } else {
-                colour::TEXT
-            }
-            .gamma_multiply(fade)
-        };
-
-        let spot = Rect::from_center_size(pos2(strip.left() + 22.0, y), vec2(28.0, 28.0));
-        let said = if self.playing() { "Pause" } else { "Play" };
-        let play = button(ui, spot, id.with("play"), said);
-        if self.playing() {
-            for dx in [-4.0, 4.0] {
-                let bar = Rect::from_center_size(spot.center() + vec2(dx, 0.0), vec2(4.0, 13.0));
-                painter.rect_filled(bar, 1.0, ink(play.hovered()));
-            }
-        } else {
-            triangle(
-                &painter,
-                spot.center() + vec2(-1.0, 0.0),
-                0.65,
-                ink(play.hovered()),
-            );
-        }
-        if play.clicked() {
-            self.toggle();
-        }
-
-        let mut x = strip.right() - 8.0;
-        let spot = Rect::from_min_max(pos2(x - 28.0, y - 14.0), pos2(x, y + 14.0));
-        let said = if self.big { "Smaller" } else { "Bigger" };
-        let full = button(ui, spot, id.with("big"), said);
-        corners(&painter, spot, self.big, ink(full.hovered()));
-        if full.clicked() {
-            self.big = !self.big;
-        }
-        x = spot.left() - 4.0;
-
-        x = self.loop_button(ui, &painter, (x, y), (id, fade));
-
-        x = self.speed_button(ui, &painter, pos2(x, y), id, fade) - 8.0;
-
-        let reach = (rect.width() * 0.22).clamp(36.0, 84.0);
-        let bar = Rect::from_min_max(pos2(x - reach, y - 10.0), pos2(x, y + 10.0));
-        self.volume(ui, &painter, bar, id, fade);
-        let spot = Rect::from_min_max(
-            pos2(bar.left() - 30.0, y - 13.0),
-            pos2(bar.left() - 4.0, y + 13.0),
-        );
-        let quiet = self.muted || self.prefs.volume <= 0.0;
-        let speaker = button(
-            ui,
-            spot,
-            id.with("mute"),
-            if quiet { "Unmute" } else { "Mute" },
-        );
-        speaker_mark(&painter, spot, quiet, ink(speaker.hovered()));
-        if speaker.clicked() {
-            self.muted = !self.muted;
-            self.sound();
-        }
-
-        self.time(&painter, (strip.left() + 42.0, spot.left() - 8.0), y, fade);
-    }
-
-    fn time(&self, painter: &egui::Painter, room: (f32, f32), y: f32, fade: f32) {
-        let at = self.scrub.map_or(self.at, |(_, t)| t);
-        let (from, to) = self.span;
-        let time = format!(
-            "{} / {}",
-            super::clock((at - from).clamp(0.0, to - from)),
-            super::clock(to - from)
-        );
-        let font = Face::Body.at(size::LABEL);
-        let galley = painter.layout_no_wrap(time, font, colour::TEXT.gamma_multiply(fade));
-        if room.0 + galley.size().x < room.1 {
-            painter.galley(
-                pos2(room.0, y - galley.size().y / 2.0),
-                galley,
-                colour::TEXT,
-            );
-        }
-    }
-
-    fn timeline(&mut self, ui: &Ui, painter: &egui::Painter, rect: Rect, id: Id, fade: f32) {
-        let (from, to) = self.span;
-        let response = ui
-            .interact(rect, id.with("timeline"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Where the clip is")
-        });
-        let held = response.is_pointer_button_down_on();
-        if held && let Some(pointer) = response.interact_pointer_pos() {
-            let share = f64::from(((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
-            let t = (to - from).mul_add(share, from);
-            let was = self.scrub.map_or_else(|| self.playing(), |(was, _)| was);
-            self.scrub = Some((was, t));
-            self.preview(ui.ctx(), t);
-        } else if let Some((was, t)) = self.scrub.take() {
-            if was {
-                self.play(t, to);
-            } else {
-                self.still(t);
-            }
-        }
-        let at = self.scrub.map_or(self.at, |(_, t)| t);
-        let share = ((at - from) / (to - from).max(0.001)).clamp(0.0, 1.0) as f32;
-        let x = rect.width().mul_add(share, rect.left());
-        let hot = held || response.hovered();
-        let track = Rect::from_center_size(
-            rect.center(),
-            vec2(rect.width(), if hot { 5.0 } else { 3.0 }),
-        );
-        painter.rect_filled(
-            track,
-            2.0,
-            Color32::from_white_alpha(70).gamma_multiply(fade),
-        );
-        painter.rect_filled(
-            Rect::from_x_y_ranges(track.left()..=x, track.y_range()),
-            2.0,
-            colour::ENEMY.gamma_multiply(fade),
-        );
-        if hot {
-            painter.circle_filled(
-                pos2(x, rect.center().y),
-                6.0,
-                colour::ENEMY.gamma_multiply(fade),
-            );
-        }
-    }
-
-    fn volume(&mut self, ui: &Ui, painter: &egui::Painter, rect: Rect, id: Id, fade: f32) {
-        let response = ui
-            .interact(rect, id.with("volume"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Volume"));
-        if response.is_pointer_button_down_on()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            self.prefs.volume =
-                ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * self.top;
-            self.muted = false;
-        }
-        if response.drag_stopped() || response.clicked() {
-            self.sound();
-        }
-        let share = if self.muted {
-            0.0
-        } else {
-            (self.prefs.volume / self.top).clamp(0.0, 1.0)
-        };
-        let x = rect.width().mul_add(share, rect.left());
-        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
-        painter.rect_filled(
-            track,
-            2.0,
-            Color32::from_white_alpha(70).gamma_multiply(fade),
-        );
-        painter.rect_filled(
-            Rect::from_x_y_ranges(track.left()..=x, track.y_range()),
-            2.0,
-            colour::TEXT_STRONG.gamma_multiply(fade),
-        );
-        let knob = if response.hovered() || response.dragged() {
-            6.0
-        } else {
-            5.0
-        };
-        painter.circle_filled(
-            pos2(x, rect.center().y),
-            knob,
-            colour::TEXT_STRONG.gamma_multiply(fade),
-        );
-    }
-
-    fn loop_button(
-        &mut self,
-        ui: &Ui,
-        painter: &egui::Painter,
-        (right, y): (f32, f32),
-        (id, fade): (Id, f32),
-    ) -> f32 {
-        let spot = Rect::from_min_max(pos2(right - 28.0, y - 14.0), pos2(right, y + 14.0));
-        let looped = if self.prefs.looping {
-            "Loop on"
-        } else {
-            "Loop off"
-        };
-        let again =
-            button(ui, spot, id.with("loop"), looped).on_hover_text(if self.prefs.looping {
-                "Plays it again from the start. Click to stop on the last frame instead."
-            } else {
-                "Stops on the last frame. Click to play it again from the start."
-            });
-        let ink = if again.hovered() {
-            colour::TEXT_STRONG
-        } else {
-            colour::TEXT
-        };
-        let lit = if self.prefs.looping { 1.0 } else { 0.4 };
-        looping(painter, spot, ink.gamma_multiply(fade * lit));
-        if again.clicked() {
-            self.prefs.looping = !self.prefs.looping;
-            self.looped = Some(self.prefs.looping);
-            if !self.prefs.looping {
-                self.rest = None;
-            }
-        }
-        spot.left() - 4.0
-    }
-
-    fn speed_button(
-        &mut self,
-        ui: &Ui,
-        painter: &egui::Painter,
-        end: egui::Pos2,
-        id: Id,
-        fade: f32,
-    ) -> f32 {
-        let font = Face::Body.at(size::LABEL);
-        let name = format!("{}x", self.prefs.speed);
-        let wide = painter
-            .layout_no_wrap(name.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        let spot = Rect::from_min_max(end - vec2(wide + 14.0, 11.0), end + vec2(0.0, 11.0));
-        let speed = button(ui, spot, id.with("speed-button"), &format!("Speed {name}"));
-        let ink = if speed.hovered() {
-            painter.rect_filled(spot, 4.0, Color32::from_white_alpha(28));
-            colour::TEXT_STRONG
-        } else {
-            colour::TEXT
-        };
-        painter.text(
-            spot.center(),
-            Align2::CENTER_CENTER,
-            name,
-            font,
-            ink.gamma_multiply(fade),
-        );
-        self.speed_menu(&speed, id.with("speed"));
-        spot.left()
-    }
-
-    fn speed_menu(&mut self, button: &egui::Response, id: Id) {
-        let mut picked = None;
-        let card = egui::Frame::NONE
-            .fill(colour::BG_RAISED)
-            .stroke(Stroke::new(1.0, colour::LINE))
-            .corner_radius(6)
-            .inner_margin(4);
-        let _menu = egui::Popup::menu(button)
-            .id(id)
-            .align(egui::RectAlign::TOP_END)
-            .gap(6.0)
-            .frame(card)
-            .show(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let (head, _) = ui.allocate_exact_size(vec2(120.0, 22.0), Sense::hover());
-                ui.painter().text(
-                    head.left_center() + vec2(10.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    "Playback speed",
-                    Face::Body.at(size::MICRO),
-                    colour::TEXT_FAINT,
-                );
-                for speed in SPEEDS {
-                    let on = (speed - self.prefs.speed).abs() < f32::EPSILON;
-                    let (rect, row) = ui.allocate_exact_size(vec2(120.0, 26.0), Sense::click());
-                    let row = row.on_hover_cursor(CursorIcon::PointingHand);
-                    row.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::Button,
-                            true,
-                            on,
-                            speed_name(speed),
-                        )
-                    });
-                    let painter = ui.painter();
-                    if row.hovered() {
-                        painter.rect_filled(rect, 4.0, colour::BG_HOVER);
-                    } else if on {
-                        painter.rect_filled(rect, 4.0, colour::BG_SELECTED);
-                    }
-                    if on {
-                        let mark = Rect::from_center_size(
-                            pos2(rect.left() + 4.0, rect.center().y),
-                            vec2(3.0, 14.0),
-                        );
-                        painter.rect_filled(mark, 1.5, colour::ENEMY);
-                    }
-                    painter.text(
-                        rect.left_center() + vec2(12.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        speed_name(speed),
-                        Face::Body.at(size::BODY),
-                        if on || row.hovered() {
-                            colour::TEXT_STRONG
-                        } else {
-                            colour::TEXT
-                        },
-                    );
-                    if row.clicked() {
-                        picked = Some(speed);
-                        ui.close();
-                    }
-                }
-            });
-        if let Some(speed) = picked {
-            self.prefs.speed = speed;
-            if self.playing() {
-                self.play(self.at, self.till);
-            }
-        }
-    }
 }
 
-impl Drop for Player {
-    fn drop(&mut self) {
-        self.stop();
-        if let Some(mut child) = self.strip.take().and_then(|s| s.child) {
-            end(&mut child);
-        }
-    }
+/// The clip's own full screen.
+const BIG: &str = "lineup-video-big";
+
+/// Whether something that darkens the window, like a picture, is open over
+/// the clip.
+fn covered(ctx: &egui::Context) -> bool {
+    ctx.memory(egui::Memory::top_modal_layer)
+        .is_some_and(|top| top.id != Id::new(BIG))
 }
 
 /// Where Windows' engine puts the video for `rect` on screen, in the window's
@@ -1239,372 +1002,133 @@ fn placed(
     Some((pixels(rect), pixels(seen)))
 }
 
-fn button(ui: &Ui, rect: Rect, id: Id, label: &str) -> egui::Response {
-    let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn shade(painter: &egui::Painter, rect: Rect, fade: f32) {
-    let dark = Color32::from_black_alpha((200.0 * fade) as u8);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(rect.right_bottom(), dark);
-    mesh.colored_vertex(rect.left_bottom(), dark);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
-}
-
-fn mark(painter: &egui::Painter, centre: egui::Pos2, hot: bool) {
-    painter.circle_filled(
-        centre,
-        22.0,
-        Color32::from_black_alpha(if hot { 200 } else { 150 }),
-    );
-    let ink = if hot {
-        colour::TEXT_STRONG
-    } else {
-        colour::TEXT
-    };
-    triangle(painter, centre, 1.0, ink);
-}
-
-fn triangle(painter: &egui::Painter, centre: egui::Pos2, scale: f32, ink: Color32) {
-    painter.add(Shape::convex_polygon(
-        vec![
-            centre + vec2(-7.0, -10.0) * scale,
-            centre + vec2(11.0, 0.0) * scale,
-            centre + vec2(-7.0, 10.0) * scale,
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-}
-
-/// The full screen mark: four corners pointing out, or pointing in to leave
-/// full screen.
-fn corners(painter: &egui::Painter, rect: Rect, leave: bool, ink: Color32) {
-    let stroke = Stroke::new(2.0, ink);
-    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-        let (corner, arm) = if leave {
-            (rect.center() + vec2(sx * 3.0, sy * 3.0), 4.0)
-        } else {
-            (rect.center() + vec2(sx * 7.0, sy * 6.0), -4.0)
-        };
-        painter.line_segment([corner, corner + vec2(sx * arm, 0.0)], stroke);
-        painter.line_segment([corner, corner + vec2(0.0, sy * arm)], stroke);
-    }
-}
-
-fn looping(painter: &egui::Painter, rect: Rect, ink: Color32) {
-    let centre = rect.center();
-    let radius = 7.0;
-    let at = |turn: f32| {
-        let angle = turn * std::f32::consts::TAU;
-        centre + vec2(angle.cos(), angle.sin()) * radius
-    };
-    let ring: Vec<egui::Pos2> = (0..=20)
-        .map(|step| at(0.08 + 0.78 * step as f32 / 20.0))
-        .collect();
-    painter.add(Shape::line(ring, Stroke::new(2.0, ink)));
-    let tip = at(0.86);
-    painter.add(Shape::convex_polygon(
-        vec![
-            tip + vec2(-4.0, -4.0),
-            tip + vec2(3.0, -1.0),
-            tip + vec2(-2.0, 3.0),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-}
-
-/// An X to close something: a dark disc with a cross, brighter under the
-/// pointer.
-pub(super) fn cross(painter: &egui::Painter, rect: Rect, hot: bool) {
-    painter.circle_filled(
-        rect.center(),
-        rect.width() / 2.0,
-        Color32::from_black_alpha(if hot { 230 } else { 170 }),
-    );
-    let ink = if hot {
-        colour::TEXT_STRONG
-    } else {
-        colour::TEXT
-    };
-    let c = rect.center();
-    let stroke = Stroke::new(2.0, ink);
-    painter.line_segment([c + vec2(-6.0, -6.0), c + vec2(6.0, 6.0)], stroke);
-    painter.line_segment([c + vec2(-6.0, 6.0), c + vec2(6.0, -6.0)], stroke);
-}
-
-fn speaker_mark(painter: &egui::Painter, rect: Rect, silent: bool, ink: Color32) {
-    let c = rect.center() + vec2(-4.0, 0.0);
-    painter.add(Shape::convex_polygon(
-        vec![
-            c + vec2(-5.0, -3.0),
-            c + vec2(-1.0, -3.0),
-            c + vec2(4.0, -7.0),
-            c + vec2(4.0, 7.0),
-            c + vec2(-1.0, 3.0),
-            c + vec2(-5.0, 3.0),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-    let stroke = Stroke::new(1.5, ink);
-    if silent {
-        let x = c + vec2(10.0, 0.0);
-        painter.line_segment([x + vec2(-3.0, -3.0), x + vec2(3.0, 3.0)], stroke);
-        painter.line_segment([x + vec2(-3.0, 3.0), x + vec2(3.0, -3.0)], stroke);
-    } else {
-        painter.line_segment([c + vec2(7.0, -3.0), c + vec2(7.0, 3.0)], stroke);
-        painter.line_segment([c + vec2(10.0, -6.0), c + vec2(10.0, 6.0)], stroke);
-    }
-}
-
-/// Where `name`, like `ffmpeg`, is: winget's copy when it has one, the same
-/// one the backend picks, or else whichever is first on PATH. winget keeps a
-/// link to it, or without Developer Mode leaves it in its package folder,
-/// where a newer build sits in a newer folder.
-fn program(name: &str) -> std::path::PathBuf {
-    let exe = format!("{name}.exe");
-    let winget = std::env::var_os("LOCALAPPDATA").map(|local| {
-        std::path::PathBuf::from(local)
-            .join("Microsoft")
-            .join("WinGet")
-    });
-    let Some(winget) = winget else {
-        return std::path::PathBuf::from(name);
-    };
-    let linked = winget.join("Links").join(&exe);
-    if linked.is_file() {
-        return linked;
-    }
-    let packages = std::fs::read_dir(winget.join("Packages"))
-        .into_iter()
-        .flatten()
-        .flatten();
-    packages
-        .flat_map(|package| {
-            let builds = std::fs::read_dir(package.path())
-                .into_iter()
-                .flatten()
-                .flatten();
-            let nested: Vec<_> = builds.map(|b| b.path().join("bin").join(&exe)).collect();
-            std::iter::once(package.path().join(&exe)).chain(nested)
-        })
-        .filter(|path| path.is_file())
-        .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok())
-        .unwrap_or_else(|| std::path::PathBuf::from(name))
-}
-
-/// An ffmpeg decoding `file` from `from` for `length` seconds, or one frame
-/// without one, at `fps` and no more than `side` pixels on its longest side.
-/// A thread reads its frames off it, and each comes out as a PPM, whose
-/// header says how big it is. A `paced` one is read no faster than it plays.
-fn decode(
-    file: &str,
-    (from, length, paced): (f64, Option<f64>, bool),
-    (side, fps): (usize, f64),
-) -> std::io::Result<(Child, Receiver<Frame>)> {
-    // A clip still being cut has no file yet, and an ffmpeg started on it
-    // would only keep the window redrawing until it gave up.
-    if !std::path::Path::new(file).is_file() {
-        return Err(std::io::ErrorKind::NotFound.into());
-    }
-    let mut command = Command::new(program("ffmpeg"));
-    command.args(["-v", "error", "-nostdin"]);
-    if paced {
-        // One thread still decodes a 1080x1920 clip four times faster than
-        // it plays at 1.25x, and spreading it over every core took 20 to 50%
-        // more CPU time for the same frames.
-        command.args(["-threads", "1"]);
-    }
-    command.args(["-ss", &format!("{from:.3}"), "-i", file]);
-    match length {
-        Some(length) => command.args(["-t", &format!("{length:.3}")]),
-        None => command.args(["-frames:v", "1"]),
-    };
-    let fit = format!(
-        "fps={fps},scale='min({side},iw)':'min({side},ih)':\
-         force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear"
-    );
-    command.args([
-        "-an",
-        "-vf",
-        &fit,
-        "-f",
-        "image2pipe",
-        "-c:v",
-        "ppm",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(crate::NO_WINDOW | crate::BELOW_NORMAL)
-        .spawn()?;
-    let Some(out) = child.stdout.take() else {
-        end(&mut child);
-        return Err(std::io::Error::other("ffmpeg started without an output"));
-    };
-    let (sender, frames) = sync_channel(AHEAD);
-    drop(std::thread::spawn(move || read_frames(out, &sender)));
-    Ok((child, frames))
-}
-
-fn read_frames(out: ChildStdout, sender: &SyncSender<Frame>) {
-    let mut out = BufReader::new(out);
-    while let Some(size) = header(&mut out) {
-        let mut pixels = vec![0; size[0] * size[1] * 3];
-        if out.read_exact(&mut pixels).is_err() || sender.send((size, pixels)).is_err() {
-            return;
-        }
-    }
-}
-
-/// The width and height a PPM's header gives, like `P6\n640 360\n255\n`,
-/// reading up to the one blank after it where the pixels start.
-fn header(out: &mut impl BufRead) -> Option<[usize; 2]> {
-    let mut words: Vec<Vec<u8>> = Vec::new();
-    let mut word = Vec::new();
-    while words.len() < 4 {
-        let mut byte = [0];
-        out.read_exact(&mut byte).ok()?;
-        if byte[0].is_ascii_whitespace() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(byte[0]);
-        }
-    }
-    let number = |w: &[u8]| std::str::from_utf8(w).ok()?.parse::<usize>().ok();
-    match words.as_slice() {
-        [magic, w, h, max] if magic == b"P6" && max == b"255" => {
-            Some([number(w)?, number(h)?]).filter(|[w, h]| *w > 0 && *h > 0)
-        }
-        _ => None,
-    }
-}
-
-/// Plays `file`'s sound from `from` for `length` seconds of the video at
-/// `volume` percent and `speed` times as fast, in an ffplay with no window.
-fn sound(file: &str, from: f64, length: f64, volume: f32, speed: f32) -> std::io::Result<Child> {
-    let tempo = if speed < 0.5 {
-        format!("atempo=0.5,atempo={:.3}", speed / 0.5)
-    } else {
-        format!("atempo={speed:.3}")
-    };
-    Command::new(program("ffplay"))
-        .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
-        .args([
-            "-ss",
-            &format!("{:.3}", from.max(0.0)),
-            "-t",
-            &format!("{length:.3}"),
-        ])
-        .args(["-af", &format!("{tempo},volume={:.2}", volume / 100.0)])
-        .args(["-i", file])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(crate::NO_WINDOW | crate::BELOW_NORMAL)
-        .spawn()
-}
-
-fn end(child: &mut Child) {
-    drop(child.kill());
-    drop(child.wait());
-}
-
-/// The width and height of the first track with a picture, walking an MP4's
-/// boxes from `at` to `end` down through `moov` and each `trak` to its
-/// `tkhd`, which ends with them in 16.16 fixed point.
-fn track_size(file: &mut (impl Read + Seek), mut at: u64, end: u64) -> Option<[u32; 2]> {
-    let word = |b: &[u8]| b.try_into().ok().map(u32::from_be_bytes);
-    while at + 8 <= end {
-        file.seek(SeekFrom::Start(at)).ok()?;
-        let mut head = [0; 8];
-        file.read_exact(&mut head).ok()?;
-        let (mut len, mut body) = (u64::from(word(&head[..4])?), at + 8);
-        if len == 1 {
-            let mut long = [0; 8];
-            file.read_exact(&mut long).ok()?;
-            (len, body) = (u64::from_be_bytes(long), at + 16);
-        } else if len == 0 {
-            len = end - at;
-        }
-        let next = at.checked_add(len).filter(|n| *n >= body)?.min(end);
-        match &head[4..] {
-            b"moov" | b"trak" => {
-                if let Some(size) = track_size(file, body, next) {
-                    return Some(size);
-                }
-            }
-            // A version 0 header is 92 bytes, and a version 1 one longer.
-            b"tkhd" if next - at >= 92 => {
-                file.seek(SeekFrom::Start(next - 8)).ok()?;
-                let mut tail = [0; 8];
-                file.read_exact(&mut tail).ok()?;
-                let size = [word(&tail[..4])? >> 16, word(&tail[4..])? >> 16];
-                if size.iter().all(|v| *v > 0) {
-                    return Some(size);
-                }
-            }
-            _ => {}
-        }
-        at = next;
-    }
-    None
+/// How much room the controls take under a clip `high` points tall.
+fn under(high: f32) -> f32 {
+    if high < FLAT { STRIP } else { 0.0 }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{header, placed};
+    use super::placed;
 
-    #[test]
-    fn a_frame_header_gives_its_size() {
-        let mut read = &b"P6\n360 640\n255\nRGB"[..];
-        assert_eq!(header(&mut read), Some([360, 640]));
-        assert_eq!(read, b"RGB");
-        assert_eq!(header(&mut &b"P5\n2 2\n255\n"[..]), None);
-        assert_eq!(header(&mut &b"P6\n0 2\n255\n"[..]), None);
-        assert_eq!(header(&mut &b"P6\n2"[..]), None);
+    fn paused(at: f64) -> super::Player {
+        let mut player = super::Player::new("no such file", super::Prefs::default());
+        player.engine = super::Engine::Failed { held: false };
+        (player.span, player.at) = ((0.0, 20.0), at);
+        player
     }
 
-    /// An MP4's track header gives its shape, past a track with no picture
-    /// and a 64 bit length, and a cut short file gives nothing.
     #[test]
-    fn an_mp4_header_gives_its_shape() {
-        fn boxed(kind: &[u8], body: &[u8]) -> Vec<u8> {
-            let len = u32::try_from(body.len() + 8).unwrap_or(u32::MAX);
-            [&len.to_be_bytes()[..], kind, body].concat()
+    fn a_skip_to_the_end_starts_over_and_two_skips_add_up() {
+        let mut player = paused(2.0);
+        player.seek(player.at + 5.0);
+        player.seek(player.at + 5.0);
+        assert!((player.at - 12.0).abs() < 1e-9 && !player.finished);
+        player.seek(player.at + 50.0);
+        assert!(player.finished && player.at < 20.0);
+        player.seek(player.at - 5.0);
+        assert!(!player.finished);
+    }
+
+    #[test]
+    fn what_plays_out_of_sight_waits_without_a_sound() {
+        let mut player = paused(2.0);
+        player.wait();
+        assert!(!player.away(), "a paused one stays paused");
+        player.rest = Some(1.0);
+        player.wait();
+        assert!(player.away() && player.playing() && player.rest.is_none());
+        assert!(!player.heard());
+        player.stop();
+        assert!(!player.playing());
+    }
+
+    #[test]
+    fn a_loud_clip_plays_on_once_it_is_back_in_sight() {
+        let mut player = paused(2.0);
+        (player.top, player.prefs.volume) = (200.0, 150.0);
+        player.engine = super::Engine::Wanted;
+        player.open_native(&egui::Context::default());
+        assert!(player.video().is_none());
+        player.rest = Some(1.0);
+        player.wait();
+        player.open_native(&egui::Context::default());
+        assert!(player.away());
+    }
+
+    #[test]
+    fn a_picture_covers_a_clip_and_its_own_full_screen_does_not() {
+        for (name, over) in [("lineup-picture", true), (super::BIG, false)] {
+            let ctx = egui::Context::default();
+            for _ in 0..2 {
+                let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let _open = egui::Modal::new(egui::Id::new(name))
+                        .show(ui.ctx(), |ui| ui.allocate_space(egui::vec2(9.0, 9.0)));
+                });
+                drawn.textures_delta.clear();
+            }
+            assert_eq!(super::covered(&ctx), over, "{name}");
         }
-        let track = |w: u32, h: u32| {
-            let mut tkhd = vec![0; 76];
-            tkhd.extend((w << 16).to_be_bytes());
-            tkhd.extend((h << 16).to_be_bytes());
-            boxed(b"trak", &boxed(b"tkhd", &tkhd))
+    }
+
+    #[test]
+    fn the_controls_linger_each_time_the_pointer_leaves() {
+        let ctx = egui::Context::default();
+        let player = paused(2.0);
+        let at = |time: f64, busy: bool| {
+            let mut on = false;
+            let input = egui::RawInput {
+                time: Some(time),
+                ..egui::RawInput::default()
+            };
+            let mut drawn = ctx.run_ui(input, |ui| {
+                on = player.lingers(ui.ctx(), egui::Id::new("clip"), busy);
+            });
+            drawn.textures_delta.clear();
+            on
         };
-        let moov = boxed(b"moov", &[track(0, 0), track(1080, 1920)].concat());
-        let mut long = 1_u32.to_be_bytes().to_vec();
-        long.extend(b"mdat");
-        long.extend(20_u64.to_be_bytes());
-        long.extend([0; 4]);
-        let file = [boxed(b"ftyp", b"isom"), long, moov].concat();
-        let end = file.len() as u64;
-        let size = super::track_size(&mut std::io::Cursor::new(&file), 0, end);
-        assert_eq!(size, Some([1080, 1920]));
-        let cut = file.get(..file.len() - 30).unwrap_or_default();
-        let short = super::track_size(&mut std::io::Cursor::new(cut), 0, cut.len() as u64);
-        assert_eq!(short, None);
+        let _over = at(0.0, true);
+        assert!(at(1.0, false) && !at(4.0, false));
+        let _over = at(9.0, true);
+        assert!(at(20.0, false), "it was over it until now");
+        assert!(!at(23.0, false));
+    }
+
+    #[test]
+    fn a_clip_at_the_edge_of_a_size_keeps_it() {
+        let mut player = paused(2.0);
+        let mut fits = |wide: f32| {
+            player.fit(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(wide, 540.0)),
+                1.0,
+            );
+            player.side
+        };
+        assert_eq!(fits(960.0), 960);
+        assert_eq!((fits(960.9), fits(959.5), fits(960.9)), (1200, 1200, 1200));
+        assert_eq!(fits(940.0), 960);
+    }
+
+    #[test]
+    fn a_sleep_isnt_time_played() {
+        let mut clock = super::Clock {
+            started: Some(10.0),
+            seen: 12.0,
+            speed: 1.0,
+        };
+        clock.look(12.5);
+        assert_eq!(clock.started, Some(10.0));
+        clock.look(612.5);
+        assert_eq!(clock.started, Some(610.0));
+    }
+
+    #[test]
+    fn a_strip_is_only_made_for_a_short_stretch() {
+        let mut player = paused(0.0);
+        player.prepare((0.0, 3600.0));
+        assert!(player.strip.is_none());
+        player.prepare((0.0, 60.0));
+        assert!(player.strip.is_some());
     }
 
     /// Windows' engine puts the video where egui drew its box, in the

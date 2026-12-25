@@ -1,12 +1,11 @@
 {
   "version": "2.8.0",
   "channel": "stable",
-  "speaks": 2,
+  "speaks": 3,
   "python": {
-    "version": "3.13.16",
-    "download": "https://www.python.org/ftp/python/3.13.16/python-3.13.16-amd64.exe",
-    "sha256": "fb4f9f5d438b2396da0086dc70b935c530cb578e37adc6d354f7ad2037fee83b",
+    "version": "3.13.17",
+    "download": "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe",
+    "sha256": "5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190",
     "signer": "CN=Python Software Foundation, O=Python Software Foundation, L=Beaverton, S=Oregon, C=US"
-  },
-  "pip": "26.1.2"
+  }
 }

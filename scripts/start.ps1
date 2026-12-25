@@ -1,4 +1,9 @@
 ﻿. (Join-Path $PSScriptRoot "common.ps1")
+trap {
+    Write-OverseerLog -Log launcher -Level ERROR -Message "startup failed: $($_.Exception.Message)"
+    Show-FatalDialog "Valorant Overseer couldn't start: $($_.Exception.Message)" "launcher"
+    exit 1
+}
 
 # What start.bat runs. It checks the install and opens the window, and never
 # changes what is installed. verify-no-runtime-installs.ps1 greps this file for that.

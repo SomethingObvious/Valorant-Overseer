@@ -2527,6 +2527,7 @@ dependencies = [
 name = "overseer-ui"
 version = "2.8.0"
 dependencies = [
+ "eframe",
  "egui",
  "image",
  "png",

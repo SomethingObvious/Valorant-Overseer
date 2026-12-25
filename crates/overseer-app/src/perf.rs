@@ -3,11 +3,11 @@
 use egui::{Ui, vec2};
 use egui_kittest::Harness;
 use overseer_core::Board;
+use overseer_ui as design;
 
 use crate::settings::Settings;
 use crate::sort::Sort;
 use crate::view;
-use overseer_ui as design;
 
 /// A full ten player board, the most the app ever draws, comes to 212
 /// shapes. This leaves headroom.
@@ -37,7 +37,7 @@ fn harness() -> Harness<'static, bool> {
             },
             false,
         );
-    design::install_fonts(&harness.ctx);
+    design::fonts::install_fonts(&harness.ctx);
     harness.ctx.set_style_of(egui::Theme::Dark, design::style());
     harness.run();
     *harness.state_mut() = true;
@@ -110,7 +110,7 @@ fn a_full_board_stays_inside_its_shape_budget() {
 #[test]
 fn the_overlay_is_as_tall_as_it_was_placed_for() {
     let ctx = egui::Context::default();
-    design::install_fonts(&ctx);
+    design::fonts::install_fonts(&ctx);
     ctx.set_style_of(egui::Theme::Dark, design::style());
     // Everybody named, because a player Riot said nothing about draws a
     // short row and the overlay is placed for full ones.

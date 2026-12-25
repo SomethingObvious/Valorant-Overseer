@@ -181,7 +181,7 @@ def cleaned(md: dict[str, Any]) -> tuple[dict[str, Any], int]:
     four, or when somebody was in none of the round's kill snapshots, which is
     how a disconnect looks. Four against five skews everybody's numbers.
     The live reads measure every match this way, and so does the research
-    pipeline that will rebuild the norms they are compared against.
+    pipeline that builds the norms they are compared against.
     """
     if "_filler" in md:
         return md, int(md["_filler"])

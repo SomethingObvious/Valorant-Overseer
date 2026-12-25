@@ -1,4 +1,52 @@
 {
+ "/Game/Maps/Ascent/Ascent|Blue|0": [
+  1995,
+  -9745
+ ],
+ "/Game/Maps/Ascent/Ascent|Blue|1": [
+  60,
+  50
+ ],
+ "/Game/Maps/Ascent/Ascent|Red|0": [
+  60,
+  50
+ ],
+ "/Game/Maps/Ascent/Ascent|Red|1": [
+  1995,
+  -9745
+ ],
+ "/Game/Maps/Bonsai/Bonsai|Blue|0": [
+  2142,
+  -8965
+ ],
+ "/Game/Maps/Bonsai/Bonsai|Blue|1": [
+  1902,
+  60
+ ],
+ "/Game/Maps/Bonsai/Bonsai|Red|0": [
+  1902,
+  60
+ ],
+ "/Game/Maps/Bonsai/Bonsai|Red|1": [
+  2142,
+  -8965
+ ],
+ "/Game/Maps/Canyon/Canyon|Blue|0": [
+  9156,
+  -677
+ ],
+ "/Game/Maps/Canyon/Canyon|Blue|1": [
+  4346,
+  -948
+ ],
+ "/Game/Maps/Canyon/Canyon|Red|0": [
+  4346,
+  -948
+ ],
+ "/Game/Maps/Canyon/Canyon|Red|1": [
+  9156,
+  -677
+ ],
  "/Game/Maps/Duality/Duality|Blue|0": [
   14900,
   -999
@@ -14,6 +62,22 @@
  "/Game/Maps/Duality/Duality|Red|1": [
   14900,
   -999
+ ],
+ "/Game/Maps/Foxtrot/Foxtrot|Blue|0": [
+  8900,
+  3525
+ ],
+ "/Game/Maps/Foxtrot/Foxtrot|Blue|1": [
+  -575,
+  -450
+ ],
+ "/Game/Maps/Foxtrot/Foxtrot|Red|0": [
+  -575,
+  -450
+ ],
+ "/Game/Maps/Foxtrot/Foxtrot|Red|1": [
+  8900,
+  3525
  ],
  "/Game/Maps/Infinity/Infinity|Blue|0": [
   849,
@@ -63,6 +127,22 @@
   5700,
   -200
  ],
+ "/Game/Maps/Pitt/Pitt|Blue|0": [
+  11092,
+  379
+ ],
+ "/Game/Maps/Pitt/Pitt|Blue|1": [
+  -550,
+  -600
+ ],
+ "/Game/Maps/Pitt/Pitt|Red|0": [
+  -550,
+  -600
+ ],
+ "/Game/Maps/Pitt/Pitt|Red|1": [
+  11092,
+  379
+ ],
  "/Game/Maps/Plummet/Plummet|Blue|0": [
   12599,
   6249
@@ -78,6 +158,22 @@
  "/Game/Maps/Plummet/Plummet|Red|1": [
   12499,
   6378
+ ],
+ "/Game/Maps/Port/Port|Blue|0": [
+  -3750,
+  7075
+ ],
+ "/Game/Maps/Port/Port|Blue|1": [
+  -3925,
+  -4450
+ ],
+ "/Game/Maps/Port/Port|Red|0": [
+  -3925,
+  -4450
+ ],
+ "/Game/Maps/Port/Port|Red|1": [
+  -3750,
+  7075
  ],
  "/Game/Maps/Rook/Rook|Blue|0": [
   84,

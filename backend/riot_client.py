@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -234,14 +235,21 @@ class LocalAuth:
         retries: int = 0,
         background: bool = False,
         urgent: bool = False,
+        patience: float = math.inf,
     ) -> dict[str, Any]:
-        """Return a GET from the pd server, retrying a 429 `retries` times with backoff."""
+        """Return a GET from the pd server, retrying a 429 `retries` times with backoff.
+
+        One that Riot's limit would hold back for longer than `patience` seconds
+        isn't sent, and comes back as a 429.
+        """
         budgeted = family(endpoint) == "other"
         url = self.pd_url + endpoint
         pause = 3.0
         for _ in range(retries + 1):
             if not background:
-                BUDGET.throttle(endpoint, budget=budgeted, urgent=urgent)
+                sent = BUDGET.throttle(endpoint, budget=budgeted, urgent=urgent, patience=patience)
+                if not sent:
+                    return dict(_THROTTLED)
             elif BUDGET.held_secs(endpoint) > 0 or (budgeted and BUDGET.take(background=True) > 0):
                 return dict(_THROTTLED)
             else:

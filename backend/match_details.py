@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import time
 from functools import partial
@@ -167,17 +168,24 @@ def measure(mid: str, md: dict[str, Any], puuid: str, *, named: bool) -> dict[st
     return read
 
 
-def played(auth: Any, mid: str, *, retries: int = 0) -> Any:
-    """Return a finished match's details, from the ones in hand before Riot's."""
-    with fetching(mid):
+def played(auth: Any, mid: str, *, retries: int = 0, patience: float = math.inf) -> Any:
+    """Return a finished match's details, from the ones in hand before Riot's.
+
+    With `patience`, a match that takes longer than that to ask for is left out.
+    """
+    with fetching(mid, background=patience < math.inf) as mine:
         md: Any = DETAILS.get(mid)
+        if not mine:
+            return md or {"status": 429}
         if md is not None:
             return md
         md = kept_detail(mid)
         if md is not None:
             keep_known(mid, md, getattr(auth, "puuid", None))
             return md
-        md = auth.pd_get(f"/match-details/v1/matches/{mid}", retries=retries, urgent=True)
+        md = auth.pd_get(
+            f"/match-details/v1/matches/{mid}", retries=retries, urgent=True, patience=patience
+        )
         if not isinstance(md, dict) or "players" not in md:
             return md
         md = slim(md)

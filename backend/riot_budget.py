@@ -237,15 +237,26 @@ class Budget:
         _log(f"locked out after {got} lookups in a minute, keeping to {new} from now on")
 
     def throttle(
-        self, endpoint: str, *, budget: bool = False, urgent: bool = False, background: bool = False
-    ) -> None:
-        """Wait until a call to `endpoint` may go out."""
+        self,
+        endpoint: str,
+        *,
+        budget: bool = False,
+        urgent: bool = False,
+        background: bool = False,
+        patience: float = math.inf,
+    ) -> bool:
+        """Wait until a call to `endpoint` may go out, or return False past `patience` seconds."""
         if _MAX_RPS <= 0:
-            return
+            return True
+        if self.held_secs(endpoint) > patience:
+            return False
         if not background:
             self._wait_out_hold(endpoint)
         if budget:
             while (wait := self.take(background=False, urgent=urgent)) > 0:
+                patience -= wait
+                if patience < 0:
+                    return False
                 with self._queued(urgent=urgent):
                     _pause(wait)
             # Riot can ask for a pause while this waited on the budget, and a
@@ -255,6 +266,7 @@ class Budget:
             self._draw(self.ranks)
             self._save()
         self._draw(self.all_calls)
+        return True
 
     def _wait_out_hold(self, endpoint: str) -> None:
         while (wait := self.held_secs(endpoint)) > 0:
@@ -426,6 +438,23 @@ def _check_first_reads() -> None:
     check(left >= _FIRST_READ * minute.reserve, f"deeper reads left {left}")
 
 
+def _check_patience(file: str) -> None:
+    from unittest import mock
+
+    from common.check import check
+
+    budget = Budget(file)
+    ask = "/match-details/x"
+    check(budget.throttle(ask, budget=True, urgent=True, patience=2.0), "room, and no answer")
+    budget.minute.sent.extend([time.monotonic()] * budget.minute.limit)
+    with mock.patch("time.sleep") as waited:
+        check(not budget.throttle(ask, budget=True, urgent=True, patience=2.0))
+        budget.minute.sent.clear()
+        budget.hold(ask, 40.0)
+        check(not budget.throttle(ask, budget=True, urgent=True, patience=2.0))
+        check(not waited.called and not budget.minute.sent, "waited past its patience")
+
+
 def _check_restart(file: str) -> None:
     from contextvars import copy_context
     from pathlib import Path
@@ -491,7 +520,7 @@ def _self_check() -> None:
 
     logging.disable()
     _check_first_reads()
-    for checks in (_check_minute, _check_restart):
+    for checks in (_check_minute, _check_patience, _check_restart):
         with tempfile.TemporaryDirectory() as tmp:
             checks(f"{tmp}/kept.json")
     print("riot_budget self-check OK (a minute's budget, first reads ahead, learned limit, kept)")

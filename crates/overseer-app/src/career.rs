@@ -46,9 +46,12 @@ pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs
 // Riot lists a match a little after it ends, so one read as it ended misses it.
 pub(crate) const FRESH: std::time::Duration = std::time::Duration::from_mins(5);
 
-// What's missing may never come, so it's asked for early only once.
+// What's missing may never come, so it's asked for early only once. What Riot's
+// limit holds up is asked for at once, and that answer waits for it.
 const fn lasts(profile: &Profile, was_partial: bool) -> std::time::Duration {
-    if profile.partial && !was_partial {
+    if profile.waiting {
+        std::time::Duration::ZERO
+    } else if profile.partial && !was_partial {
         ASK_AGAIN
     } else {
         FRESH
@@ -116,7 +119,10 @@ impl Career {
         if !live {
             return;
         }
-        let id = bridge.ask("profile", serde_json::json!({ "puuid": puuid }));
+        let id = bridge.ask(
+            "profile",
+            serde_json::json!({ "puuid": puuid, "quick": true }),
+        );
         *self = Self::Asking {
             id,
             puuid: puuid.to_owned(),
@@ -160,8 +166,10 @@ impl Career {
                 again,
             } if *again == Some(id) => {
                 (*due, *again) = (now + ASK_AGAIN, None);
+                let was_partial = profile.partial && !profile.waiting;
+                profile.waiting = false;
                 if let Some(Ok(newer)) = result.ok().map(serde_json::from_value::<Profile>) {
-                    *due = now + lasts(&newer, profile.partial);
+                    *due = now + lasts(&newer, was_partial);
                     if lost_some(profile, &newer) {
                         profile.partial = true;
                     } else {
@@ -274,7 +282,11 @@ fn averages(ui: &mut Ui, profile: &Profile) {
     if let Some(asked) = short {
         line(
             ui,
-            &format!("Riot didn't send all of their last {asked} games."),
+            &if profile.waiting {
+                format!("Reading the rest of their last {asked} games.")
+            } else {
+                format!("Riot didn't send all of their last {asked} games.")
+            },
             colour::TEXT_FAINT,
             size::MICRO,
         );
@@ -1086,6 +1098,30 @@ mod tests {
             (3, 0, true),
             "a whole one always counts"
         );
+    }
+
+    #[test]
+    fn a_career_from_what_is_in_hand_asks_for_the_rest_at_once() {
+        let read = |games: usize, waiting: bool| {
+            let games = vec![serde_json::json!({ "map": "Bind" }); games];
+            serde_json::json!({ "matches": games, "partial": true, "waiting": waiting })
+        };
+        for answer in [Err("busy".to_owned()), Ok(read(19, false))] {
+            let mut career = Career::Asking {
+                id: 1,
+                puuid: "a".to_owned(),
+            };
+            let mut seen = HashMap::new();
+            career.answered(1, Ok(read(5, true)), &mut seen);
+            assert_eq!(career.asks_again(), Some(std::time::Duration::ZERO));
+            if let Career::Have { again, .. } = &mut career {
+                *again = Some(2);
+            }
+            career.answered(2, answer, &mut seen);
+            let left = career.asks_again().unwrap_or_default();
+            assert!(left > ASK_AGAIN / 2 && left <= ASK_AGAIN, "{left:?}");
+            assert!(matches!(&career, Career::Have { profile, .. } if !profile.waiting));
+        }
     }
 
     #[test]

@@ -169,6 +169,7 @@ def _check_sessions() -> None:
     check(isinstance(riot, _OneContext) and riot.max_retries.connect == 2, riot)
     check(isinstance(local, _OneContext) and not local.max_retries.total, local)
     check(riot.context.verify_mode == ssl.CERT_REQUIRED and riot.context.check_hostname)
+    check(not riot.context.verify_flags & ssl.VERIFY_X509_STRICT, "an older root is refused")
     check(riot.poolmanager.connection_pool_kw["ssl_context"] is riot.context)
     check(local.context.verify_mode == ssl.CERT_NONE and local.context is not riot.context)
     others: list[Any] = []

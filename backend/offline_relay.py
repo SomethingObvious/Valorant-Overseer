@@ -125,6 +125,7 @@ def _riot_tls() -> ssl.SSLContext:
     # Windows fetches a root it doesn't have yet only for programs that ask
     # it, and Python doesn't, so the bundled ones stand beside Windows' own.
     context = ssl.create_default_context()
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
     context.load_verify_locations(requests.certs.where())
     return context
 
@@ -577,6 +578,7 @@ def _self_check() -> None:
         _check_listener()
     trusted = _riot_tls()
     check(trusted.verify_mode == ssl.CERT_REQUIRED and trusted.check_hostname)
+    check(not trusted.verify_flags & ssl.VERIFY_X509_STRICT, "an older root is refused")
     print("offline_relay self-check OK")
 
 

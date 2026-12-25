@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any
@@ -14,8 +15,9 @@ from career import STANDARD_QUEUES, career_mids, career_summary, rating_run
 from common import console_logger
 from common.check import check, present
 from identity import fallback_name, reveal_names
-from lookups import CAREER_POOL, MANY, cache_put, said_no
-from match_details import fetching, names_known, played
+from lookups import CAREER_POOL, MANY, PATIENCE, cache_put, said_no
+from match_details import DETAILS, fetching, names_known, played
+from match_lists import LISTED, STARTS
 from match_tally import kills_by_gun, match_line, player_in, player_line, shots_by_player
 from rounds import buy_habits, rounds_played
 from vconstants import rank_from_tier
@@ -27,16 +29,24 @@ _CAREERS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {}
 _log = console_logger("reveal")
 
 
-def player_career(auth: Any, puuid: str, count: int = 20) -> dict[str, Any]:
-    """Return a player's career: their recent matches and what they add up to."""
+def player_career(auth: Any, puuid: str, count: int = 20, *, quick: bool = False) -> dict[str, Any]:
+    """Return a player's career: their recent matches and what they add up to.
+
+    A `quick` one is made of what is in hand while Riot's limit holds the rest
+    back, and is marked as waiting. With nothing in hand it waits like any other.
+    """
     # One read of a player at a time, so that one Riot cut short never takes
     # the place of a whole one that ended while it was on its way.
     with fetching(f"career {puuid}"):
-        return _read_career(auth, puuid, count)
+        if quick:
+            got = _read_career(auth, puuid, count, PATIENCE)
+            if got["matches"] or not got["waiting"]:
+                return got
+        return _read_career(auth, puuid, count, math.inf)
 
 
-def _read_career(auth: Any, puuid: str, count: int) -> dict[str, Any]:
-    newest = _listing(auth, puuid)
+def _read_career(auth: Any, puuid: str, count: int, patience: float) -> dict[str, Any]:
+    newest = _listing(auth, puuid, patience=patience)
     # Asked before the rows are made, since the lists can arrive meanwhile.
     listed = names_known()
     last, held = _CAREERS.get(puuid, (None, ()))
@@ -49,8 +59,12 @@ def _read_career(auth: Any, puuid: str, count: int) -> dict[str, Any]:
     pages = [newest]
     if newest and len(newest) >= _PAGE and len(first) < count:
         # Other modes took up the page, so each standard one is asked for.
-        pages += [_listing(auth, puuid, queue) for queue in sorted(STANDARD_QUEUES)]
+        pages += [
+            _listing(auth, puuid, queue, patience=patience) for queue in sorted(STANDARD_QUEUES)
+        ]
     answered = None not in pages
+    if newest is None and patience < math.inf:
+        pages.append(_rows_list(puuid))
     once = {e.get("MatchID"): e for page in pages for e in page or []}
     entries = sorted(once.values(), key=lambda e: -int(e.get("GameStartTime") or 0))
     mids = career_mids(entries, count)
@@ -61,7 +75,7 @@ def _read_career(auth: Any, puuid: str, count: int) -> dict[str, Any]:
     # and they stand in for whatever Riot doesn't send this time.
     kept = {m["matchId"]: m for m in last["matches"]} if last else {}
     wanted = mids if answered else list(dict.fromkeys([*mids, *kept]))
-    matches, refused = _read_matches(auth, puuid, wanted, kept)
+    matches, refused = _read_matches(auth, puuid, wanted, kept, patience)
     if not answered:
         matches.sort(key=lambda m: -int(m.get("startMillis") or 0))
         del matches[count:]
@@ -83,6 +97,7 @@ def _read_career(auth: Any, puuid: str, count: int) -> dict[str, Any]:
     # match, and so would one from before Riot posted the last match's rating.
     settled = rated and _last_is_rated(matches, updates)
     out["partial"] = refused or not (answered and settled and named)
+    out["waiting"] = patience < math.inf and (refused or not answered)
     whole = bool(mids) and len(matches) == len(mids) and not out["partial"]
     # The rest is kept for the next read to fill its gaps from, except for rows
     # without gun names and those that a complete one in hand has already.
@@ -96,10 +111,22 @@ def _read_career(auth: Any, puuid: str, count: int) -> dict[str, Any]:
     return out
 
 
-def _listing(auth: Any, puuid: str, queue: str = "") -> list[dict[str, Any]] | None:
+def _rows_list(puuid: str) -> list[dict[str, Any]]:
+    # The games that the player's row on the board was read from.
+    mids = LISTED.get(puuid, ([], "", 0.0))[0]
+    return [
+        {"MatchID": mid, "QueueID": "competitive", "GameStartTime": STARTS.get(mid)} for mid in mids
+    ]
+
+
+def _listing(
+    auth: Any, puuid: str, queue: str = "", *, patience: float
+) -> list[dict[str, Any]] | None:
     where = f"/match-history/v1/history/{puuid}?startIndex=0&endIndex={_PAGE}"
     try:
-        hist = auth.pd_get(where + (f"&queue={queue}" if queue else ""), urgent=True)
+        hist = auth.pd_get(
+            where + (f"&queue={queue}" if queue else ""), urgent=True, patience=patience
+        )
     except requests.RequestException as e:
         _log(f"match history failed for {puuid[:8]}: {type(e).__name__}: {e}")
         return None
@@ -115,7 +142,11 @@ def _name_agents(matches: list[dict[str, Any]]) -> None:
 
 
 def _read_matches(
-    auth: Any, puuid: str, wanted: list[str], kept: dict[str, dict[str, Any]]
+    auth: Any,
+    puuid: str,
+    wanted: list[str],
+    kept: dict[str, dict[str, Any]],
+    patience: float,
 ) -> tuple[list[dict[str, Any]], bool]:
     # The rows of the matches in `wanted`, and whether Riot kept one back.
     refused: list[str] = []
@@ -124,7 +155,7 @@ def _read_matches(
         if old := kept.get(mid):
             return {**old, "teammates": [dict(mate) for mate in old["teammates"]]}
         try:
-            md = played(auth, mid)
+            md = played(auth, mid, patience=patience)
             if "players" in md:
                 return career_row(md, puuid, mid)
             if not said_no(md):
@@ -426,7 +457,7 @@ def _check_gaps_filled() -> None:
         after = {"TierAfterUpdate": 12, "RankedRatingAfterUpdate": 40}
         return {"Matches": [{"MatchID": "g2", "MapID": "x", **after}]}
 
-    def finished(_auth: Any, mid: str) -> Any:
+    def finished(_auth: Any, mid: str, **_: Any) -> Any:
         if mid in refused:
             return {"status": 429}
         game = _game(mid)
@@ -460,7 +491,7 @@ def _check_missing_told() -> None:
             return {"status": 429}
         return {"History": listed}
 
-    def some(_auth: Any, mid: str) -> Any:
+    def some(_auth: Any, mid: str, **_: Any) -> Any:
         return _game(mid) if int(mid[1:]) < 13 else {"status": 429}
 
     auth = mock.Mock(puuid="me")
@@ -497,7 +528,7 @@ def _check_overlapping() -> None:
     auth.pd_get.side_effect = riot
     _CAREERS.clear()
     with (
-        mock.patch(f"{__name__}.played", side_effect=lambda _, mid: _game(mid)),
+        mock.patch(f"{__name__}.played", side_effect=lambda _, mid, **__: _game(mid)),
         ThreadPoolExecutor(2) as pool,
     ):
         first = pool.submit(player_career, auth, "me")
@@ -528,6 +559,42 @@ def _check_clicked() -> None:
         wait.result(10)
 
 
+def _check_quick() -> None:
+    from unittest import mock
+
+    # The board's rows spent the minute, and two of the three games are in hand.
+    free: list[bool] = []
+
+    def riot(path: str, *, patience: float = math.inf, **_: Any) -> Any:
+        if patience < math.inf and not free:
+            return {"status": 429}
+        if path.startswith("/match-history"):
+            return {"History": [{"MatchID": f"q{n}", "QueueID": "unrated"} for n in range(3)]}
+        if path.startswith("/match-details"):
+            return _game(path.rsplit("/", 1)[-1])
+        return {"Matches": []}
+
+    auth = mock.Mock(puuid="me")
+    auth.pd_get.side_effect = riot
+    _CAREERS.clear()
+    LISTED["me"] = (["q0", "q1", "q2"], "", time.time())
+    for mid in ("q0", "q1"):
+        DETAILS.put(mid, _game(mid))
+    first = player_career(auth, "me", quick=True)
+    ids = {m["matchId"] for m in first["matches"]}
+    check(ids == {"q0", "q1"} and first["waiting"] and first["asked"] == 3, first)
+    with fetching("q2"):
+        check(player_career(auth, "me", quick=True)["waiting"], "waited for another's read")
+    then = player_career(auth, "me")
+    check(len(then["matches"]) == 3 and not then["waiting"], then)
+    _CAREERS.clear()
+    LISTED.clear()
+    alone = player_career(auth, "me", quick=True)
+    check(len(alone["matches"]) == 3 and not alone["waiting"], "nothing in hand, and gave up")
+    free.append(True)
+    check(not player_career(auth, "me", quick=True)["waiting"], "waiting with room to ask")
+
+
 def _self_check() -> None:
     from unittest import mock
 
@@ -552,6 +619,7 @@ def _self_check() -> None:
         _check_missing_told()
         _check_overlapping()
         _check_clicked()
+        _check_quick()
     print("career_reader self-check OK (kept, diluted, refused, and named late)")
 
 

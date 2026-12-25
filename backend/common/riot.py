@@ -11,6 +11,7 @@ import ssl
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from urllib3.util import ssl_
 from urllib3.util.retry import Retry
 
 if TYPE_CHECKING:
@@ -31,6 +32,11 @@ RETRY = Retry(
     backoff_factor=0.5,
     respect_retry_after_header=False,
 )
+
+# Python 3.13 also asks that a root be written the way RFC 5280 says, which
+# older roots that antivirus and company proxies sign with aren't. They pass in
+# every browser. The signatures, dates, and names are still checked.
+vars(ssl_)["VERIFY_X509_STRICT"] = ssl.VerifyFlags(0)
 
 _PARTS = ("matchPresenceData", "partyPresenceData", "playerPresenceData")
 _NUMBERS = ("partySize", "accountLevel")

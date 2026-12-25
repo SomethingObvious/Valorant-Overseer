@@ -148,6 +148,8 @@ pub struct Profile {
     pub rating: Vec<CareerMatch>,
     /// Whether Riot kept part of it back, so it's worth asking again soon.
     pub partial: bool,
+    /// Whether the rest is only held up by Riot's limit, and this is what was in hand.
+    pub waiting: bool,
     /// How many matches Riot was asked for.
     #[serde(deserialize_with = "number::whole")]
     pub asked: Option<u32>,

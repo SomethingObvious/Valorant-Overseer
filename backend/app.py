@@ -508,7 +508,9 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
             why = "No career available. Open VALORANT and sign in."
             if _live_enabled():
                 try:
-                    d = career_reader.player_career(YourClient(LocalAuth()).auth, puuid)
+                    d = career_reader.player_career(
+                        YourClient(LocalAuth()).auth, puuid, quick=bool(params.get("quick"))
+                    )
                     if d.get("unread"):
                         why = "Riot didn't send this player's games. Try again in a minute."
                     else:

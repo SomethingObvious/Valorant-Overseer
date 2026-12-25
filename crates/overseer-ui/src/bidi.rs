@@ -31,8 +31,7 @@ pub(super) fn in_runs(text: &str, rtl: bool) -> Vec<(String, bool)> {
         let mark = depth == 1 && !from_the_right(c);
         let c = if mark { turned(c) } else { c };
         match runs.last_mut() {
-            // An accent stays on its letter.
-            Some((run, _)) if matches!(c, '\u{300}'..='\u{36F}') => run.push(c),
+            Some((run, _)) if joins_on(run, c) => run.push(c),
             Some((run, last)) if *last == kind((c, depth)) && !mark => run.push(c),
             _ => runs.push((c.to_string(), kind((c, depth)))),
         }
@@ -50,6 +49,20 @@ pub(super) fn in_runs(text: &str, rtl: bool) -> Vec<(String, bool)> {
     runs.into_iter()
         .map(|(run, (solid, ..))| (run, solid))
         .collect()
+}
+
+/// The letters that spell a flag, two to a flag.
+const FLAG: [(u32, u32); 1] = [(0x1_F1E6, 0x1_F1FF)];
+
+/// What changes the character before it: accents, a picture's style, and a skin tone.
+const CHANGES_THE_LAST: [(u32, u32); 3] =
+    [(0x0300, 0x036F), (0xFE0E, 0xFE0F), (0x1_F3FB, 0x1_F3FF)];
+
+/// Whether a character is drawn as one with the end of a run, so the two are never swapped.
+fn joins_on(run: &str, c: char) -> bool {
+    let in_flag = |c: &char| needs(&FLAG, *c);
+    needs(&CHANGES_THE_LAST, c)
+        || (in_flag(&c) && run.chars().rev().take_while(in_flag).count() % 2 == 1)
 }
 
 /// Whether a run is set solid, how deep it's turned, and whether it's written from the right.
@@ -335,6 +348,22 @@ mod tests {
         for line in ["Won 13-5", "#1 on 24-12-2026, +5"] {
             assert_eq!(super::in_order(line), line);
         }
+    }
+
+    #[test]
+    fn a_picture_of_several_characters_stays_whole() {
+        let word = "\u{05E9}\u{05DC}";
+        let of = |codes: &[u32]| -> String {
+            codes.iter().copied().filter_map(char::from_u32).collect()
+        };
+        let (canada, france) = (of(&[0x1_F1E8, 0x1_F1E6]), of(&[0x1_F1EB, 0x1_F1F7]));
+        let waving = of(&[0x1_F44B, 0x1_F3FD]);
+        for picture in [&canada, &waving] {
+            let line = format!("{word} {picture} {word}");
+            assert_eq!(super::in_order(&line), line);
+        }
+        let line = format!("{word} {canada}{france}");
+        assert_eq!(super::in_order(&line), format!("{france}{canada} {word}"));
     }
 
     #[test]

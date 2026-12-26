@@ -643,6 +643,14 @@ fn written(ui: &mut Ui, text: &str) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::Text)
 }
 
+/// Which games the average comes from.
+pub(crate) fn averaged(game: &Game, usual: &Usual) -> String {
+    let games = usual.games.unwrap_or_default();
+    let mode = game.mode.as_deref().unwrap_or("earlier").to_lowercase();
+    let s = if games == 1 { "" } else { "s" };
+    format!("Based on the {games} {mode} game{s} before it")
+}
+
 /// The width that fits the verdict beside the figures it's about.
 const AGAINST_WIDE: f32 = 960.0;
 const VERDICT: f32 = 320.0;
@@ -652,11 +660,8 @@ fn against(ui: &mut Ui, game: &Game) {
         return;
     };
     let measures = measures(you, Some(usual));
-    let spoken = verdict(&measures).unwrap_or_else(|| "Against your usual".to_owned());
-    let games = usual.games.unwrap_or_default();
-    let mode = game.mode.as_deref().unwrap_or("earlier").to_lowercase();
-    let before = if games == 1 { "game" } else { "games" };
-    let over = format!("Against your {games} {mode} {before} before it");
+    let spoken = verdict(&measures).unwrap_or_else(|| "Against your average".to_owned());
+    let over = averaged(game, usual);
 
     let wide = 2.0f32.mul_add(-space::XL, ui.available_width());
     let beside = wide >= AGAINST_WIDE;
@@ -810,7 +815,7 @@ pub(crate) fn headline(
         painter.layout_job(job)
     };
     if caps_width(painter, said, font.clone()) > width {
-        set(&said.replacen(" in ", "\nin ", 1))
+        set(&said.replacen(" stats ", " stats\n", 1))
     } else {
         set(said)
     }
@@ -830,17 +835,17 @@ pub(crate) fn verdict(measures: &[Measure]) -> Option<String> {
     );
     let of = |n: u32| {
         if n == all {
-            format!("all {}", word(all))
+            format!("All {all}")
         } else {
-            format!("{} of {}", word(n), word(all))
+            format!("{n} of {all}")
         }
     };
     Some(if better * 2 > all {
-        format!("Better than your usual in {}", of(better))
+        format!("{} stats above your average", of(better))
     } else if worse * 2 > all {
-        format!("Below your usual in {}", of(worse))
+        format!("{} stats below your average", of(worse))
     } else {
-        "About your usual".to_owned()
+        "About your average".to_owned()
     })
 }
 
@@ -965,7 +970,7 @@ fn form(ui: &Ui, recent: Option<&Recent>, head: Rect, about: &str) {
     let net = (!moves.is_empty()).then(|| moves.iter().sum::<i64>());
     let about = painter.layout_no_wrap(
         about.to_owned(),
-        Face::Display.at(size::TITLE),
+        Face::Body.at(size::BODY),
         colour::TEXT_DIM,
     );
     let limit = head.left() + space::XL + about.size().x + space::XXL;
@@ -1922,17 +1927,17 @@ mod tests {
         let is = |said: Option<String>, what: &str| assert_eq!(said.as_deref(), Some(what));
         is(
             said(1.0, 150.0, 120.0, 30.0, 60.0),
-            "Better than your usual in four of five",
+            "4 of 5 stats above your average",
         );
         is(
             said(1.0, 150.0, 120.0, 10.0, 60.0),
-            "Better than your usual in all five",
+            "All 5 stats above your average",
         );
         is(
             said(3.0, 250.0, 160.0, 20.0, 75.0),
-            "Below your usual in three of five",
+            "3 of 5 stats below your average",
         );
-        is(said(2.0, 201.0, 139.0, 20.0, 75.0), "About your usual");
+        is(said(2.0, 201.0, 139.0, 20.0, 75.0), "About your average");
         assert_eq!(verdict(&measures(&you, None)), None, "nothing to compare");
     }
 

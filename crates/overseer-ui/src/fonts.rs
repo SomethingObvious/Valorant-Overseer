@@ -12,7 +12,8 @@ pub enum Face {
     Heavy,
     /// Barlow Condensed at semibold. Secondary numbers and the quieter labels.
     Number,
-    /// Inter, for sentences, the only text here read word by word.
+    /// Bahnschrift, or Inter on a PC without it, for sentences, the only text
+    /// here read word by word.
     Body,
     /// Anybody at black italic, a little narrow, the website's display face,
     /// for the enemy's plate.
@@ -53,6 +54,31 @@ impl Face {
             }
         }
     }
+}
+
+const SENTENCES: &str = "overseer-sentences";
+
+/// Bahnschrift, the DIN that comes with Windows, whose licence keeps it out of
+/// the binary.
+fn sentences() -> Option<egui::FontData> {
+    let mut coords = egui::epaint::text::VariationCoords::default();
+    coords.push(*b"wght", 420.0);
+    Some(
+        egui::FontData::from_owned(system_font("bahnschrift.ttf")?).tweak(egui::FontTweak {
+            coords,
+            // As tall as Inter and on the same line, so either fits a layout.
+            scale: 1.077,
+            // egui rounds each letter to a pixel by itself, so a shift that
+            // comes to half of one at some size leaves the letters uneven.
+            y_offset_factor: 0.15,
+            ..egui::FontTweak::default()
+        }),
+    )
+}
+
+fn system_font(file: &str) -> Option<Vec<u8>> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::fs::read(std::path::Path::new(&root).join("Fonts").join(file)).ok()
 }
 
 const FACES: [(Face, &[u8]); 5] = [
@@ -107,6 +133,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         let mut chain = vec![key.clone()];
         if face != Face::Body {
             chain.push(BOLD_FALLBACK.to_owned());
+        } else if let Some(data) = sentences() {
+            fonts
+                .font_data
+                .insert(SENTENCES.to_owned(), std::sync::Arc::new(data));
+            chain.insert(0, SENTENCES.to_owned());
         }
         chain.extend(
             fonts
@@ -296,8 +327,7 @@ fn wanted(ctx: &egui::Context, text: &str) -> Vec<(&'static str, u32)> {
 /// Reads a face from Windows' font folder and puts it at the back of every
 /// family. False when the file is not there, which leaves the boxes.
 fn add_system_font(ctx: &egui::Context, file: &str, index: u32) -> bool {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let Ok(bytes) = std::fs::read(std::path::Path::new(&root).join("Fonts").join(file)) else {
+    let Some(bytes) = system_font(file) else {
         return false;
     };
     let mut data = egui::FontData::from_owned(bytes);
@@ -342,6 +372,49 @@ mod tests {
         // Nothing uploads the font atlas this frame made, and egui panics if
         // it is dropped without being cleared.
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn flat_letters_stand_on_one_baseline() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut bent = Vec::new();
+        for quarters in 4..=12u8 {
+            ctx.set_pixels_per_point(f32::from(quarters) / 4.0);
+            for _settling in 0..2 {
+                ctx.run_ui(egui::RawInput::default(), |_| {})
+                    .textures_delta
+                    .clear();
+            }
+            let scale = ctx.pixels_per_point();
+            for points in [
+                size::MICRO,
+                size::LABEL,
+                size::LABEL + 1.0,
+                size::BODY + 1.0,
+                size::BODY,
+                size::TITLE,
+            ] {
+                for face in [Face::Display, Face::Number, Face::Body] {
+                    let galley = ctx.fonts_mut(|fonts| {
+                        fonts.layout_no_wrap("AHnifrhkmx".to_owned(), face.at(points), colour::TEXT)
+                    });
+                    let bottoms: std::collections::BTreeSet<String> = galley
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.glyphs)
+                        .map(|g| {
+                            let top = (g.pos.y + g.uv_rect.offset.y) * scale;
+                            format!("{:.0}", g.uv_rect.size.y.mul_add(scale, top.round()))
+                        })
+                        .collect();
+                    if bottoms.len() != 1 {
+                        bent.push(format!("{face:?} {points} at {scale}: {bottoms:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bent.is_empty(), "{bent:#?}");
     }
 
     #[test]

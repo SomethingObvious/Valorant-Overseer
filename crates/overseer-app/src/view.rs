@@ -1387,7 +1387,7 @@ pub(crate) fn title(ui: &mut Ui, text: &str, about: &str) {
     }
     let galley = ui.painter().layout(
         about.to_owned(),
-        Face::Display.at(size::TITLE),
+        Face::Body.at(size::BODY),
         colour::TEXT_DIM,
         2.0f32.mul_add(-space::XL, ui.available_width()).max(120.0),
     );

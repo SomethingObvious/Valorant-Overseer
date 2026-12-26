@@ -31,6 +31,8 @@ const ABREAST: f32 = 700.0;
 const BETWEEN: f32 = 32.0;
 const HEAD: f32 = 24.0;
 const MEASURES: f32 = 56.0;
+/// The line under the verdict that says what it is held against.
+const OVER: f32 = 20.0;
 const STRIP: f32 = 52.0;
 const STRIPS: usize = 2;
 const NET: f32 = 48.0;
@@ -52,6 +54,7 @@ pub(crate) fn draw(ui: &mut Ui, recap: &Recap<'_>, board: &Board, room: f32) -> 
     let last = HEAD
         + space::LG
         + words.size().y
+        + if averaged(recap).is_some() { OVER } else { 0.0 }
         + if recap.games.is_empty() {
             0.0
         } else {
@@ -111,6 +114,12 @@ fn measured(recap: &Recap<'_>) -> Vec<Measure> {
         .unwrap_or_default()
 }
 
+fn averaged(recap: &Recap<'_>) -> Option<String> {
+    let _verdict = history::verdict(&measured(recap))?;
+    let game = newest(recap)?;
+    Some(history::averaged(game, game.usual.as_ref()?))
+}
+
 fn headline(ui: &Ui, recap: &Recap<'_>, width: f32) -> std::sync::Arc<egui::Galley> {
     let painter = ui.painter();
     if let Some(game) = newest(recap) {
@@ -147,7 +156,18 @@ fn last_match(
     paint::heading(&painter, head, "Last Match", &when, 17.0);
     let verdict = words.text().to_owned();
     let below = head.bottom() + space::LG;
-    let figures = below + words.size().y + space::MD;
+    let under = below + words.size().y;
+    let over = averaged(recap);
+    if let Some(over) = &over {
+        painter.text(
+            pos2(area.left(), under + OVER),
+            Align2::LEFT_BOTTOM,
+            over,
+            Face::Body.at(size::LABEL + 1.0),
+            colour::TEXT_DIM,
+        );
+    }
+    let figures = under + over.as_ref().map_or(0.0, |_| OVER) + space::MD;
     painter.galley(pos2(area.left(), below), words, colour::TEXT_DIM);
     let measures = measured(recap);
     let column = area.width() / measures.len().max(1) as f32;
@@ -162,7 +182,12 @@ fn last_match(
     );
     spoken.widget_info(|| {
         let figures: Vec<String> = measures.iter().map(Measure::spoken).collect();
-        let said = format!("Last match, {when}. {verdict}. {}", figures.join(", "));
+        let said = format!(
+            "Last match, {when}. {verdict}. {}{}",
+            over.as_ref()
+                .map_or_else(String::new, |over| format!("{over}. ")),
+            figures.join(", ")
+        );
         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said)
     });
     let mut clicked = None;
@@ -525,7 +550,7 @@ impl Climb {
                     || format!("You're at {now}"),
                     |wins| {
                         let s = if wins == 1 { "" } else { "s" };
-                        format!("About {} win{s} at your usual gain", history::word(wins))
+                        format!("About {} win{s} at your average gain", history::word(wins))
                     },
                 ),
             ),
@@ -642,11 +667,11 @@ mod tests {
         assert_eq!(climb(15, 14, Some(19.0)).words().0, "86 RR to Platinum 2");
         assert_eq!(
             climb(15, 14, Some(19.0)).words().1,
-            "About five wins at your usual gain"
+            "About five wins at your average gain"
         );
         assert_eq!(
             climb(14, 90, Some(20.0)).words().1,
-            "About one win at your usual gain"
+            "About one win at your average gain"
         );
         assert_eq!(climb(14, 90, None).words().1, "You're at Gold 3, 90 RR");
         assert_eq!(climb(23, 50, None).words().0, "50 RR to Immortal 1");

@@ -5,7 +5,7 @@
 
 . (Join-Path $PSScriptRoot "common.ps1")
 
-$Logs = @("launcher", "install", "update", "backend", "backend-console", "websocket", "crash")
+$Logs = @(Get-ChildItem -Path (Join-Path $OverseerDir "*.log") -ErrorAction SilentlyContinue | ForEach-Object BaseName)
 $script:Report = New-Object System.Collections.Generic.List[string]
 $script:Blocked = $false
 
@@ -31,12 +31,12 @@ function Get-PortOwner([int]$Port) {
         Select-Object -First 1
     if (-not $listener) { return "free" }
     $owner = $listener.OwningProcess
-    # The base interpreter holds the port, so it may be the venv's python.exe
-    # above it that names this install.
-    if (Test-ProcessUnder $owner $Root) { return "ours (Valorant Overseer, PID $owner)" }
+    if ($owner -eq $bridge.pid) { return "ours (Valorant Overseer, PID $owner)" }
     $process = Find-ProcessById $owner
     if (-not $process) { return "unknown process (PID $owner)" }
-    return "foreign: $(Split-Path -Leaf "$($process.ExecutablePath)") (PID $owner)"
+    # An older backend is in no bridge.json, but the path of its Python says it's ours.
+    if ("$($process.CommandLine)".IndexOf("$VenvDir\", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return "ours (Valorant Overseer, PID $owner)" }
+    return "foreign: $($process.Name) (PID $owner)"
 }
 
 Write-Host ""
@@ -51,11 +51,7 @@ try {
     if ($mf.version -ne $version) { Flag "runtime.json says $($mf.version) but VERSION says $version" }
 }
 catch { Flag "runtime.json: $($_.Exception.Message)" }
-$releaseFile = Join-Path $Root "release-manifest.json"
-if (-not (Test-Path $releaseFile)) { Say "release commit: none (a source tree, or a release older than the manifest)" }
-else {
-    try { Say "release commit: $((Read-Json $releaseFile).commit)" } catch { }
-}
+if (Test-Path -LiteralPath (Join-Path $Root ".git")) { Say "source: a copy of the source" }
 
 Heading "Windows"
 $os = [Environment]::OSVersion.Version
@@ -90,9 +86,9 @@ if ($odd.Count -gt 0) { $why = " ($($odd -join ', '))" }
 Say "path category: $kind$why"
 if ($kind -like "INSIDE*") { Flag "running from inside a ZIP" }
 if (Test-Writable $Root) { Pass "install folder writable" } else { Flag "install folder isn't writable" }
-if (Test-Writable $env:TEMP) { Pass "TEMP writable" } else { Flag "TEMP isn't writable" }
+if (Test-Writable ([System.IO.Path]::GetTempPath())) { Pass "TEMP writable" } else { Flag "TEMP isn't writable" }
 try {
-    $free = (Get-Item $Root).PSDrive.Free
+    $free = (Get-Item -LiteralPath $RealRoot).PSDrive.Free
     Say ("free disk space: {0:N1} GB" -f ($free / 1GB))
     if ($free -lt 2GB) { Flag "less than 2 GB free" }
 }
@@ -123,27 +119,20 @@ if (Test-Path $EnvFile) {
     $set = Select-String -Path $EnvFile -Pattern '^\s*WS_PORT\s*=\s*(\d+)' -Encoding UTF8 | Select-Object -First 1
     if ($set) { $wsPort = [int]$set.Matches[0].Groups[1].Value }
 }
-$stateFile = Join-Path $OverseerDir "runtime-state.json"
-if (Test-Path $stateFile) {
-    $state = $null
-    try { $state = Read-Json $stateFile } catch { }
-    $launcher = Find-ProcessById $state.pid
-    $here = $Root.ToLowerInvariant() + '\'
-    if (-not $launcher) { Say "runtime-state.json is stale (launcher is not running)" }
-    elseif ("$($launcher.ExecutablePath) $($launcher.CommandLine)".ToLowerInvariant().Contains($here)) {
-        $wsPort = [int]$state.wsPort
-        Say "the running launcher picked websocket port $wsPort"
-    }
-    else { Say "runtime-state.json is stale (PID now belongs to another program)" }
-}
-Say "websocket port $wsPort`: $(Get-PortOwner $wsPort)"
-
-Heading "Running App"
 $bridge = $null
 $bridgeFile = Join-Path $OverseerDir "bridge.json"
 if (Test-Path $bridgeFile) {
     try { $bridge = Read-Json $bridgeFile } catch { }
 }
+$app = Get-RunningApp
+if ($app) {
+    $wsPort = [int]$app.wsPort
+    Say "the running launcher picked websocket port $wsPort"
+}
+elseif (Test-Path (Join-Path $OverseerDir "runtime-state.json")) { Say "runtime-state.json is stale (launcher is not running)" }
+Say "websocket port $wsPort`: $(Get-PortOwner $wsPort)"
+
+Heading "Running App"
 if (-not ($bridge -and (Find-ProcessById $bridge.pid))) { Say "backend: not running (start it with start.bat)" }
 elseif ((Get-PortOwner ([int]$bridge.wsPort)) -like "ours*") {
     Pass "backend bridge healthy (protocol $($bridge.protocol), ws $($bridge.wsPort), PID $($bridge.pid))"
@@ -171,7 +160,7 @@ $recent = @(foreach ($log in $Logs) {
         $file = Join-Path $OverseerDir "$log.log"
         if (-not (Test-Path $file)) { continue }
         Get-Content $file -Encoding UTF8 -ErrorAction SilentlyContinue |
-            Where-Object { $_ -match '\bERROR\b|\bVG-[A-Z]+-\d+\b|Traceback' } |
+            Where-Object { $_ -match '\bERROR\b|\bVG-[A-Z]+-\d+\b|Traceback|panicked at' } |
             Select-Object -Last 5 |
             ForEach-Object { "[$log] $(Protect-OverseerText $_)" }
     })
@@ -183,14 +172,15 @@ if ($Bundle) {
     $dest = $BundlePath
     if (-not $dest) {
         $stamp = [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss")
-        $dest = Join-Path ([Environment]::GetFolderPath("Desktop")) "overseer-support-$stamp.zip"
+        $desktop = @([Environment]::GetFolderPath("Desktop"), $env:USERPROFILE | Where-Object { $_ })[0]
+        $dest = Join-Path $desktop "overseer-support-$stamp.zip"
     }
     $work = Join-Path $env:TEMP ("vs-bundle-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
         $clean = $script:Report | ForEach-Object { Protect-OverseerText $_ }
         Write-Text (Join-Path $work "diagnose-report.txt") ($clean -join "`r`n")
-        foreach ($name in "VERSION", "runtime.json", "release-manifest.json") {
+        foreach ($name in "VERSION", "runtime.json") {
             $path = Join-Path $Root $name
             if (Test-Path $path) { Copy-Item $path (Join-Path $work $name) }
         }

@@ -1,12 +1,15 @@
 use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::{Atlas, Plan, Tools};
-use overseer_ui::{Face, caps_text, colour, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, motion, size, space};
 
+use super::draft::{Draft, Measure, Place};
 use super::player::{self, Player, Prefs};
+use super::request::{Job, Request};
 use super::side::{notice, title, words};
-use super::{
-    Draft, GUNS, Job, Measure, Mode, Place, Request, SPIKE, View, areas, pick, pictures, plan,
-};
+use super::sketch::on_step;
+use super::{GUNS, Mode, SPIKE, View, areas, pick, pictures, plan};
 use crate::controls::{self, Tone};
 
 /// The page above the footer. Returns a request when the clip's source
@@ -19,6 +22,7 @@ pub(super) fn body(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
         default_agent,
         new_default,
         main,
+        viewing,
         ..
     } = view
     else {
@@ -74,20 +78,20 @@ pub(super) fn body(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
     } else if controls::button(ui, "Add Notes", Tone::Plain, true).clicked() {
         draft.notes_open = true;
     }
-    extras(ui, draft);
+    if let Some(at) = extras(ui, draft) {
+        *viewing = Some((draft.lineup.images.clone(), at));
+    }
     ui.add_space(space::XL);
     asked
 }
 
 pub(super) fn footer(ui: &mut Ui, view: &mut View) -> Option<Request> {
     let busy = view.pending.map(|(_, job)| job);
-    let Mode::Edit(draft) = &view.mode else {
+    let Mode::Edit(draft) = &mut view.mode else {
         return None;
     };
     let missing = draft.missing();
-    let now = ui.input(|i| i.time);
-    let armed = draft.discard.is_some_and(|at| now - at < super::ARMED);
-    let ask = draft.started() && !armed;
+    let armed = controls::is_armed(ui.ctx(), &mut draft.discard);
     let (mut saved, mut cancelled) = (false, false);
     ui.horizontal(|ui| {
         saved = controls::button(
@@ -104,9 +108,16 @@ pub(super) fn footer(ui: &mut Ui, view: &mut View) -> Option<Request> {
         };
         cancelled = controls::button(ui, cancel, Tone::Plain, busy.is_none()).clicked();
     });
+    // What a save of another lineup came to can come while this one's own
+    // trouble is up.
+    let refused = draft.refused.as_ref().map(|why| (why, true));
+    let said = view.said.as_ref().map(|(text, failed)| (text, *failed));
+    let said = said.filter(|(text, _)| draft.refused.as_ref() != Some(*text));
+    let trouble = [refused, said];
     match (busy, missing) {
         (Some(Job::Save), _) => words(ui, "Saving.", colour::TEXT_DIM),
         (_, Some(why)) => notice(ui, why, colour::WARN),
+        _ if trouble.iter().flatten().any(|(_, failed)| *failed) => {}
         _ if draft.lineup.title.trim().is_empty() => notice(
             ui,
             &format!("Ready to save as {}.", draft.named()),
@@ -114,12 +125,14 @@ pub(super) fn footer(ui: &mut Ui, view: &mut View) -> Option<Request> {
         ),
         _ => notice(ui, "Ready to save.", colour::ALLY),
     }
-    if cancelled && ask {
-        if let Mode::Edit(draft) = &mut view.mode {
-            draft.discard = Some(now);
-        }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(super::ARMED));
+    for (text, failed) in trouble.into_iter().flatten() {
+        notice(ui, text, if failed { colour::BAD } else { colour::ALLY });
+    }
+    if cancelled
+        && let Mode::Edit(draft) = &mut view.mode
+        && draft.started()
+        && !controls::pressed_twice(ui.ctx(), &mut draft.discard)
+    {
     } else if cancelled {
         view.mode = Mode::Browse;
         view.said = None;
@@ -169,7 +182,7 @@ fn section(ui: &mut Ui, name: &str, done: bool, optional: bool) {
 
 fn tick(painter: &egui::Painter, centre: egui::Pos2) -> Rect {
     let mark = Rect::from_center_size(centre, vec2(12.0, 16.0));
-    overseer_ui::pip(painter, mark, true);
+    overseer_ui::widgets::pip(painter, mark, true);
     mark
 }
 
@@ -205,9 +218,11 @@ fn placing(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft, main: Option<&str>) {
             };
             let at = pos2(rect.left() + 26.0, rect.center().y);
             match place {
-                Place::Stand => plan::stand_mark(painter, at, 13.0, &draft.lineup, (ink, main)),
+                Place::Stand => {
+                    plan::pins::stand_mark(painter, at, 13.0, &draft.lineup, (ink, main));
+                }
                 Place::Land | Place::More | Place::Point(_) => {
-                    plan::land_mark(painter, at, 12.0, atlas, &draft.lineup, ink);
+                    plan::pins::land_mark(painter, at, 12.0, atlas, &draft.lineup, ink);
                 }
             }
             let placed = draft.lineup.points.len() + usize::from(draft.lineup.land.is_some());
@@ -314,7 +329,8 @@ const ZOOM: f32 = 0.25;
 
 /// The long description and the pictures, both optional. A picture comes in
 /// from Windows' Open dialog or by dropping it onto the window.
-fn extras(ui: &mut Ui, draft: &mut Draft) {
+/// Returns which picture was clicked.
+fn extras(ui: &mut Ui, draft: &mut Draft) -> Option<usize> {
     let filled = !draft.description.trim().is_empty() || !draft.lineup.images.is_empty();
     section(ui, "Description and Pictures", filled, true);
     let _description = controls::notes(
@@ -322,14 +338,14 @@ fn extras(ui: &mut Ui, draft: &mut Draft) {
         &mut draft.description,
         "Anything else worth knowing about it, as long as it needs",
     );
-    let (_, removed) = pictures::thumbnails(ui, &draft.lineup.images, true);
+    let (opened, removed) = pictures::thumbnails(ui, &draft.lineup.images, true);
     if let Some(at) = removed {
         draft.lineup.images.remove(at);
     }
     let room = draft.lineup.images.len() < pictures::MOST;
     if controls::button(ui, "Choose Pictures", Tone::Plain, room).clicked() {
         let ctx = ui.ctx().clone();
-        overseer_native::pick_pictures(move || ctx.request_repaint());
+        overseer_native::pick_pictures(draft.form, move || ctx.request_repaint());
     }
     words(
         ui,
@@ -339,6 +355,13 @@ fn extras(ui: &mut Ui, draft: &mut Draft) {
         ),
         colour::TEXT_FAINT,
     );
+    opened
+}
+
+/// What is inside the quotes that Explorer's Copy as Path puts around a path.
+fn unquoted(source: &str) -> Option<String> {
+    let inside = source.trim().strip_prefix('"')?.strip_suffix('"')?;
+    Some(inside.to_owned())
 }
 
 fn clip(
@@ -372,6 +395,9 @@ fn clip(
             wide,
         );
         if typed.changed() {
+            if let Some(path) = unquoted(&draft.source) {
+                draft.source = path;
+            }
             draft.measure = Measure::default();
             *slot = None;
         }
@@ -402,13 +428,7 @@ fn clip(
     }
     ui.horizontal(|ui| {
         caption(ui, "Volume");
-        let slid = ui.add(
-            egui::Slider::new(&mut draft.volume, 0.0..=200.0)
-                .suffix("%")
-                .step_by(5.0),
-        );
-        let volume = f64::from(draft.volume);
-        slid.widget_info(|| egui::WidgetInfo::slider(true, volume, "Volume"));
+        loudness(ui, &mut draft.volume);
     });
     let link = draft.source.trim().starts_with("http");
     missing(ui, tools, link);
@@ -424,6 +444,19 @@ fn clip(
         return Some(Request::Measure);
     }
     watch_now(draft, tools, link).then_some(Request::Watch)
+}
+
+pub(super) fn loudness(ui: &mut Ui, volume: &mut f32) {
+    let mut shown = on_step(*volume, (0.0, 200.0, 5.0));
+    let slid = ui.add(
+        egui::Slider::new(&mut shown, 0.0..=200.0)
+            .suffix("%")
+            .step_by(5.0),
+    );
+    slid.widget_info(|| egui::WidgetInfo::slider(true, f64::from(shown), "Volume"));
+    if slid.changed() {
+        *volume = shown;
+    }
 }
 
 fn watch(ui: &mut Ui, draft: &Draft, slot: &mut Option<Player>, prefs: Prefs) {
@@ -496,11 +529,11 @@ fn widened(start: f64, end: f64, total: f64) -> (f64, f64) {
 
 fn kept(draft: &Draft) -> Option<(f64, f64)> {
     let total = draft.measure.length?;
-    let start = super::seconds(&draft.from)
+    let start = super::clip::seconds(&draft.from)
         .unwrap_or(0.0)
         .min(total)
         .max(0.0);
-    let end = super::seconds(&draft.to)
+    let end = super::clip::seconds(&draft.to)
         .unwrap_or(total)
         .min(total)
         .max(start);
@@ -555,10 +588,10 @@ fn trim(ui: &mut Ui, draft: &mut Draft, playhead: Option<f64>) -> Option<f64> {
         pos2(rect.left() + GRIP, rect.top() + 16.0),
         pos2(rect.right() - GRIP, rect.top() + 32.0),
     );
-    let span = draft
+    let (span, mut off) = draft
         .measure
         .held
-        .unwrap_or_else(|| around(ui, start, end, total));
+        .unwrap_or_else(|| (around(ui, start, end, total), 0.0));
     let x_of = |t: f64| scale(track, span, t);
     let t_of = |x: f32| {
         let share = f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0));
@@ -595,19 +628,22 @@ fn trim(ui: &mut Ui, draft: &mut Draft, playhead: Option<f64>) -> Option<f64> {
         if response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            let to = t_of(pointer.x);
+            if response.drag_started() {
+                off = at - pointer.x;
+            }
+            let to = t_of(pointer.x + off);
             if left {
                 start = to.min(end - SHORTEST).max(0.0);
-                draft.from = super::clock(start);
+                draft.from = super::clip::clock(start);
                 dragged = Some(start);
             } else {
                 end = to.max(start + SHORTEST).min(total);
-                draft.to = super::clock(end);
+                draft.to = super::clip::clock(end);
                 dragged = Some(end);
             }
         }
     }
-    draft.measure.held = held.then_some(span);
+    draft.measure.held = held.then_some((span, off));
     if ui.is_rect_visible(rect) {
         bar(ui.painter(), (rect, track), total, span, (start, end));
         if let Some(at) = playhead.filter(|t| (span.0..=span.1).contains(t)) {
@@ -626,7 +662,7 @@ fn around(ui: &Ui, start: f64, end: f64, total: f64) -> (f64, f64) {
         f64::from(ui.ctx().animate_value_with_time(
             ui.id().with(name),
             to as f32,
-            overseer_ui::motion::lasting(ui.ctx(), ZOOM),
+            motion::lasting(ui.ctx(), ZOOM),
         ))
     };
     let lo = ease("trim-lo", lo);
@@ -669,13 +705,14 @@ fn bar(
             Rect::from_center_size(pos2(at, track.center().y), vec2(4.0, track.height() + 10.0));
         painter.rect_filled(handle, 0, colour::TEXT_STRONG);
     }
-    let length = end - start;
+    // Rounded like the backend's, since 128.3 less 38.3 comes to a hair over 90.
+    let length = ((end - start) * 1000.0).round() / 1000.0;
     let (said, tint) = if length > LONGEST {
         (
             format!(
                 "Keeps {}, over the {} limit",
-                super::clock(length),
-                super::clock(LONGEST)
+                super::clip::clock(length),
+                super::clip::clock(LONGEST)
             ),
             colour::WARN,
         )
@@ -688,14 +725,14 @@ fn bar(
         (
             track.left(),
             Align2::LEFT_CENTER,
-            super::clock(span.0),
+            super::clip::clock(span.0),
             colour::TEXT_FAINT,
         ),
         (track.center().x, Align2::CENTER_CENTER, said, tint),
         (
             track.right(),
             Align2::RIGHT_CENTER,
-            super::clock(span.1),
+            super::clip::clock(span.1),
             colour::TEXT_FAINT,
         ),
     ] {
@@ -705,7 +742,7 @@ fn bar(
 
 fn caption(ui: &mut Ui, text: &str) {
     let font = crate::board::paint::label();
-    let wide = overseer_ui::caps_width(ui.painter(), text, font.clone());
+    let wide = overseer_ui::text::caps_width(ui.painter(), text, font.clone());
     let (rect, _response) = ui.allocate_exact_size(vec2(wide, 24.0), Sense::hover());
     let _drawn = caps_text(
         ui.painter(),
@@ -715,4 +752,57 @@ fn caption(ui: &mut Ui, text: &str) {
         font,
         colour::TEXT_FAINT,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable as _;
+
+    #[test]
+    fn a_trim_handle_keeps_its_distance_from_the_pointer() {
+        let mut draft = super::Draft::new("Ascent", None);
+        draft.measure.length = Some(60.0);
+        "0:20".clone_into(&mut draft.from);
+        "0:40".clone_into(&mut draft.to);
+        let mut shot = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (ready, draft): &mut (bool, super::Draft)| {
+                if *ready {
+                    super::trim(ui, draft, None);
+                }
+            },
+            (false, draft),
+        );
+        overseer_ui::fonts::install_fonts(&shot.ctx);
+        shot.state_mut().0 = true;
+        shot.run();
+        for (name, beside) in [
+            ("Clip start, in seconds", 2.0),
+            ("Clip end, in seconds", -2.0),
+        ] {
+            let grip = shot.get_by_label(name).rect();
+            let edge = if beside > 0.0 {
+                grip.left()
+            } else {
+                grip.right()
+            };
+            let at = egui::pos2(edge + beside, grip.center().y);
+            shot.hover_at(at);
+            shot.run();
+            shot.drag_at(at);
+            shot.run();
+            shot.drop_at(at);
+            shot.run();
+        }
+        let (_, draft) = shot.state();
+        assert_eq!((draft.from.as_str(), draft.to.as_str()), ("0:20", "0:40"));
+
+        let at = shot.get_by_label("Clip start, in seconds").rect().center();
+        shot.drag_at(at);
+        shot.run();
+        shot.hover_at(at + egui::vec2(-60.0, 0.0));
+        shot.run();
+        shot.drop_at(at + egui::vec2(-60.0, 0.0));
+        shot.run();
+        assert_ne!(shot.state().1.from, "0:20", "the handle no longer moves");
+    }
 }

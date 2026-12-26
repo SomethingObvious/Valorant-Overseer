@@ -88,11 +88,14 @@ games of the players in it. It does not read the game's memory, and it never
 clicks, types or locks in an agent.
 
 There is no account, no server of its own and no tracking. Agent and map art
-comes from valorant-api.com, and nothing about you is sent there. Once a day
-it asks GitHub which version is newest, and Look for Updates in Settings turns
-that off. It never downloads or installs anything by itself. Your notes,
-lineups and history stay in the install folder, and Your Data in Settings
-opens it.
+comes from valorant-api.com, and nothing about you is sent there. Appear
+Offline also gets a certificate from mln.cx and goes through Riot's config and
+chat servers, and a clip from a link downloads from that site. Discord Status
+is off until you turn it on, and then your Discord profile shows your mode,
+map, score and agent. Once a day Overseer asks GitHub which version is newest,
+and Look for Updates in Settings turns that off. It never downloads or
+installs anything by itself. Your notes, lineups and history stay in the
+install folder, and Your Data in Settings opens it.
 
 The window draws nothing while you leave it alone, and asks Windows for the
 integrated GPU so VALORANT keeps the faster one.
@@ -111,9 +114,13 @@ game up to 50 MB, and Clear Who You've Met in Settings empties it.
 
 Overseer runs on Windows 10 and 11. Download `Valorant-Overseer-Setup.exe`,
 open it and pick your region. It installs into
-`AppData\Local\Programs\Valorant Overseer` with its own copy of Python and
-does not need admin rights. If Windows says it protected your PC, click More
-info, then Run anyway.
+`AppData\Local\Programs\Valorant Overseer` and does not need admin rights. If
+Windows says it protected your PC, click More info, then Run anyway.
+
+Overseer runs on Python 3.13. Setup installs it from python.org for your
+Windows account if the version it needs is not there, which updates an older
+3.13 on that account. Overseer stops working if you remove that Python, and
+uninstalling Overseer leaves it in place.
 
 Then open VALORANT and join a lobby. It uninstalls from Settings > Apps.
 

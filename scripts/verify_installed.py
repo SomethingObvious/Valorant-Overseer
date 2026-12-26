@@ -64,9 +64,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(__file__).resolve().parents[1] / "backend" / "requirements.txt",
     )
+    parser.add_argument("--without", action="append", default=[], metavar="PACKAGE")
     args = parser.parse_args(argv)
     try:
         pins = read_lock(args.requirements)
+        for name in args.without:
+            pins.pop(_key(name), None)
         wrong = compare(pins, installed_versions())
     except (OSError, ValueError) as e:
         print(f"Couldn't check the installed packages: {e}", file=sys.stderr)

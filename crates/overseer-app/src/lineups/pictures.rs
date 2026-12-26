@@ -1,9 +1,12 @@
+use std::path::{Path, PathBuf};
+
 use egui::{
     Align2, Color32, CursorIcon, Id, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
-use overseer_ui::{Face, art, colour, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::{art, colour, size, space};
 
-use super::player::cross;
+use super::player::icons::cross;
 
 const ACROSS: usize = 3;
 
@@ -13,10 +16,63 @@ const KINDS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
 pub(super) const MOST: usize = 8;
 
-pub(super) fn is_picture(path: &std::path::Path) -> bool {
+const VIDEOS: [&str; 6] = ["mp4", "mov", "mkv", "webm", "avi", "m4v"];
+
+fn is_one(path: &Path, kinds: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| KINDS.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| kinds.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Adds what was dropped or chosen to a lineup's pictures, and returns what to
+/// say about anything left out.
+pub(super) fn add(images: &mut Vec<String>, files: Vec<Result<PathBuf, String>>) -> Option<String> {
+    let (mut said, mut videos, mut others, mut over) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for file in files {
+        let path = match file {
+            Ok(path) => path,
+            Err(why) => {
+                said.push(format!("Windows couldn't hand over the pictures. {why}"));
+                continue;
+            }
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if is_one(&path, &VIDEOS) {
+            videos.push(name.into_owned());
+        } else if !is_one(&path, &KINDS) {
+            others.push(name.into_owned());
+        } else if images.len() >= MOST {
+            over.push(name.into_owned());
+        } else {
+            images.push(path.to_string_lossy().into_owned());
+        }
+    }
+    let full = format!("since a lineup holds up to {MOST} pictures.");
+    for (names, one, many) in [
+        (
+            videos,
+            "since it's a video. Put its path under Add a Clip.",
+            "since they're videos. Put one's path under Add a Clip.",
+        ),
+        (
+            others,
+            "since it isn't a picture Overseer can use. Save it as a PNG or JPEG first.",
+            "since they aren't pictures Overseer can use. Save them as PNG or JPEG first.",
+        ),
+        (over, &full, &full),
+    ] {
+        match names.as_slice() {
+            [] => {}
+            [name] => said.push(format!("{name} wasn't added, {one}")),
+            [a, b] => said.push(format!("{a} and {b} weren't added, {many}")),
+            [most @ .., last] => said.push(format!(
+                "{}, and {last} weren't added, {many}",
+                most.join(", ")
+            )),
+        }
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 pub(super) fn thumbnails(
@@ -108,6 +164,20 @@ pub(super) fn column(ui: &mut Ui, pictures: &[String]) -> Option<usize> {
     opened
 }
 
+/// Why a picture isn't drawn. Only a PNG can be, and saving makes one of any
+/// other kind.
+pub(super) fn absent(path: &str) -> &'static str {
+    let file = Path::new(path);
+    let png = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    match (file.is_file(), png) {
+        (true, false) => "Shows Once Saved",
+        (true, true) => "Can't Be Read",
+        (false, _) => "Missing",
+    }
+}
+
 fn tile_picture(ui: &Ui, rect: Rect, path: &str, hot: bool) {
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, colour::BG_INSET);
@@ -124,7 +194,7 @@ fn tile_picture(ui: &Ui, rect: Rect, path: &str, hot: bool) {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Missing",
+                absent(path),
                 Face::Body.at(size::MICRO),
                 colour::TEXT_FAINT,
             );
@@ -197,6 +267,14 @@ pub(super) fn viewer(ctx: &egui::Context, pictures: &[String], at: usize) -> Opt
             if let Some(texture) = &texture {
                 let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 painter.image(texture.id(), rect, whole, Color32::WHITE);
+            } else if let Some(path) = pictures.get(at) {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    absent(path),
+                    Face::Body.at(size::BODY),
+                    colour::TEXT_DIM,
+                );
             }
             let spot =
                 Rect::from_center_size(rect.right_top() + vec2(-26.0, 26.0), vec2(34.0, 34.0));
@@ -278,4 +356,31 @@ fn chevron(painter: &egui::Painter, rect: Rect, left: bool, hot: bool) {
         [c + vec2(4.0 * point, 0.0), c + vec2(-4.0 * point, 8.0)],
         stroke,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST, add};
+
+    #[test]
+    fn every_file_left_out_is_named() {
+        let files = |names: &[&str]| names.iter().map(|n| Ok((*n).into())).collect();
+        let mut images = Vec::new();
+        assert_eq!(add(&mut images, files(&["a.png", "b.JPG"])), None);
+        assert_eq!(images, ["a.png", "b.JPG"]);
+        let said = add(&mut images, files(&["1.heic", "2.heic", "3.heic", "c.mp4"])).unwrap();
+        assert!(
+            said.contains("1.heic, 2.heic, and 3.heic weren't added"),
+            "{said}"
+        );
+        assert!(
+            said.contains("c.mp4 wasn't added, since it's a video"),
+            "{said}"
+        );
+        images.resize(MOST, String::new());
+        assert!(add(&mut images, files(&["d.png"])).is_some());
+        assert_eq!(images.len(), MOST);
+        let refused = add(&mut images, vec![Err("No path.".to_owned())]).unwrap();
+        assert!(refused.ends_with("No path."), "{refused}");
+    }
 }

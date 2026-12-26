@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,6 +11,8 @@ pub(crate) enum Quality {
     #[default]
     Auto,
     Efficient,
+    /// Settings calls it Full, so that is what somebody writes by hand.
+    #[serde(alias = "full")]
     Rich,
 }
 
@@ -474,7 +475,7 @@ impl Settings {
     }
 }
 
-fn path(root: &Path) -> PathBuf {
+pub(crate) fn path(root: &Path) -> PathBuf {
     root.join(".overseer").join("app.json")
 }
 
@@ -482,65 +483,279 @@ pub(crate) fn load(root: &Path) -> Settings {
     read_or_set_aside(&path(root))
 }
 
-static UNREAD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// The files that may not be saved over, each with what was used in its place
+/// at launch, so only what changed since counts as unsaved.
+static UNREAD: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn unread() -> std::sync::MutexGuard<'static, Vec<(PathBuf, String)>> {
+    UNREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reads the settings if they couldn't be read before, and keeps what was
+/// changed since launch.
+pub(crate) fn load_again(root: &Path, now: &Settings) -> Option<Settings> {
+    let (used, read) = read_again::<Settings>(&path(root))?;
+    let [Ok(used), Ok(read), Ok(now)] = [&used, &read, now].map(serde_json::to_value) else {
+        return Some(read);
+    };
+    serde_json::from_value(changed_over(&used, read, now)).ok()
+}
+
+/// `read` with every entry of `now` that isn't as it was in `used`. Of a list
+/// of names, only the ones that were added or taken away.
+fn changed_over(
+    used: &serde_json::Value,
+    mut read: serde_json::Value,
+    now: serde_json::Value,
+) -> serde_json::Value {
+    if let (Some(fields), serde_json::Value::Object(now)) = (read.as_object_mut(), now) {
+        for (key, value) in now {
+            let used = used.get(&key).unwrap_or(&serde_json::Value::Null);
+            if *used == value {
+                continue;
+            }
+            let merged = match (fields.remove(&key), used, value) {
+                (Some(read), _, value) if key == "tags" => changed_over(used, read, value),
+                (
+                    Some(serde_json::Value::Array(mut read)),
+                    serde_json::Value::Array(used),
+                    serde_json::Value::Array(now),
+                ) if key != "order" => {
+                    read.retain(|name| now.contains(name) || !used.contains(name));
+                    let new = |name: &serde_json::Value| !used.contains(name);
+                    let added: Vec<_> = now
+                        .into_iter()
+                        .filter(|name| new(name) && !read.contains(name))
+                        .collect();
+                    read.extend(added);
+                    read.into()
+                }
+                (_, _, value) => value,
+            };
+            fields.insert(key, merged);
+        }
+    }
+    read
+}
+
+/// Whether the settings in use may not be the ones in the file.
+pub(crate) fn unsure(root: &Path) -> bool {
+    !may_write(&path(root))
+}
 
 pub(crate) fn may_write(file: &Path) -> bool {
-    !UNREAD
+    !unread().iter().any(|(other, _)| other == file)
+}
+
+fn keep_off<T: Serialize>(file: &Path, used: &T) {
+    let used = serde_json::to_string_pretty(used).unwrap_or_default();
+    unread().push((file.to_path_buf(), used));
+}
+
+/// What went wrong with each file read at launch, for the footer to say.
+static TROUBLE: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn trouble() -> Vec<(String, String)> {
+    TROUBLE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|unread| unread == file)
+        .map(|(file, about)| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), about.clone())
+        })
+        .collect()
 }
 
-pub(crate) fn read_or_set_aside<T: DeserializeOwned + Default>(file: &Path) -> T {
-    match std::fs::read(file) {
-        Ok(raw) => {
-            if let Ok(value) = serde_json::from_slice(&raw) {
-                return value;
-            }
+fn cleared(file: &Path) {
+    TROUBLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(told, _)| told != file);
+}
+
+fn tell(file: &Path, about: String) {
+    let mut told = TROUBLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, said)) = told.iter_mut().find(|(other, _)| other == file) {
+        if *said != about {
+            println!("{}: {about}", file.display());
+            *said = about;
         }
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return T::default(),
-        Err(why) => {
-            println!(
-                "{} couldn't be read, so it won't be saved over: {why}",
-                file.display()
-            );
-            UNREAD
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(file.to_path_buf());
-            return T::default();
+    } else {
+        println!("{}: {about}", file.display());
+        told.push((file.to_path_buf(), about));
+    }
+}
+
+/// Whether a file is still being kept off, for [`read_again`].
+pub(crate) fn kept_off() -> bool {
+    !unread().is_empty()
+}
+
+/// Reads a file that couldn't be read before, once it can be, and lets it be
+/// saved to again. Gives what was used in its place too.
+///
+/// A virus scanner or a sync tool often has a file open for a moment as
+/// Overseer starts.
+pub(crate) fn read_again<T>(file: &Path) -> Option<(T, T)>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    let used = {
+        let mut unread = unread();
+        let at = unread.iter().position(|(other, _)| other == file)?;
+        unread.swap_remove(at).1
+    };
+    let read = read_in(file);
+    if let Some((_, now)) = unread().iter_mut().find(|(other, _)| other == file) {
+        // Read now, but still not to be written to.
+        if read.is_none() || *now == used {
+            *now = used;
+            return None;
         }
     }
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+    let used = serde_json::from_str(&used).unwrap_or_default();
+    Some((used, read.unwrap_or_default()))
+}
+
+/// Whether `value` reads, once every entry and item in it that doesn't read
+/// by itself is taken out.
+fn mend(value: &mut serde_json::Value, reads: &dyn Fn(&serde_json::Value) -> bool) -> bool {
+    if reads(value) {
+        return true;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            items.retain(|item| reads(&vec![item.clone()].into()));
+        }
+        serde_json::Value::Object(fields) => fields.retain(|key, value| {
+            mend(value, &|value| {
+                let alone = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+                reads(&alone.into())
+            })
+        }),
+        _ => return false,
+    }
+    reads(value)
+}
+
+/// What can be read of a JSON object, so one bad value costs that value and
+/// not the file. Nothing when it isn't one.
+fn salvaged<T: DeserializeOwned>(raw: &[u8]) -> Option<T> {
+    let mut whole: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let reads = |value: &serde_json::Value| T::deserialize(value).is_ok();
+    if !whole.is_object() || !mend(&mut whole, &reads) {
+        return None;
+    }
+    serde_json::from_value(whole).ok()
+}
+
+pub(crate) fn read_or_set_aside<T>(file: &Path) -> T
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    read_in(file).unwrap_or_default()
+}
+
+/// Nothing when the file is there and can't be read.
+fn read_in<T>(file: &Path) -> Option<T>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    let raw = match std::fs::read(file) {
+        Ok(raw) => raw,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            cleared(file);
+            return Some(T::default());
+        }
+        Err(why) => {
+            keep_off(file, &T::default());
+            tell(
+                file,
+                format!(
+                    "Another program has it open or Windows won't let Overseer read it. Overseer keeps trying, and saves nothing over it until then. {why}"
+                ),
+            );
+            return None;
+        }
+    };
+    // Notepad and PowerShell can put a byte order mark in front.
+    let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let why = match serde_json::from_slice(raw) {
+        Ok(value) => {
+            cleared(file);
+            return Some(value);
+        }
+        Err(why) => why,
+    };
+    let read = salvaged::<T>(raw);
+    let used = if read.is_some() {
+        "Something in it couldn't be read, so Overseer used what it could."
+    } else {
+        "None of it could be read, so Overseer started over without it."
+    };
+    let good = read.unwrap_or_default();
+    let seconds = crate::update::since_epoch().as_secs();
     let mut aside = file.as_os_str().to_owned();
     aside.push(format!(".unreadable-{seconds}"));
     let aside = PathBuf::from(aside);
-    match std::fs::rename(file, &aside) {
-        Ok(()) => println!("unreadable, kept as {}", aside.display()),
-        Err(why) => println!(
-            "{} is unreadable and the next save replaces it, since moving it failed: {why}",
-            file.display()
-        ),
+    // Copied and then replaced in one go, so the good values are on disk
+    // wherever this stops. Only in memory they would go with the window.
+    match std::fs::copy(file, &aside) {
+        Ok(_) if write(file, &good) => {
+            tell(
+                file,
+                format!(
+                    "{used} The whole file is kept beside it as {}. {why}",
+                    aside.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            );
+        }
+        _ => {
+            drop(std::fs::remove_file(&aside));
+            keep_off(file, &good);
+            tell(
+                file,
+                format!(
+                    "{used} It couldn't be replaced, so nothing you change here is saved over it until it can be. Close the program that has it open, and check that the drive isn't full. {why}"
+                ),
+            );
+        }
     }
-    T::default()
+    Some(good)
 }
 
-pub(crate) fn save(root: &Path, settings: &Settings) {
-    let file = path(root);
-    if !may_write(&file) {
-        return;
+pub(crate) fn save(root: &Path, settings: &Settings) -> bool {
+    write(&path(root), settings)
+}
+
+/// Saves `value` to `file` as JSON, and says whether the file has all of it.
+/// One that is kept off is left alone, and counts as saved while nothing has
+/// changed since it was read, as do the defaults with no file at all.
+pub(crate) fn write<T: Default + Serialize>(file: &Path, value: &T) -> bool {
+    let Ok(text) = serde_json::to_string_pretty(value) else {
+        return false;
+    };
+    if let Some((_, used)) = unread().iter().find(|(other, _)| other == file) {
+        return *used == text;
     }
-    if let Some(dir) = file.parent()
-        && std::fs::create_dir_all(dir).is_err()
-    {
-        return;
+    let there = match std::fs::read_to_string(file) {
+        Ok(old) => old == text,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::to_string_pretty(&T::default()).is_ok_and(|unset| unset == text)
+        }
+        Err(_) => false,
+    };
+    if there {
+        return true;
     }
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _written = write_whole(&file, &text);
-    }
+    file.parent()
+        .is_none_or(|dir| std::fs::create_dir_all(dir).is_ok())
+        && write_whole(file, &text)
 }
 
 /// Writes `text` to `file` through a file beside it, so a full disk or a
@@ -555,12 +770,12 @@ pub(crate) fn write_whole(file: &Path, text: &str) -> bool {
         std::io::Write::write_all(&mut out, text.as_bytes())?;
         out.sync_all()
     });
-    written.is_ok() && std::fs::rename(&fresh, file).is_ok()
+    written.and_then(|()| std::fs::rename(&fresh, file)).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Quality, Settings, load, save, write_whole};
+    use super::{Quality, Settings, kept_off, load, load_again, save, write_whole};
 
     #[test]
     fn a_failed_write_keeps_the_old_file() {
@@ -577,7 +792,8 @@ mod tests {
 
     #[test]
     fn a_broken_file_reads_as_the_defaults() {
-        let root = std::env::temp_dir().join("overseer-settings-test");
+        let root =
+            std::env::temp_dir().join(format!("overseer-settings-test-{}", std::process::id()));
         let dir = root.join(".overseer");
         drop(std::fs::remove_dir_all(&root));
         std::fs::create_dir_all(&dir).unwrap();
@@ -593,17 +809,197 @@ mod tests {
             .map(|file| std::fs::read_to_string(file).unwrap())
             .collect();
         assert_eq!(kept, vec!["{ this is not json"]);
-        assert!(!dir.join("app.json").exists());
+        assert!(
+            super::trouble()
+                .iter()
+                .any(|(_, about)| about.starts_with("None of it could be read"))
+        );
 
-        save(
+        assert!(save(
             &root,
             &Settings {
                 quality: Quality::Efficient,
                 ..Settings::default()
             },
-        );
+        ));
         assert_eq!(load(&root).quality, Quality::Efficient);
         assert!(load(&root).panel, "a saved file lost a field it never set");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("overseer-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        std::fs::create_dir_all(root.join(".overseer")).unwrap();
+        root
+    }
+
+    fn held(file: &std::path::Path, share: u32) -> std::fs::File {
+        std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            share,
+        )
+        .open(file)
+        .unwrap()
+    }
+
+    #[test]
+    fn one_bad_item_costs_only_that_item() {
+        type Lists = std::collections::BTreeMap<String, Vec<u8>>;
+        let read = super::salvaged::<Lists>(br#"{"a": [1, "loud", 3], "b": 5, "c": [2]}"#);
+        let [a, c] = [("a", vec![1, 3]), ("c", vec![2])].map(|(k, v)| (k.to_owned(), v));
+        assert_eq!(read, Some(Lists::from([a, c])));
+        assert_eq!(super::salvaged::<Lists>(b"[1]"), None);
+    }
+
+    #[test]
+    fn an_overlay_key_with_a_bad_part_is_not_used_without_it() {
+        let read = super::salvaged::<Settings>(
+            br#"{"panel": false, "overlay_key": {"key": 119, "ctrl": 1, "alt": true, "shift": false}}"#,
+        )
+        .unwrap();
+        assert_eq!(read.overlay.key, crate::hotkey::Binding::DEFAULT);
+        assert!(!read.panel);
+    }
+
+    #[test]
+    fn one_bad_value_costs_only_that_value() {
+        let root = root("one-bad");
+        let file = root.join(".overseer").join("app.json");
+        std::fs::write(&file, "\u{feff}{\"quality\": \"full\", \"panel\": false}").unwrap();
+        let read = load(&root);
+        assert_eq!(read.quality, Quality::Rich, "Full, behind a mark");
+        assert!(!read.panel);
+        assert!(file.exists(), "nothing was wrong with it");
+
+        std::fs::write(
+            &file,
+            r#"{"quality": "best", "panel": false, "clip_speed": 2.0}"#,
+        )
+        .unwrap();
+        let read = load(&root);
+        assert_eq!(read.quality, Quality::Auto);
+        assert!(!read.panel);
+        assert!((read.lineups.clip_speed - 2.0).abs() < f32::EPSILON);
+        assert!(
+            super::trouble()
+                .iter()
+                .any(|(name, about)| name == "app.json" && about.contains("used what it could"))
+        );
+        let next = load(&root);
+        assert!(
+            !next.panel,
+            "the good values are in the file for the next launch"
+        );
+        assert!((next.lineups.clip_speed - 2.0).abs() < f32::EPSILON);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_list_read_late_keeps_what_was_in_it() {
+        let root = root("late-list");
+        let file = root.join(".overseer").join("app.json");
+        std::fs::write(
+            &file,
+            r#"{"hidden_columns": ["met"], "tags": {"order": ["economy"], "hidden": ["op", "judge"]}}"#,
+        )
+        .unwrap();
+        let scanner = held(&file, 0);
+        let mut now = load(&root);
+        now.tags.hidden.push("cold".to_owned());
+        drop(scanner);
+        let read = load_again(&root, &now).unwrap();
+        assert_eq!(read.tags.hidden, ["op", "judge", "cold"]);
+        assert_eq!(read.tags.order, ["economy"]);
+        assert_eq!(read.hidden_columns, ["met"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_that_opens_late_is_used_before_it_can_be_replaced() {
+        let root = root("late-broken");
+        let file = root.join(".overseer").join("app.json");
+        std::fs::write(&file, r#"{"quality": "best", "panel": false}"#).unwrap();
+        let scanner = held(&file, 0);
+        let now = load(&root);
+        drop(scanner);
+        let reader = held(&file, 1);
+        let read = load_again(&root, &now).unwrap();
+        assert!(!read.panel);
+        assert!(super::unsure(&root));
+        assert!(load_again(&root, &read).is_none(), "nothing new in it");
+        drop(reader);
+        assert!(load_again(&root, &read).is_some_and(|read| !read.panel));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_repair_that_fails_leaves_the_file_for_the_next_try() {
+        let root = root("repair");
+        let file = root.join(".overseer").join("app.json");
+        let broken = r#"{"quality": "best", "panel": false}"#;
+        std::fs::write(&file, broken).unwrap();
+        let blocked = root.join(".overseer").join("app.json.new");
+        std::fs::create_dir(&blocked).unwrap();
+        let used = load(&root);
+        assert!(!used.panel);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        assert_eq!(
+            std::fs::read_dir(root.join(".overseer")).unwrap().count(),
+            2
+        );
+
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(load_again(&root, &used).is_some_and(|read| !read.panel));
+        assert!(!load(&root).panel, "it is in the file now");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_held_open_at_launch_is_read_later_and_never_saved_over() {
+        let root = root("held-open");
+        let file = root.join(".overseer").join("app.json");
+        std::fs::write(&file, r#"{"panel": false}"#).unwrap();
+        let scanner = held(&file, 0);
+        assert!(load(&root).panel);
+        let mut now = Settings::default();
+        assert!(load_again(&root, &now).is_none(), "still held");
+        assert!(kept_off() && super::unsure(&root));
+        assert!(save(&root, &now), "nothing to lose yet");
+        now.quality = Quality::Efficient;
+        assert!(!save(&root, &now));
+        drop(scanner);
+        now = load_again(&root, &now).unwrap();
+        assert!(!now.panel, "nothing saved over it");
+        assert_eq!(now.quality, Quality::Efficient, "changed since launch");
+        assert!(load_again(&root, &now).is_none(), "read once");
+        assert!(!super::unsure(&root) && save(&root, &now));
+
+        // Broken, and open in an editor that lets others read but not move it.
+        std::fs::write(&file, "{ this is not json").unwrap();
+        let editor = held(&file, 1);
+        let now = load(&root);
+        assert!(now.panel);
+        drop(editor);
+        assert!(save(&root, &now));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{ this is not json"
+        );
+        assert!(
+            load_again(&root, &now).is_some(),
+            "and set aside once it can be"
+        );
+        let aside = std::fs::read_dir(root.join(".overseer"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| *path != file)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(aside).unwrap(),
+            "{ this is not json"
+        );
+        assert!(serde_json::from_slice::<Settings>(&std::fs::read(&file).unwrap()).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -18,11 +18,11 @@
         # redirectable anyway.
         'PSAvoidUsingWriteHost'
 
-        # Fourteen `catch { }` blocks, and each is a best-effort path whose
-        # failure is genuinely uninteresting: releasing a mutex that is already
-        # released, reading a free-space figure for a diagnostic line, probing
-        # a Python that may be a Store alias. The alternative is fourteen log
-        # lines nobody will ever read.
+        # Every `catch { }` block is a best-effort path whose failure is
+        # genuinely uninteresting: releasing a mutex that is already released,
+        # reading a free-space figure for a diagnostic line, probing a Python
+        # that may be a Store alias. The alternative is log lines nobody will
+        # ever read.
         'PSAvoidUsingEmptyCatchBlock'
 
         # Get-PythonChoices returns every Python worth trying, Get-VenvFaults
@@ -30,8 +30,8 @@
         # singular would misdescribe each of them.
         'PSUseSingularNouns'
 
-        # -WhatIf on an internal helper that is only ever called by install.ps1
-        # or update.ps1, both of which are already the confirmation step.
+        # -WhatIf on an internal helper that is only ever called by
+        # install.ps1, which is already the confirmation step.
         'PSUseShouldProcessForStateChangingFunctions'
     )
 }

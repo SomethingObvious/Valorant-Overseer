@@ -14,11 +14,20 @@ if (-not (Test-Path -LiteralPath $MessageFile)) { exit 0 }
 
 if ($GitArgs.Count -gt 0 -and @('merge', 'squash') -contains $GitArgs[0]) { exit 0 }
 
-$PatternFile = Join-Path (& git rev-parse --absolute-git-dir).Trim() "info\banned-patterns.txt"
+# git writes UTF-8, and PowerShell reads it in the console's old code page. The
+# console belongs to the terminal, so it gets that code page back.
+$codePage = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    # A linked worktree has its own git folder, and the list is in the one it shares.
+    $PatternFile = Join-Path (& git rev-parse --path-format=absolute --git-common-dir).Trim() "info\banned-patterns.txt"
+    $comment = (& git config --get core.commentChar)
+}
+finally { [Console]::OutputEncoding = $codePage }
 if (-not (Test-Path -LiteralPath $PatternFile)) { exit 0 }
 
 $patterns = @(
-    Get-Content -LiteralPath $PatternFile |
+    Get-Content -LiteralPath $PatternFile -Encoding UTF8 |
         ForEach-Object { $_.Trim() } |
         Where-Object { $_ -and -not $_.StartsWith("#") }
 )
@@ -27,7 +36,6 @@ if ($patterns.Count -eq 0) { exit 0 }
 $raw = [System.IO.File]::ReadAllText($MessageFile)
 $lines = @($raw -split "`r?`n")
 
-$comment = (& git config --get core.commentChar)
 if (-not $comment -or $comment -eq "auto") { $comment = "#" }
 $scissors = [regex]::Escape($comment) + " -{6,} >8 -{6,}"
 $cut = $lines.Count
@@ -38,11 +46,18 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
 $trailerShape = "^\s*[A-Za-z][A-Za-z0-9-]*:\s*\S"
 $bareUrl = "^\s*https?://\S+\s*$"
 
+# A subject like "docs: ..." has the shape of a trailer too, and git skips the
+# blank lines and comments above it. No commit type has a hyphen, so a first line
+# with one before its colon is a trailer that git commit --trailer put there.
+$subject = 0
+while ($subject -lt $cut -and (-not $lines[$subject].Trim() -or $lines[$subject].StartsWith($comment))) { $subject++ }
+if ($subject -lt $cut -and $lines[$subject] -match "^[A-Za-z]+-[A-Za-z0-9-]*:") { $subject = -1 }
+
 $head = @()
 $removed = 0
 for ($i = 0; $i -lt $cut; $i++) {
     $line = $lines[$i]
-    $shaped = ($line -match $trailerShape) -or ($line -match $bareUrl)
+    $shaped = $i -gt $subject -and (($line -match $trailerShape) -or ($line -match $bareUrl))
     $attributed = $false
     if ($shaped) {
         foreach ($pattern in $patterns) {
@@ -55,7 +70,7 @@ for ($i = 0; $i -lt $cut; $i++) {
 if ($removed -eq 0) { exit 0 }
 
 while ($head.Count -gt 0 -and [string]::IsNullOrWhiteSpace($head[$head.Count - 1])) {
-    $head = @($head[0..($head.Count - 2)])
+    $head = @($head | Select-Object -SkipLast 1)
 }
 
 $tail = @()

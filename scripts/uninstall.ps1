@@ -4,33 +4,8 @@
 
 . (Join-Path $PSScriptRoot "common.ps1")
 
-# Everything a release or setup puts in the folder, by name. Nothing else in
-# it is touched, so a folder that also holds somebody's own files loses only
-# what Overseer put there. The shipped half comes from build-release.ps1's
-# allowlist, and tui is the terminal scoreboard older installs had.
-$AppEntries = @(
-    ".gitattributes", ".gitignore", "README.md", "LICENSE.md", "VERSION", "runtime.json",
-    "install.bat", "start.bat", "overseer.exe", "overseer-setup.exe",
-    "assets", "backend", "docs", "scripts", "tui", ".venv", ".overseer", "lineups", ".env"
-)
-
-$DataPaths = @(".overseer", "lineups", "backend\data", "backend\.env", ".env") |
-    ForEach-Object { Join-Path $Root $_ }
-
-$CachePaths = @("lineups\.cache") | ForEach-Object { Join-Path $Root $_ }
-
-function Test-Kept([string]$Path) {
-    foreach ($d in $DataPaths) {
-        if ($Path -eq $d -or $Path.StartsWith($d + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    }
-    return $false
-}
-
-function Test-HoldsKept([string]$Path) {
-    foreach ($d in $DataPaths) {
-        if ($d.StartsWith($Path + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    }
-    return $false
+function Test-Link([string]$Path) {
+    return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue).LinkType -in "Junction", "SymbolicLink"
 }
 
 # Deletes a file or a folder. rd removes a junction or a link without going
@@ -39,101 +14,142 @@ function Test-HoldsKept([string]$Path) {
 function Remove-Entry([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $item) { return }
-    if ($item.PSIsContainer) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try { & cmd.exe /d /c rd /s /q "`"$Path`"" 2>&1 | Out-Null }
-        finally { $ErrorActionPreference = $prevEap }
-    }
-    else {
-        try { $item.Attributes = [IO.FileAttributes]::Normal; $item.Delete() } catch { }
+    if ($item.PSIsContainer) { Invoke-Quietly { & cmd.exe /d /c rd /s /q "`"$Path`"" 2>&1 | Out-Null } }
+    else { try { $item.Attributes = [IO.FileAttributes]::Normal; $item.Delete() } catch { } }
+}
+
+# An antivirus scan can hold a file for a moment, so what is still there after
+# the first pass is tried again for two seconds.
+function Remove-Entries([string[]]$Paths) {
+    $until = $null
+    while ($true) {
+        foreach ($path in $Paths) { Remove-Entry $path }
+        $Paths = @($Paths | Where-Object { Test-Path -LiteralPath $_ })
+        if (-not $until) { $until = [DateTime]::UtcNow.AddSeconds(2) }
+        if ($Paths.Count -eq 0 -or [DateTime]::UtcNow -gt $until) { return }
+        Start-Sleep -Milliseconds 200
     }
 }
 
-function Remove-AppFiles([string]$Dir, [string[]]$Only) {
-    foreach ($item in Get-ChildItem -LiteralPath $Dir -Force) {
-        if ($Only -and $Only -notcontains $item.Name) { continue }
-        if (Test-Kept $item.FullName) { continue }
-        $link = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
-        if ($item.PSIsContainer -and -not $link -and (Test-HoldsKept $item.FullName)) {
-            Remove-AppFiles $item.FullName $null
-            continue
-        }
-        Remove-Entry $item.FullName
+function Remove-AppFiles([string[]]$Files) {
+    Remove-Entries $Files
+    $code = @($Files | Where-Object { $_.EndsWith(".py") } | Split-Path -Parent | Select-Object -Unique)
+    $folders = @($Files | ForEach-Object { Get-FoldersAbove $_ } | Select-Object -Unique | Sort-Object Length -Descending)
+    foreach ($dir in $folders) {
+        if ($code -contains $dir) { Remove-Entry (Join-Path $dir "__pycache__") }
+        Remove-EmptyFolder $dir
     }
 }
 
-function Test-SharedFolder([string]$Dir) {
-    $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
-    if ($full -eq [IO.Path]::GetPathRoot($full).TrimEnd('\')) { return $true }
-    $shared = @(
-        $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP, $env:SystemRoot,
-        $env:ProgramFiles, ${env:ProgramFiles(x86)},
-        (Join-Path $env:LOCALAPPDATA "Programs"), (Join-Path $env:USERPROFILE "Downloads"),
+# A drive, or a folder that Windows and other programs count on.
+function Test-SharedFolder {
+    $known = @(
+        $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, "$env:LOCALAPPDATA\Programs", "$env:USERPROFILE\Downloads",
+        $env:TEMP, $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)},
         [Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("MyDocuments")
-    )
-    foreach ($s in $shared) {
-        if ($s -and $full -eq $s.TrimEnd('\')) { return $true }
-    }
-    return $false
+    ) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    return @($Roots | Where-Object { $known -contains $_ -or $_ -eq [IO.Path]::GetPathRoot($_) }).Count -gt 0
 }
 
-# Where a shortcut points, or nothing when it can't be read.
-function Get-ShortcutTarget($Shell, [string]$Lnk) {
-    try { return $Shell.CreateShortcut($Lnk).TargetPath } catch { return "" }
-}
-
-$AppPathPattern = "(?i)(" + (($AppEntries | ForEach-Object { [regex]::Escape((Join-Path $Root $_)) }) -join "|") + ")(?=[\\"" ]|$)"
-
+# Whatever opens this copy, and the app's own shortcuts that open nothing.
 function Remove-Shortcuts {
     $ws = New-Object -ComObject WScript.Shell
     $ours = @("Valorant Overseer.lnk", "Valorant Overseer (terminal).lnk")
-    $pins = Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    $opens = @($Roots | ForEach-Object { "$_\overseer.exe", "$_\overseer-setup.exe", "$_\start.bat", "$_\install.bat" })
     $removed = 0
-    foreach ($dir in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs"), $pins)) {
+    $pinned = "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    foreach ($dir in @(Get-ShortcutFolders) + $pinned) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
         foreach ($lnk in Get-ChildItem -LiteralPath $dir -Filter "*.lnk" -Force -ErrorAction SilentlyContinue) {
-            $target = Get-ShortcutTarget $ws $lnk.FullName
-            $here = $target -match $AppPathPattern
-            $dead = ($ours -contains $lnk.Name) -and -not ($target -and (Test-Path -LiteralPath $target))
-            if ($here -or $dead) {
-                Remove-Item -LiteralPath $lnk.FullName -Force -ErrorAction SilentlyContinue
-                $removed++
-            }
+            $target = try { $ws.CreateShortcut($lnk.FullName).TargetPath } catch { "" }
+            $dead = $ours -contains $lnk.Name -and -not ($target -and (Test-Path -LiteralPath $target))
+            if (-not $dead -and $opens -notcontains $target) { continue }
+            Remove-Item -LiteralPath $lnk.FullName -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $lnk.FullName) { Warn "Couldn't remove the shortcut $($lnk.FullName). Delete it yourself." }
+            else { $removed++ }
         }
     }
-    $plural = if ($removed -eq 1) { "" } else { "s" }
-    Ok "Removed $removed shortcut$plural."
+    Ok "Removed $removed shortcut$(if ($removed -ne 1) { 's' })."
 }
 
-function Stop-AppProcesses {
-    Stop-RunningApp "install" | Out-Null
-    # Anything else running the app's files holds them open, such as the
-    # window or a backend started by hand. It is matched on the exe or the
-    # command line, since the venv's python.exe hands over to the base
-    # interpreter outside the folder, and stopped along with its children.
-    # This script and whatever started it are spared.
-    $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
-    $spare = @($PID, [int]$self.ParentProcessId)
-    $found = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { $spare -notcontains [int]$_.ProcessId -and "$($_.ExecutablePath) $($_.CommandLine)" -match $AppPathPattern })
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try { foreach ($p in $found) { & taskkill /PID $p.ProcessId /T /F 2>&1 | Out-Null } }
-    finally { $ErrorActionPreference = $prevEap }
-    $deadline = (Get-Date).AddSeconds(10)
-    foreach ($p in $found) {
-        while ((Get-Date) -lt $deadline -and (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)) {
-            Start-Sleep -Milliseconds 200
-        }
+function Show-Some([string[]]$Paths) {
+    $Paths | Select-Object -First 10 | ForEach-Object { Note $_ }
+    if ($Paths.Count -gt 10) { Note "$($Paths.Count - 10) more in $Root" }
+}
+
+# What is in the folder besides $Known and the folders on the way to it.
+function Get-Unlisted([string[]]$Known) {
+    $above = @($Known | ForEach-Object {
+            $up = @(Get-FoldersAbove $_)
+            if (@($up | Where-Object { $Known -contains $_ }).Count -eq 0) { $up }
+        } | Select-Object -Unique)
+    foreach ($folder in @($Root) + $above) {
+        Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue | ForEach-Object FullName |
+            Where-Object { $Known -notcontains $_ -and $above -notcontains $_ }
     }
 }
 
-# What the app keeps outside its folder: where the window and setup sat on
-# screen, and the offline chat's certificate, state and log.
-function Remove-OutsideFiles {
-    foreach ($dir in $OutsideFolders) { Remove-Entry $dir }
-    Ok "Removed what it kept in AppData."
+# Whether the folder is Overseer's alone. Python's caches and the 2.0 scoreboard
+# in tui are its own leftovers.
+function Test-OnlyOurs([string[]]$Known) {
+    if (Test-SharedFolder) { return $false }
+    return @(Get-Unlisted ($Known + (Join-Path $Root "tui")) | Where-Object { (Split-Path -Leaf $_) -ne "__pycache__" }).Count -eq 0
+}
+
+# Deletes the files that build-release.ps1 listed and that are still as they
+# shipped, and what the app made. Gives back whether anything of it is left.
+function Uninstall-Files([bool]$WithData) {
+    $list = Join-Path $Root "scripts\shipped.txt"
+    $listed = @(if (Test-Path -LiteralPath $list) { Get-ListedFiles (Get-Content -LiteralPath $list -Encoding UTF8) })
+    if ($listed.Count -gt 0 -and -not (Test-Linked $list)) { $listed += [pscustomobject]@{ Path = $list; Same = $true } }
+
+    # Setup takes a leftover installed.json for an install, and refuses to put an
+    # older version over a newer one.
+    $gone = @((Join-Path $OverseerDir "installed.json")) + (Get-SetupZips)
+    if (Test-OwnVenv) { $gone += $VenvDir }
+    $data = @(".overseer", "lineups", "backend\data", "backend\.env", ".env" | ForEach-Object { Join-Path $Root $_ })
+
+    # Next to other files, a lineups folder or a .env can be the player's or
+    # another program's.
+    $alone = Test-OnlyOurs (@($listed | ForEach-Object Path) + $gone + $data)
+    if ($alone) { $gone += Join-Path $Root "lineups\.cache" }
+    if ($WithData) { $gone += if ($alone) { $data } else { $OverseerDir } }
+    # What a link leads to is in some other folder, so both stay.
+    $gone = @($gone | Where-Object { -not (Test-Link $_) -and -not (Test-Linked $_) })
+
+    $files = @($listed | Where-Object { $_.Same -ne $false } | ForEach-Object Path)
+    $changed = @($listed | Where-Object { $_.Same -eq $false } | ForEach-Object Path)
+    Remove-AppFiles ($gone + @($listed | Where-Object { $_.Same } | ForEach-Object Path))
+    if (-not (Test-SharedFolder)) { Remove-EmptyFolder $Root }
+    if (-not (Test-Path -LiteralPath $Root)) { Ok "Deleted $Root."; return $false }
+
+    $stuck = @($files + $gone | Where-Object { Test-Path -LiteralPath $_ })
+    $kept = @($data | Where-Object { $gone -notcontains $_ -and (Test-Path -LiteralPath $_) })
+    if ($kept.Count -gt 0 -and $WithData) {
+        Warn "These can hold files that aren't Overseer's, so they stay. Delete them yourself if you don't need them:"
+        Show-Some $kept
+    }
+    elseif ($kept.Count -gt 0) { Ok "Your notes, lineups, and match history are still in $RealRoot." }
+    if ($stuck.Count -gt 0) {
+        Warn "These were in use and are still there. Restart, then delete them yourself:"
+        Show-Some $stuck
+    }
+    if ($changed.Count -gt 0) {
+        Warn "These aren't as Overseer shipped them, so they stay. Delete them yourself if you don't need them:"
+        Show-Some $changed
+    }
+    if ($listed.Count -eq 0) {
+        Warn "scripts\shipped.txt, the list of Overseer's own files, is missing or empty, so they are still in $Root. Delete them yourself."
+        return $true
+    }
+    $rest = @(Get-Unlisted (@($listed.Path) + $stuck + $kept))
+    if ($rest.Count -gt 0) {
+        Warn "These aren't on the list of what Overseer put there, so they stay:"
+        Show-Some $rest
+    }
+    # Beside the app they are somebody else's, and inside its folders they can be from an older release.
+    $unsure = @($rest | Where-Object { $alone -or (Split-Path -Parent $_) -ne $Root })
+    return ($stuck + $changed + $unsure).Count -gt 0 -or ($WithData -and $kept.Count -gt 0)
 }
 
 Write-Host ""
@@ -146,65 +162,58 @@ try {
     $maintenanceMutex = New-OverseerMutex "Maintenance" "A Valorant Overseer install is running. Wait for it to finish, then try again."
     $checkout = Test-Path -LiteralPath (Join-Path $Root ".git")
     $python = try { (Read-Manifest).python.version } catch { "" }
-    $shared = Test-SharedFolder $Root
 
     if (-not $RemoveData -and -not $checkout -and (Test-CanPrompt)) {
-        $answer = (Read-Host "  Delete your notes, lineups and match history too? (y/N)").Trim()
+        $answer = (Read-Host "  Delete your notes, lineups, and match history too? (y/N)").Trim()
         $RemoveData = $answer -match '^(y|yes)$'
     }
-    if ($RemoveData) { $DataPaths = @() }
     Write-OverseerLog -Log install -Message "uninstall started (v$(Get-AppVersion), removeData=$RemoveData)"
 
     Step "Closing Valorant Overseer"
-    Stop-AppProcesses
-    Ok "Nothing is running from $Root."
+    $busy = Close-OfflineHelper
+    if ($busy) { throw $busy }
+    Stop-RunningApp
+    $held = Get-OpenExe "overseer.exe", "overseer-setup.exe", ".venv\Scripts\python.exe", ".venv\Scripts\pythonw.exe"
+    if ($held) { throw "$held is still open. Close it, in Task Manager if it runs as administrator, then try again." }
+    Ok "Overseer is closed."
 
-    Step "Removing it from Windows"
-    Remove-Shortcuts
-    Unregister-Uninstall
-    Remove-OutsideFiles
-
-    if ($checkout) {
-        Note "$Root is a copy of the source, so the folder stays. Delete it yourself when you're done with it."
-    }
-    elseif ($shared) {
-        Warn "$Root is a folder other programs use too, so nothing in it was deleted. Delete Overseer's files there yourself."
-    }
+    $left = $false
+    if ($checkout) { Note "$Root is a copy of the source, so the folder stays. Delete it yourself when you're done with it." }
     else {
         Step "Deleting the app"
-        Set-Location -LiteralPath $env:TEMP
-        [Environment]::CurrentDirectory = $env:TEMP
-        foreach ($cache in $CachePaths) { Remove-Entry $cache }
-        Remove-AppFiles $Root $AppEntries
-        $left = @(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue)
-        if ($left.Count -eq 0) { Remove-Entry $Root }
-
-        if (-not (Test-Path -LiteralPath $Root)) {
-            Ok "Deleted $Root."
-        }
-        else {
-            $kept = @($left | Where-Object { Test-Kept $_.FullName })
-            $stuck = @($left | Where-Object { $AppEntries -contains $_.Name -and -not (Test-Kept $_.FullName) } |
-                    ForEach-Object { if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue } else { $_ } } |
-                    Where-Object { -not (Test-Kept $_.FullName) })
-            $foreign = @($left | Where-Object { $AppEntries -notcontains $_.Name })
-            if ($kept.Count -gt 0) { Ok "Deleted the app. Your notes, lineups and match history are still in $Root." }
-            if ($stuck.Count -gt 0) { Warn "Some files were in use and are still there. Restart, then run the uninstall again." }
-            if ($foreign.Count -gt 0) {
-                $names = ($foreign | Select-Object -First 5 | ForEach-Object Name) -join ", "
-                Note "Left what Overseer didn't put in $Root`: $names."
-            }
-        }
+        Set-Location -LiteralPath $env:SystemRoot
+        [Environment]::CurrentDirectory = $env:SystemRoot
+        $left = Uninstall-Files ([bool]$RemoveData)
     }
 
+    # After the files, so that shortcuts under the folder's other name are dead
+    # by now, and one that stops partway can be run again from Settings > Apps.
+    Step "Removing it from Windows"
+    Remove-Shortcuts
+    if (-not $checkout) {
+        Remove-Entries $OutsideFolders
+        Remove-EmptyFolder $OutsideParent
+        $still = @($OutsideFolders | Where-Object { Test-Path -LiteralPath $_ })
+        if ($still.Count -eq 0) { Ok "Removed what it kept in AppData." }
+        else {
+            Warn "Couldn't delete all of what it kept in AppData. Restart, then delete it yourself:"
+            Show-Some $still
+        }
+    }
+    Unregister-Uninstall
     if ($python) { Note "Python $python stays, since other programs can use it. Remove it from Settings > Apps if nothing else needs it." }
+    foreach ($tool in "yt-dlp", "ffmpeg" | Where-Object { Test-ClipTool $_ }) {
+        Note "$tool stays too, which setup installs for lineup clips. Remove it from Settings > Apps if nothing else needs it."
+    }
     Write-Host ""
-    Ok "Valorant Overseer is uninstalled."
+    if ($left) { Warn "Not all of Valorant Overseer is gone. What is left is named above." }
+    else { Ok "Valorant Overseer is uninstalled." }
 }
 catch {
     Write-Host ""
     Fail "Uninstall failed: $($_.Exception.Message)"
-    Write-OverseerLog -Log install -Level ERROR -Message "uninstall failed: $($_.Exception.Message)"
+    # The log would make the folder again.
+    if (Test-Path -LiteralPath $OverseerDir) { Write-OverseerLog -Log install -Level ERROR -Message "uninstall failed: $($_.Exception.Message)" }
     $exit = 1
 }
 finally {

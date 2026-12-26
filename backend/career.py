@@ -6,12 +6,12 @@ from __future__ import annotations
 from typing import Any
 
 from common.check import check
-from vconstants import map_name_from_path, rank_from_tier
+from vconstants import map_name_from_path, rank_from_tier, rr_moved
 
 
 def form_streak(form: list[Any]) -> dict[str, Any] | None:
-    """Return the run of results at the head of `form`, like three wins, or None."""
-    if not form:
+    """Return the run of wins or losses at the head of `form`, or None."""
+    if not form or form[0] == "D":
         return None
     first = form[0]
     run = next((n for n, result in enumerate(form) if result != first), len(form))
@@ -31,12 +31,20 @@ def career_mids(entries: list[dict[str, Any]], count: int) -> list[str]:
     ][:count]
 
 
+def _came_from(update: dict[str, Any]) -> dict[str, Any]:
+    moved = rr_moved(update)
+    if moved is None:
+        return {}
+    return {"rrMoved": moved, "rankBefore": rank_from_tier(update["TierBeforeUpdate"]).get("name")}
+
+
 def rating_run(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Riot's rating history as the chart wants it, newest first, without placements."""
+    """Riot's rating history as the chart wants it, newest first, without placements or dodges."""
     out: list[dict[str, Any]] = []
     for update in updates:
         tier = int(update.get("TierAfterUpdate") or 0)
-        if tier < 3:
+        # A dodge costs rating with no map behind it.
+        if tier < 3 or not update.get("MapID"):
             continue
         out.append(
             {
@@ -47,6 +55,7 @@ def rating_run(updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "rrAfter": update.get("RankedRatingAfterUpdate"),
                 "rrDelta": update.get("RankedRatingEarned"),
                 "rankAfter": rank_from_tier(tier).get("name"),
+                **_came_from(update),
             }
         )
     out.sort(key=lambda r: -int(r.get("startMillis") or 0))
@@ -134,7 +143,6 @@ def career_summary(matches: list[Any]) -> dict[str, Any]:
         won_pistols += int(habit.get("wonPistols") or 0)
         for name, rounds in (habit.get("bonus") or {}).items():
             bonus[str(name)] = bonus.get(str(name), 0) + int(rounds or 0)
-    bonus_total = sum(bonus.values())
     top_guns = [
         {
             "name": name,
@@ -168,7 +176,7 @@ def career_summary(matches: list[Any]) -> dict[str, Any]:
             {
                 "name": name,
                 "rounds": n,
-                "share": round(100 * n / bonus_total) if bonus_total else 0,
+                "share": round(100 * n / won_pistols) if won_pistols else 0,
             }
             for name, n in sorted(bonus.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
         ],
@@ -193,20 +201,27 @@ def _self_check() -> None:
         [
             {
                 "MatchID": "old",
+                "MapID": "/Game/Maps/Ascent/Ascent",
                 "MatchStartTime": 1,
                 "TierAfterUpdate": 12,
                 "RankedRatingAfterUpdate": 40,
             },
-            {"MatchID": "placement", "MatchStartTime": 0, "TierAfterUpdate": 0},
+            {"MatchID": "placement", "MapID": "x", "MatchStartTime": 0, "TierAfterUpdate": 0},
+            {"MatchID": "dodge", "MapID": "", "MatchStartTime": 3, "TierAfterUpdate": 13},
             {
                 "MatchID": "new",
+                "MapID": "/Game/Maps/Ascent/Ascent",
                 "MatchStartTime": 2,
+                "TierBeforeUpdate": 12,
+                "RankedRatingBeforeUpdate": 85,
                 "TierAfterUpdate": 13,
                 "RankedRatingAfterUpdate": 5,
             },
         ]
     )
     check([r["matchId"] for r in run] == ["new", "old"], run)
+    check((run[0]["rrMoved"], run[0]["rankBefore"]) == (20, "Gold 1"), run[0])
+    check("rankBefore" not in run[1], "a rank before that Riot never sent")
 
     bought = [
         {
@@ -220,6 +235,9 @@ def _self_check() -> None:
         }
         for result, kills in (("Victory", 10), ("Defeat", 20))
     ]
+    # Four won pistols, and a gun bought after three of them.
+    pistols = [{**bought[0], "buys": {"bonus": {"Spectre": 3}, "wonPistols": 4}}]
+    check(career_summary(pistols)["bonusBuys"][0]["share"] == 75, career_summary(pistols))
     averages = career_summary(bought)["averages"]
     check((averages["games"], averages["kills"], averages["winRate"]) == (2, 15.0, 50), averages)
 

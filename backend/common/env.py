@@ -8,8 +8,16 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
+from common.jsonstore import _warn, patiently
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _say(note: str) -> None:
+    print(f"[env] {note}", file=sys.stderr, flush=True)
+    # The window starts the backend with no stderr, so only the log keeps it.
+    _warn(note)
 
 
 def env_number(
@@ -25,22 +33,30 @@ def env_number(
         value = math.nan
     if low <= value <= high:
         return value
-    print(
-        f"[env] {name} is {raw!r}, which isn't a number it can be, so {default:g} is used",
-        file=sys.stderr,
-        flush=True,
-    )
+    _say(f"{name} is {raw!r}, which isn't a number it can be, so {default:g} is used")
     return default
+
+
+def _lines(path: Path) -> list[str]:
+    # utf-8-sig because Notepad writes a byte order mark, which would
+    # otherwise be the start of the first key's name.
+    read: list[str] = []
+    patiently(lambda: read.append(path.read_text(encoding="utf-8-sig", errors="replace")))
+    return read[0].splitlines()
 
 
 def load_env(*paths: Path) -> None:
     """Populate os.environ from KEY=VALUE files, first file wins."""
     for path in paths:
-        if not path.exists():
+        # A Python environment can be a folder of this name.
+        if not path.is_file():
             continue
-        # utf-8-sig because Notepad writes a BOM and the first key would
-        # otherwise be named "﻿RIOT_REGION".
-        for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        try:
+            lines = _lines(path)
+        except OSError as e:
+            _say(f"{path} couldn't be read, so its settings aren't used: {e!r}")
+            continue
+        for number, raw in enumerate(lines, 1):
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -48,4 +64,9 @@ def load_env(*paths: Path) -> None:
             # setdefault, so a variable already set by start.ps1 or the user's
             # shell outranks the file. That is how the launcher passes WS_PORT
             # down to a child that reads the same .env.
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+            try:
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+            except (OSError, ValueError):
+                # A divider of equals signs has no name, and a file saved as
+                # UTF-16 has null characters in it.
+                _say(f"line {number} of {path} isn't a setting, so it is skipped")

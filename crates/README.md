@@ -3,7 +3,7 @@
 `overseer.exe` is Valorant Overseer's window, a Rust program. It draws the
 board the Python backend sends over the local bridge, with Riot's own art
 built into the binary. The overlay puts the board over the game without taking
-a click, and the tray icon brings the window back from it. Closing the window
+the keyboard, and the tray icon brings the window back from it. Closing the window
 quits.
 
 The setup wizard, `overseer-setup.exe`, is built here too. It asks which region
@@ -21,8 +21,9 @@ and never picks a folder.
 There are five crates. `overseer-core` is the data layer, with a client for
 `backend/ws_server.py` on its own thread and the board and profile types,
 named the way `backend/` names them. `overseer-ui` is the design system the
-window and the wizard share, with the fonts and Riot's art. `overseer-app` is
-the window and `overseer-setup` is the wizard.
+window and the wizard share, with the fonts, Riot's art, and the ways of
+drawing that they try. `overseer-app` is the window and `overseer-setup` is the
+wizard.
 
 `overseer-native` plays a lineup's clip with Windows' media engine in a child
 of the window, decoded by the low-power GPU's video hardware, because ffmpeg
@@ -37,16 +38,19 @@ per-launch token from `.overseer/bridge.json` and connects to the bridge on
 that has one. When the backend goes away it reconnects, waiting half a second
 at first and doubling up to ten. The window starts that backend itself,
 hidden, as `backend\run.py --prod --parent <pid>` under the install's `.venv`,
-and the backend exits when the window does. With no `.venv` it waits for a
-backend to appear.
+and the backend exits when the window does. With no `.venv` it says how
+to repair the install. A backend that ends with exit code 78 couldn't start and
+has said why, so the window doesn't start it again by itself.
 
 It finds the install by walking up from its own exe to the first directory
-with a `.overseer` in it, which is the install directory once shipped and the
-repository root in a checkout. `OVERSEER_ROOT` overrides that, so a checkout
-can run while an installed copy is on the machine too. Only one window runs at
-a time, because a second launch finds the first on 127.0.0.1:47873, brings it
-to the front and exits. Settings go in `.overseer/app.json` and notes in
-`.overseer/notes.json`, both plain JSON you can fix or delete by hand.
+with a `.overseer` or a `backend\run.py` in it, which is the install directory
+once shipped and the repository root in a checkout. `OVERSEER_ROOT` overrides
+that, so a checkout can run while an installed copy is on the machine too. Only
+one window runs at a time in each signed-in session, because a second launch
+finds the first by a named event, brings it to the front, and exits. Settings go
+in `.overseer/app.json` and notes in `.overseer/notes.json`, both plain JSON you
+can fix or delete by hand. A lineup or a drawing that isn't saved yet is kept in
+`.overseer/unfinished.json`, and it is there again at the next launch.
 
 ## Building and Running
 
@@ -60,9 +64,8 @@ cd crates
 cargo build --release                         # target\release\overseer.exe and overseer-setup.exe
 ..\install.bat                                # setup copies both to the install root and makes the shortcuts
 cargo run -p overseer-app                     # the window from the checkout, starting its own backend
-python ..\backend\run.py --window             # the window, with a backend that run.py starts and watches
 target\release\overseer.exe --probe | Out-Host
-target\release\overseer-setup.exe --silent --profile both --region na | Out-Host
+target\release\overseer-setup.exe --silent --region na | Out-Host
 ```
 
 `--probe` prints the install root, the path to `bridge.json` and whether that
@@ -70,8 +73,8 @@ file is there, and exits without opening a window. The pipe matters, because
 both programs are Windows GUI programs and PowerShell only waits for one and
 shows its output when the output goes somewhere. The window prints the GPU
 adapter it got the same way when it starts. `--silent` runs setup with no
-window. `--profile` takes `app`, `cli` or `both` and defaults to `app`, and
-`--region` takes `na`, `eu`, `ap`, `kr`, `latam` or `br` and defaults to `na`.
+window. `--region` takes `na`, `eu`, `ap`, `kr`, `latam` or `br`, and without
+it setup keeps the region already set, or uses `na`.
 
 Setup only copies a build that is newer than the one already in the install
 root, and it closes a running window first, since an open window holds its
@@ -86,9 +89,9 @@ injection. It shows over VALORANT's default borderless mode, and nothing can
 draw over exclusive fullscreen. The key that switches it is read through
 Windows' raw input, which sees a press without taking it from the game.
 
-The window does not go online either. Its art is in the binary, and the only
-connections it makes are to the bridge and, at start-up, to an earlier copy of
-itself, both on 127.0.0.1.
+The window does not go online either. Its art is in the binary, and it only
+connects to 127.0.0.1, for the bridge and to look for an open window from
+version 2.8.0 or earlier.
 
 ## Staying Out of the Game's Way
 
@@ -117,12 +120,12 @@ hand.
 
 egui repaints only when the bridge, the hotkey, the tray or a running
 animation asks it to, so a window nobody touches draws nothing. Quality is
-auto, efficient or rich, on the settings screen. Efficient is the same board
+Auto, Efficient, or Full, on the settings screen. Efficient is the same board
 with no movement and no shader, and its clocks count in minutes, so a still
-window draws once a minute. Auto starts rich and drops to efficient, and says
+window draws once a minute. Auto starts in Full and drops to Efficient, and says
 so, once three frames in a row take longer than 1/45 of a second to build. It
 ignores the first second and a half, when the font atlas, the shader and the
-swapchain are still loading, and it tries rich again after 600 good frames.
+swapchain are still loading, and it tries Full again after 600 good frames.
 
 ## Tests
 
@@ -139,9 +142,6 @@ machine is busy with. A window left alone has to stop asking for frames, a
 full ten player board has to draw at most 330 shapes and at least half that,
 and the overlay has to be exactly as tall as it was placed for.
 
-To look at lobbies built to break the layout, set `STRESS_OUT` to a folder and
-run `cargo test -p overseer-app stress -- --ignored`. Those images are for
-looking at 1:1 after a change, and nothing compares them against anything.
 With `OVERSEER_TRACE_FRAMES` set, the window prints what each frame cost
 and the size and scale it drew at.
 
@@ -169,8 +169,8 @@ each with its reason.
 
 The Rust configs (`clippy.toml`, `rustfmt.toml`, `deny.toml` and
 `rust-toolchain.toml`) sit in `crates` beside the workspace `Cargo.toml` that
-holds the lint levels. `lint.ps1` fails on any of them anywhere else, since a
-lint config lower down is a suppression nobody reads.
+holds the lint levels. `lint.ps1` fails on any of the first three anywhere else,
+since a lint config lower down is a suppression nobody reads.
 
 ## Why egui and Not a Web View
 
@@ -189,14 +189,13 @@ something proves awkward.
 
 ## The Python Backend Stays for Now
 
-`backend/` is about 16,000 lines, and much of its value is in the 429
-handling, the caches keyed on match ids and the throttles that keep it inside
-Riot's limits. The window only reaches the backend through `overseer-core`, so
-native reads can replace the bridge one endpoint at a time. Each port is meant
-to come with a differential test that runs Rust and Python against the same
-live client and asserts identical output. The order is lockfile and
-entitlements, presences and game state, the board with ranks and levels, then
-history and career.
+Much of the value of `backend/` is in the 429 handling, the caches keyed on
+match ids, and the throttles that keep it inside Riot's limits. The window only
+reaches the backend through `overseer-core`, so native reads can replace the
+bridge one endpoint at a time. Each port is meant to come with a differential
+test that runs Rust and Python against the same live client and asserts
+identical output. The order is lockfile and entitlements, presences and game
+state, the board with ranks and levels, then history and career.
 
 Setup lists the app in Settings > Apps, and the Uninstall button there runs
 `scripts/uninstall.ps1`. It closes the app and removes the shortcuts, the
@@ -204,5 +203,7 @@ entry, what the app keeps in AppData and the install. It deletes only what a
 release puts in the folder and never follows a junction out of it. With the
 folder already deleted or moved, the same button clears what it left in
 Windows. Notes, lineups, settings and match data stay unless the player says
-otherwise, so installing again picks them back up. On a copy of the source it
-removes only the shortcuts and the entry.
+otherwise, so installing again picks them back up. In a folder that holds
+anything else, lineups and match data stay even then, because they could be the
+player's own. On a copy of the source it removes only the shortcuts and the
+entry.

@@ -9,6 +9,7 @@ import ctypes
 import faulthandler
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import msvcrt
@@ -27,8 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, NoReturn
 
-from common import env_number, load_env
-from common.check import check
+from common import env_number, load_env, write_atomic
+from common.check import check, present
 from common.system import NETSTAT, POWERSHELL, TASKKILL, image_of, parents
 
 BACKEND = Path(__file__).resolve().parent
@@ -78,11 +79,18 @@ def _tell(message: str) -> None:
         LOG.warning("the dialog didn't show: %r", e)
 
 
-def die(code: str, msg: str) -> NoReturn:
-    """Log `msg` under `code`, show it, and end the launch."""
+CANT_START = 78
+
+
+def die(code: str, msg: str, *, status: int = CANT_START) -> NoReturn:
+    """Log `msg` under `code`, show it, and end the launch.
+
+    The window starts a backend that stopped again, but not one that ended
+    with `CANT_START`, since the next would only show the same box.
+    """
     LOG.error("%s %s", code, msg)
     _tell(f"{code}: {msg}\n\nDetails: {OVERSEER_DIR / 'launcher.log'}")
-    sys.exit(1)
+    sys.exit(status)
 
 
 def resolve_python() -> str:
@@ -142,7 +150,8 @@ def _check_runtime(py: str) -> None:
     checks: tuple[tuple[Path, list[str], str], ...] = (
         (
             ROOT / "scripts" / "verify_installed.py",
-            ["--requirements", str(pins)],
+            # The app never runs pip, which tells people to upgrade it.
+            ["--requirements", str(pins), "--without", "pip"],
             "The installed packages don't match this release.",
         ),
         (
@@ -158,7 +167,8 @@ def _check_runtime(py: str) -> None:
             ran = subprocess.run(
                 [py, str(script), *args],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=_CHECK_WAIT,
             )
@@ -269,7 +279,7 @@ def _recorded_pid() -> int:
         return 0
 
 
-def _kill_leftover_instances() -> bool:
+def _kill_leftover_instances() -> None:
     parent_of = _parent_map()
     commands = _python_commands()
     script = str(BACKEND / "run.py").lower()
@@ -281,7 +291,6 @@ def _kill_leftover_instances() -> bool:
     for pid in leftover:
         LOG.info("ending pid %s, a launch left over from before", pid)
         _end(pid)
-    return bool(leftover)
 
 
 def acquire_instance_lock() -> bool:
@@ -292,7 +301,10 @@ def acquire_instance_lock() -> bool:
         # 0 and 0x80 are a mutex this launch now holds, the second because
         # the launch that held it died.
         wait = kernel.WaitForSingleObject(handle, 0) if handle else None
-        if wait not in (None, 0, 0x80) and _kill_leftover_instances():
+        if wait not in (None, 0, 0x80):
+            _kill_leftover_instances()
+            # Asked again even with nothing found to end, since the search
+            # takes a second and the old launch can finish during it.
             wait = kernel.WaitForSingleObject(handle, 3000)
     except Exception:
         LOG.exception("could not create the app instance mutex")
@@ -321,15 +333,8 @@ def release_instance_lock() -> None:
 def write_runtime_state(ws_port: int) -> None:
     """Write this launch's pid and port, for maintenance to find the app by."""
     state = {"pid": os.getpid(), "wsPort": int(ws_port), "startedAt": int(time.time())}
-    fresh = _RUNTIME_STATE.with_suffix(".tmp")
-    try:
-        OVERSEER_DIR.mkdir(exist_ok=True)
-        fresh.write_text(json.dumps(state), encoding="utf-8")
-        fresh.replace(_RUNTIME_STATE)
-    except OSError:
-        LOG.warning(
-            "runtime-state.json wasn't written, which only maintenance misses", exc_info=True
-        )
+    if not write_atomic(str(_RUNTIME_STATE), state, prefix=".runtime-state-", durable=False):
+        LOG.warning("runtime-state.json wasn't written, which only maintenance misses")
 
 
 def clear_runtime_state() -> None:
@@ -345,6 +350,15 @@ def _port_free(port: int) -> bool:
         return False
     probe.close()
     return True
+
+
+def _any_port() -> int:
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            return int(probe.getsockname()[1])
+    except OSError as e:
+        LOG.warning("Windows had no port to give: %r", e)
+        return 0
 
 
 def _port_holders(port: int) -> set[int]:
@@ -394,21 +408,20 @@ def choose_port(preferred: str | int, label: str) -> int:
                 return preferred
             time.sleep(0.25)
     holder = next((image_of(pid) or f"PID {pid}" for pid in _port_holders(preferred)), "")
-    for alt in range(preferred + 1, preferred + 21):
-        if _port_free(alt):
-            LOG.warning(
-                "VG-PORT-001 port %s (%s) busy (%s); using alternate %s",
-                preferred,
-                label,
-                holder,
-                alt,
-            )
-            return alt
+    # Hyper-V can reserve hundreds of ports in a row, and a reserved one looks
+    # busy, so the last try is whichever port Windows gives.
+    nearby = range(preferred + 1, min(preferred + 21, 65536))
+    alt = next((port for port in nearby if _port_free(port)), 0) or _any_port()
+    if alt:
+        LOG.warning(
+            "VG-PORT-001 port %s (%s) busy (%s); using alternate %s", preferred, label, holder, alt
+        )
+        return alt
     die(
         "VG-PORT-001",
-        f"Ports {preferred}-{preferred + 20} ({label}) are all in use "
-        f"(first held by {holder or 'another program'}). Close it, or set "
-        f"WS_PORT in backend\\.env to a free port.",
+        f"No port could be opened for the {label}. Port {preferred} is held by "
+        f"{holder or 'another program'}. Close it, or set WS_PORT in backend\\.env "
+        f"to a free port.",
     )
 
 
@@ -419,8 +432,8 @@ def wait_bridge(launch_id: str, timeout: float) -> bool:
     # python.exe re-execs, so the pid handed to Popen is not the pid the
     # backend reports.
     bridge = OVERSEER_DIR / "bridge.json"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
             data = json.loads(bridge.read_text(encoding="utf-8"))
             if int(data.get("wsPort", 0)) > 0 and data.get("launchId") == launch_id:
@@ -482,29 +495,28 @@ def stop(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=1.5)
 
 
-def first_to_end(*pids: int) -> int:
-    """Wait for any of `pids` to end and return which, by its place in the call."""
-    synchronize, inherit, wait_all = 0x00100000, False, False
-    handles = []
+def open_process(pid: int) -> int | None:
+    """Open a handle that says when `pid` ends, or return None if it already has."""
+    synchronize, inherit = 0x00100000, False
     try:
-        for at, pid in enumerate(pids):
-            try:
-                handles.append(_winapi.OpenProcess(synchronize, inherit, pid))
-            except OSError:
-                return at
-        return _winapi.WaitForMultipleObjects(handles, wait_all, _winapi.INFINITE)
-    finally:
-        for handle in handles:
-            _winapi.CloseHandle(handle)
+        return _winapi.OpenProcess(synchronize, inherit, pid)
+    except OSError:
+        return None
 
 
-def wait_window(parent: int | None) -> None:
-    """Wait for the window after --parent to close, or until Ctrl+C without one."""
-    if parent is None:
+def first_to_end(*handles: int) -> int:
+    """Wait for any of these processes to end and return which, by its place in the call."""
+    wait_all = False
+    return _winapi.WaitForMultipleObjects(handles, wait_all, _winapi.INFINITE)
+
+
+def wait_window(window: int | None) -> None:
+    """Wait for the window to close, or until Ctrl+C without one."""
+    if window is None:
         # Not Event().wait(), which Ctrl+C can't interrupt on Windows.
         while True:
             time.sleep(3600)
-    first_to_end(parent)
+    first_to_end(window)
 
 
 def _write_to(log: IO[str]) -> None:
@@ -549,60 +561,31 @@ def serve_here(py: str, ws_port: int, launch_id: str, log: IO[str] | None) -> No
             _RUNTIME_OK.write_bytes(stamp)
 
 
-def parent_pid() -> int | None:
-    """Return the pid after --parent, if one was given."""
-    try:
-        return int(sys.argv[sys.argv.index("--parent") + 1])
-    except (ValueError, IndexError):
-        return None
-
-
-def main() -> None:
-    """Run the backend until it stops or the window after --parent closes."""
-    load_env(ROOT / ".env", BACKEND / ".env")
-    parent = parent_pid()
-    if not acquire_instance_lock():
-        LOG.info("a backend is already being served, so this launch leaves it")
-        return
-    py = resolve_python()
-    validate_runtime(py)
-    proc = None
-    served = False
-    log = backend_output(prod="--prod" in sys.argv)
+def _serve_beside(
+    py: str, ws_port: int, launch_id: str, log: IO[str] | None, window: int | None
+) -> None:
+    # Runs the backend in a process of its own, until it or the window ends.
+    proc = subprocess.Popen(
+        [py, "app.py"],
+        cwd=str(BACKEND),
+        env={**os.environ, "WS_PORT": str(ws_port), "OVERSEER_LAUNCH_ID": launch_id},
+        stdout=log,
+        stderr=subprocess.STDOUT if log is not None else None,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
     details = (
         "See .overseer\\backend-console.log for details."
         if log is not None
         else "Its output is above."
     )
     try:
-        ws_port = choose_port(
-            int(env_number("WS_PORT", 7878, low=1, high=65535)), "WebSocket bridge"
-        )
-        env = os.environ.copy()
-        env["WS_PORT"] = str(ws_port)
-        launch_id = secrets.token_hex(8)
-        env["OVERSEER_LAUNCH_ID"] = launch_id
-        LOG.info("starting stack: ws=%s", ws_port)
-        write_runtime_state(ws_port)
-        if serves_here(py):
-            serve_here(py, ws_port, launch_id, log)
-            served = True
-            wait_window(parent)
-            LOG.info("the window that started this backend has closed, so it is shutting down")
-            return
-        proc = subprocess.Popen(
-            [py, "app.py"],
-            cwd=str(BACKEND),
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT if log is not None else None,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
         if not wait_bridge(launch_id, 40):
             forget_runtime()
             LOG.error("VG-BACKEND-001 backend did not start; last output:\n%s", tail_backend_log())
             die("VG-BACKEND-001", f"The backend didn't start. {details}")
-        if first_to_end(proc.pid, *([parent] if parent is not None else [])) == 1:
+        backend = open_process(proc.pid)
+        watched = [h for h in (backend, window) if h is not None]
+        if backend is not None and first_to_end(*watched) == 1:
             LOG.info("the window that started this backend has closed, so it is shutting down")
             return
         proc.wait()
@@ -615,15 +598,61 @@ def main() -> None:
         die(
             "VG-BACKEND-001",
             f"The backend stopped unexpectedly (exit {proc.returncode}). {details}",
+            status=1,
         )
     finally:
-        if proc is not None:
-            stop(proc)
+        stop(proc)
+
+
+def parent_pid() -> int | None:
+    """Return the pid after --parent, if one was given."""
+    try:
+        return int(sys.argv[sys.argv.index("--parent") + 1])
+    except (ValueError, IndexError):
+        return None
+
+
+def main() -> None:
+    """Run the backend until it stops or the window after --parent closes."""
+    load_env(ROOT / ".env", BACKEND / ".env")
+    parent = parent_pid()
+    # Opened before the checks, which can take minutes, because Windows gives a
+    # closed window's pid to the next program that starts.
+    window = None if parent is None else open_process(parent)
+    if parent is not None and window is None:
+        LOG.info("the window that started this backend has already closed")
+        return
+    if not acquire_instance_lock():
+        LOG.info("a backend is already being served, so this launch leaves it")
+        return
+    served = False
+    log = None
+    wanted = int(env_number("WS_PORT", 7878, low=1, high=65535))
+    try:
+        # Setup finds the app by this, also while a box about broken packages
+        # is open, which tells you to run setup.
+        write_runtime_state(wanted)
+        py = resolve_python()
+        validate_runtime(py)
+        log = backend_output(prod="--prod" in sys.argv)
+        ws_port = choose_port(wanted, "WebSocket bridge")
+        launch_id = secrets.token_hex(8)
+        LOG.info("starting stack: ws=%s", ws_port)
+        write_runtime_state(ws_port)
+        if serves_here(py):
+            serve_here(py, ws_port, launch_id, log)
+            served = True
+            wait_window(window)
+            LOG.info("the window that started this backend has closed, so it is shutting down")
+            return
+        _serve_beside(py, ws_port, launch_id, log, window)
+    finally:
         if log is not None:
             with contextlib.suppress(OSError):
                 log.close()
-        release_instance_lock()
+        # Before the lock, since the next launch writes its own once it has that.
         clear_runtime_state()
+        release_instance_lock()
         if served:
             os._exit(0)
 
@@ -632,7 +661,9 @@ def _report_crash() -> None:
     import traceback
 
     trace = traceback.format_exc()
-    print(trace, file=sys.stderr)
+    # stderr is the backend's log by now, which may be closed already.
+    with contextlib.suppress(OSError, ValueError):
+        print(trace, file=sys.stderr)
     crash = OVERSEER_DIR / "crash.log"
     try:
         OVERSEER_DIR.mkdir(exist_ok=True)
@@ -646,72 +677,244 @@ def _report_crash() -> None:
     _tell(f"Valorant Overseer stopped with an error.\n\n{last}\n\nDetails were saved to:\n{crash}")
 
 
-if __name__ == "__main__" and "--self-check" in sys.argv:
-    import tempfile
+def _check_bridge(tmp: Path) -> None:
+    def bridge(**fields: object) -> None:
+        (tmp / "bridge.json").write_text(json.dumps(fields), encoding="utf-8")
 
-    _real_dir = OVERSEER_DIR
+    bridge(wsPort=7878, pid=4242, launchId="an-older-launch")
+    check(not wait_bridge("mine", 1.2), "a stale bridge was accepted")
 
-    def _bridge(**fields: object) -> None:
-        (OVERSEER_DIR / "bridge.json").write_text(json.dumps(fields), encoding="utf-8")
+    bridge(wsPort=0, pid=999, launchId="mine")
+    check(not wait_bridge("mine", 1.2), "a portless bridge was accepted")
 
-    with tempfile.TemporaryDirectory() as _tmp:
-        OVERSEER_DIR = Path(_tmp)
 
-        _bridge(wsPort=7878, pid=4242, launchId="an-older-launch")
-        check(not wait_bridge("mine", 1.2), "a stale bridge was accepted")
+def _check_stamp(tmp: Path) -> None:
+    site = tmp / "venv" / "Lib" / "site-packages"
+    site.mkdir(parents=True)
+    py = str(tmp / "venv" / "Scripts" / "python.exe")
+    (site / "requests-2.34.2.dist-info").mkdir()
+    before = _runtime_stamp(py)
+    check(before and before == _runtime_stamp(py), "the same runtime, the same stamp")
+    (site / "requests-2.34.2.dist-info").rename(site / "requests-2.35.0.dist-info")
+    check(_runtime_stamp(py) != before, "an upgraded package went unnoticed")
+    check(_runtime_stamp(str(tmp / "nowhere" / "python.exe")) == "")
 
-        _bridge(wsPort=0, pid=999, launchId="mine")
-        check(not wait_bridge("mine", 1.2), "a portless bridge was accepted")
 
-        _site = Path(_tmp) / "venv" / "Lib" / "site-packages"
-        _site.mkdir(parents=True)
-        _py = str(Path(_tmp) / "venv" / "Scripts" / "python.exe")
-        (_site / "requests-2.34.2.dist-info").mkdir()
-        _before = _runtime_stamp(_py)
-        check(_before and _before == _runtime_stamp(_py), "the same runtime, the same stamp")
-        (_site / "requests-2.34.2.dist-info").rename(_site / "requests-2.35.0.dist-info")
-        check(_runtime_stamp(_py) != _before, "an upgraded package went unnoticed")
-        check(_runtime_stamp(str(Path(_tmp) / "nowhere" / "python.exe")) == "")
+def _check_crash(tmp: Path) -> None:
+    from unittest import mock
 
-    OVERSEER_DIR = _real_dir
+    with (
+        mock.patch(f"{__name__}._tell") as told,
+        mock.patch.object(sys, "stderr", io.StringIO()) as shut,
+    ):
+        shut.close()
+        try:
+            int("boom")
+        except ValueError:
+            _report_crash()
+        check(told.called, "a closed log kept the crash dialog away")
+        wrote = (tmp / "crash.log").read_text(encoding="utf-8")
+        check("boom" in wrote, "a closed log kept crash.log away")
 
-    _kept = None
-    _bridge_path = OVERSEER_DIR / "bridge.json"
-    if _bridge_path.exists():
-        _kept = _bridge_path.read_bytes()
-    _sock = socket.socket()
-    _sock.bind(("127.0.0.1", 0))
-    _spare = _sock.getsockname()[1]
-    _sock.close()
-    _launch = secrets.token_hex(8)
-    _env = dict(os.environ)
-    _env["WS_PORT"] = str(_spare)
-    _env["OVERSEER_LAUNCH_ID"] = _launch
-    _env["DATA_SOURCE"] = "demo"
-    _proc = subprocess.Popen(
-        [resolve_python(), "app.py"],
-        cwd=str(BACKEND),
-        env=_env,
+
+def _check_main(tmp: Path) -> None:
+    from unittest import mock
+
+    state = tmp / "runtime-state.json"
+
+    def broken(_py: str) -> NoReturn:
+        check(_recorded_pid() == os.getpid(), "setup can't find a launch that shows a box")
+        raise SystemExit(CANT_START)
+
+    with (
+        mock.patch(f"{__name__}._RUNTIME_STATE", state),
+        mock.patch.object(sys, "argv", ["run.py"]),
+        mock.patch(f"{__name__}.load_env"),
+        mock.patch(f"{__name__}.acquire_instance_lock", return_value=True),
+        mock.patch(f"{__name__}.resolve_python", return_value="python.exe"),
+        mock.patch(f"{__name__}.validate_runtime", side_effect=broken),
+        contextlib.suppress(SystemExit),
+    ):
+        main()
+    check(not state.exists(), "a launch that ended left its pid behind")
+
+
+def _check_lock() -> None:
+    from unittest import mock
+
+    with (
+        mock.patch("ctypes.windll") as windows,
+        mock.patch(f"{__name__}._kill_leftover_instances"),
+    ):
+        windows.kernel32.WaitForSingleObject.side_effect = [0x102, 0]
+        check(acquire_instance_lock(), "a launch that ended by itself was still in the way")
+        release_instance_lock()
+
+
+def _check_pins(tmp: Path) -> None:
+    from unittest import mock
+
+    # The real verify_installed.py, against pins that only pip fails.
+    pins = tmp / "requirements.txt"
+    pins.write_text("pip==0.0.1\n", encoding="utf-8")
+    with mock.patch(f"{__name__}.BACKEND", tmp):
+        _check_runtime(sys.executable)
+
+
+def _check_env(tmp: Path) -> None:
+    from unittest import mock
+
+    env_file = tmp / ".env"
+    for encoding in ("utf-8", "utf-16"):
+        env_file.write_text("=====\nOVERSEER_CHECK=1\n", encoding=encoding)
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(sys, "stderr", io.StringIO()) as said,
+            mock.patch("common.env._warn") as logged,
+        ):
+            load_env(env_file)
+            read = os.environ.get("OVERSEER_CHECK")
+        check(f"line 1 of {env_file}" in said.getvalue(), "a bad line went unsaid")
+        check(logged.called, "a bad line isn't in the log, which is all the window keeps")
+        check(encoding == "utf-16" or read == "1", "the line after a divider was lost")
+    with (
+        mock.patch.object(Path, "read_text", side_effect=PermissionError("held")),
+        mock.patch("common.jsonstore.time.sleep"),
+        mock.patch("common.env._say") as logged,
+    ):
+        load_env(tmp, env_file)
+    check(logged.call_count == 1, "a held file or a folder was read, or went unsaid")
+
+
+def _check_store(tmp: Path) -> None:
+    import threading
+    from unittest import mock
+
+    store = tmp / "store.json"
+    store.write_text("1", encoding="utf-8")
+    held = store.open(encoding="utf-8")
+    threading.Timer(0.3, held.close).start()
+    check(write_atomic(str(store), 2, prefix=".store-"), "a file briefly held lost a save")
+    check(store.read_text(encoding="utf-8") == "2")
+    with (
+        mock.patch("common.jsonstore.json.load", side_effect=PermissionError("bad sector")),
+        mock.patch("common.jsonstore.time.sleep"),
+    ):
+        from common import read_json
+
+        check(read_json(str(store), 3) == 3, "a store on a bad sector stopped its reader")
+    check(not store.exists() and len(list(tmp.glob("store.json.unreadable-*"))) == 1)
+
+
+def _check_ports() -> None:
+    from unittest import mock
+
+    with (
+        mock.patch(f"{__name__}._kill_our_stale", return_value=False),
+        mock.patch(f"{__name__}._port_holders", return_value=set()),
+        mock.patch(f"{__name__}._any_port", return_value=40000),
+    ):
+        for preferred in (7878, 65535):
+            with mock.patch(f"{__name__}._port_free", side_effect=lambda port: port == 40000):
+                check(choose_port(preferred, "bridge") == 40000, "reserved ports ended the launch")
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        check(not _port_free(taken.getsockname()[1]), "a port in use read as free")
+    check(_port_free(_any_port()), "Windows' own pick wasn't free")
+
+
+def _check_ends() -> None:
+    from unittest import mock
+
+    for status in (CANT_START, 1):
+        said = None
+        try:
+            with mock.patch(f"{__name__}._tell"):
+                die("VG-TEST-001", "Only a check.", status=status)
+        except SystemExit as ended:
+            said = ended.code
+        check(said == status, "the window can't tell a launch that never worked")
+
+    brief = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    handle = present(open_process(brief.pid))
+    brief.communicate(b"\n")
+    check(first_to_end(handle) == 0, "a process that ended was still waited on")
+
+
+def _check_own_backend(tmp: Path) -> None:
+    import shutil
+    from unittest import mock
+
+    # Every file the backend writes is beside its code, so a copy of the code
+    # leaves the owner's alone. It ends with its stdin, also when this is killed.
+    left_out = shutil.ignore_patterns("data", "__pycache__", ".env*")
+    shutil.copytree(BACKEND, tmp / "backend", ignore=left_out)
+    shutil.copy(ROOT / "VERSION", tmp)
+    code = (
+        "import os, sys, cards, valapi\n"
+        "valapi.get = cards.art = lambda *_asked: None\n"
+        "import app\n"
+        "app.start()\n"
+        "sys.stdin.read()\n"
+        "os._exit(0)"
+    )
+    launch = secrets.token_hex(8)
+    proc = subprocess.Popen(
+        [resolve_python(), "-c", code],
+        cwd=tmp / "backend",
+        env={
+            **os.environ,
+            "WS_PORT": str(_any_port()),
+            "OVERSEER_LAUNCH_ID": launch,
+            "DATA_SOURCE": "demo",
+            "LOCALAPPDATA": str(tmp),
+        },
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
     )
     try:
-        check(
-            wait_bridge(_launch, 45),
-            "the launcher did not recognise a backend it started itself",
-        )
+        with mock.patch(f"{__name__}.OVERSEER_DIR", tmp / ".overseer"):
+            check(
+                wait_bridge(launch, 45),
+                "the launcher did not recognise a backend it started itself",
+            )
     finally:
-        _proc.terminate()
         try:
-            _proc.wait(timeout=10)
+            proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
-            _proc.kill()
-        if _kept is not None:
-            _bridge_path.write_bytes(_kept)
-        elif _bridge_path.exists():
-            _bridge_path.unlink()
+            _end(proc.pid)
+            proc.wait()
 
+
+def _self_check() -> None:
+    import logging
+    import tempfile
+    from unittest import mock
+
+    logging.disable()
+    with tempfile.TemporaryDirectory() as made:
+        tmp = Path(made)
+        with mock.patch(f"{__name__}.OVERSEER_DIR", tmp):
+            for checks in (
+                _check_bridge,
+                _check_stamp,
+                _check_crash,
+                _check_main,
+                _check_pins,
+                _check_env,
+                _check_store,
+            ):
+                checks(tmp)
+            _check_lock()
+    _check_ports()
+    _check_ends()
+    with tempfile.TemporaryDirectory() as made:
+        _check_own_backend(Path(made))
     print("run self-check OK (a launch recognises its own backend)")
+
+
+if __name__ == "__main__" and "--self-check" in sys.argv:
+    _self_check()
     raise SystemExit(0)
 
 if __name__ == "__main__":

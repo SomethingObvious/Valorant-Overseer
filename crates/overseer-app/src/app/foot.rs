@@ -1,11 +1,13 @@
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{self, colour, motion, size, space};
 
+use super::keys::Hint;
+use super::{Overseer, Screen, VERSION};
 use crate::board::GUTTER;
 use crate::panel;
 use crate::settings::Quality;
-use overseer_ui::{self, Face, caps_text, colour, size, space};
-
-use super::{Hint, Overseer, SAID, Screen, VERSION};
 
 const LAMP_WIDE: f32 = 6.0;
 
@@ -14,13 +16,13 @@ impl Overseer {
     /// green when this is the newest version and yellow when a newer one is
     /// out. A click on the yellow one opens its page, and Never Show Again
     /// beside it stops the daily look.
-    fn notices(&self, armed: bool) -> Vec<(&'static str, Hint, egui::Color32, String)> {
+    fn notices(&self, armed: bool) -> Vec<(String, Hint, egui::Color32, String)> {
         let updates = &self.settings.updates;
         let mut notices = Vec::new();
         if updates.update_light {
             if let Some(newest) = crate::update::newer(updates, VERSION) {
                 notices.push((
-                    "Update Available",
+                    "Update Available".to_owned(),
                     Hint::Release,
                     colour::WARN,
                     format!(
@@ -32,14 +34,15 @@ impl Overseer {
                         "Click Again to Stop Checking"
                     } else {
                         "Never Show Again"
-                    },
+                    }
+                    .to_owned(),
                     Hint::Quiet,
                     colour::TEXT_FAINT,
                     "Stops the daily look for updates. Settings turns it back on.".to_owned(),
                 ));
             } else if crate::update::current(updates, VERSION) {
                 notices.push((
-                    "Up to Date",
+                    "Up to Date".to_owned(),
                     Hint::Updates,
                     colour::TEXT_FAINT,
                     format!("You have {VERSION}, the newest. Overseer asks GitHub once a day."),
@@ -48,10 +51,29 @@ impl Overseer {
         }
         if matches!(self.hotkey, Some(Err(_))) {
             notices.push((
-                "Overlay Key Unavailable",
+                "Overlay Key Unavailable".to_owned(),
                 Hint::OverlayKey,
                 colour::WARN,
                 "Overseer couldn't listen for the overlay's key, so it can't come up in game. Click to see why.".to_owned(),
+            ));
+        }
+        if let Some((file, _)) = self.files.trouble.first() {
+            let count = self.files.trouble.len();
+            let about: Vec<_> = self
+                .files
+                .trouble
+                .iter()
+                .map(|(_, about)| about.as_str())
+                .collect();
+            notices.push((
+                if count == 1 {
+                    format!("Couldn't Read {file}")
+                } else {
+                    format!("Couldn't Read {count} Files")
+                },
+                Hint::Files,
+                colour::WARN,
+                format!("{} Click to open the folder.", about.join("\n")),
             ));
         }
         notices
@@ -60,15 +82,11 @@ impl Overseer {
     fn newer(
         &self,
         ui: &Ui,
-        painter: &egui::Painter,
-        rect: Rect,
+        (painter, rect): (&egui::Painter, Rect),
+        armed: bool,
         clicked: &mut Option<Hint>,
     ) -> f32 {
         let mut right = rect.right() - GUTTER;
-        let now = ui.input(|i| i.time);
-        let armed = self
-            .quieting
-            .is_some_and(|at| now - at < crate::lineups::ARMED);
         for (text, hint, tint, about) in self.notices(armed) {
             let font = Face::Display.at(size::MICRO);
             let lamp = match hint {
@@ -81,16 +99,16 @@ impl Overseer {
             } else {
                 0.0
             };
-            let wide = overseer_ui::caps_width(painter, text, font.clone()) + lead;
+            let wide = overseer_ui::text::caps_width(painter, &text, font.clone()) + lead;
             let area = Rect::from_min_max(
                 pos2(right - wide - space::SM, rect.top() + 2.0),
                 pos2(right + space::SM, rect.bottom()),
             );
             let hit = ui
-                .interact(area, ui.id().with(("newer-release", text)), Sense::click())
+                .interact(area, ui.id().with(("newer-release", hint)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(&about);
-            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
             let ink = if hit.hovered() {
                 colour::TEXT_STRONG
             } else {
@@ -106,7 +124,7 @@ impl Overseer {
                 painter,
                 pos2(right, rect.center().y),
                 Align2::RIGHT_CENTER,
-                text,
+                &text,
                 font,
                 ink,
             );
@@ -119,17 +137,22 @@ impl Overseer {
         right - space::SM
     }
 
+    fn saying(&self, ctx: &egui::Context) -> bool {
+        self.said
+            .as_ref()
+            .is_some_and(|(_, at, span)| motion::still_up(ctx, *at, *span))
+    }
+
     fn status(&self, ui: &Ui, painter: &egui::Painter, rect: Rect, right: f32) -> f32 {
-        let bad = self.unreadable.0;
+        let bad = self.feed.unreadable.0;
         let mut right = right;
         let tier = (self.quality() == Quality::Efficient).then_some("Efficient");
-        let now = ui.input(|i| i.time);
-        let copied = panel::copied(ui.ctx()).map(|name| format!("Copied {name}"));
+        let copied = panel::card::copied(ui.ctx()).map(|name| format!("Copied {name}"));
         let said = self
             .said
             .as_ref()
-            .filter(|(_, at)| now - at < SAID)
-            .map(|(words, _)| words.as_str());
+            .filter(|_| self.saying(ui.ctx()))
+            .map(|(words, ..)| words.as_str());
         for (text, tint) in [
             (said, colour::TEXT),
             (copied.as_deref(), colour::ALLY),
@@ -147,10 +170,20 @@ impl Overseer {
                 Face::Display.at(size::MICRO),
                 tint,
             );
+            if said == Some(text) {
+                let id = ui.id().with("said");
+                ui.interact(drawn, id, Sense::hover())
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+                // Read out as it comes up, without being moved to.
+                let _live = ui.ctx().accesskit_node_builder(id, |node| {
+                    node.set_live(egui::accesskit::Live::Polite);
+                });
+            }
             if tint == colour::WARN {
                 let why = format!(
-                    "{bad} updates from the backend couldn't be read. If the board stops changing, run install.bat in Overseer's folder to repair it. {}",
-                    self.unreadable.1.as_deref().unwrap_or_default()
+                    "{} from the backend couldn't be read. If the board stops changing, download Valorant-Overseer-Setup.exe from Overseer's page on GitHub and run it again. {}",
+                    panel::count(bad, "update"),
+                    self.feed.unreadable.1.as_deref().unwrap_or_default()
                 );
                 let _why = ui
                     .interact(drawn, ui.id().with("unreadable"), Sense::hover())
@@ -180,7 +213,7 @@ impl Overseer {
         })
     }
 
-    pub(super) fn footer(&self, ui: &mut Ui) -> Option<Hint> {
+    pub(super) fn footer(&mut self, ui: &mut Ui) -> Option<Hint> {
         let (rect, _response) =
             ui.allocate_exact_size(vec2(ui.available_width(), space::XXL), Sense::hover());
         if !ui.is_rect_visible(rect) {
@@ -204,15 +237,21 @@ impl Overseer {
         );
 
         let mut clicked = None;
-        let right = self.newer(ui, &painter, rect, &mut clicked);
+        let armed = crate::controls::is_armed(ui.ctx(), &mut self.quieting);
+        // In a narrow window there is only room for one or the other.
+        let right = if self.saying(ui.ctx()) {
+            rect.right() - GUTTER
+        } else {
+            self.newer(ui, (&painter, rect), armed, &mut clicked)
+        };
         let right = self.status(ui, &painter, rect, right);
 
         let mut x = rect.left() + GUTTER;
         for (key, what, hint) in self.hints() {
             let font = Face::Display.at(size::MICRO);
-            let wide = overseer_ui::keycap_width(&painter, key)
+            let wide = overseer_ui::widgets::keycap_width(&painter, key)
                 + space::SM
-                + overseer_ui::caps_width(&painter, what, font.clone());
+                + overseer_ui::text::caps_width(&painter, what, font.clone());
             if x + wide > right {
                 break;
             }
@@ -232,7 +271,8 @@ impl Overseer {
             if hit.clicked() {
                 clicked = Some(hint);
             }
-            x = overseer_ui::keycap(&painter, pos2(x, rect.center().y), key).right() + space::SM;
+            x = overseer_ui::widgets::keycap(&painter, pos2(x, rect.center().y), key).right()
+                + space::SM;
             let after = caps_text(
                 &painter,
                 pos2(x, rect.center().y),

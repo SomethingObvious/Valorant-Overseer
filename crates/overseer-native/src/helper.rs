@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -22,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
     PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP,
 };
+
+use windows_core::w;
 
 use crate::Area;
 use crate::video::Clip;
@@ -56,7 +59,10 @@ pub fn serve(parent: isize) -> i32 {
     let thread = unsafe {
         let _aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _apartment = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
+        // The exe loads this library on its first call, and Windows N without
+        // the Media Feature Pack doesn't have it.
+        if LoadLibraryW(w!("mfplat.dll")).is_err() || MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err()
+        {
             return 1;
         }
         // Makes the thread's message queue, so a post to it can't be lost.
@@ -85,7 +91,11 @@ pub fn serve(parent: isize) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut clips: HashMap<u32, Shown> = HashMap::new();
     loop {
-        let busy = clips.values().any(|c| c.settling || c.clip.playing());
+        let busy = clips.values().any(|c| {
+            // Last, as a clip can fail between here and the report.
+            let untold = || c.clip.failed() && !c.told.failure;
+            c.settling || c.clip.waiting() || c.clip.playing() || untold()
+        });
         // SAFETY: waits on this thread's own queue, then hands each of its
         // messages to the window it is for, the documented message loop.
         unsafe {
@@ -180,6 +190,7 @@ fn obey(
 }
 
 fn report(id: u32, shown: &mut Shown, out: &mut impl Write) {
+    shown.clip.catch_up();
     if !shown.told.size
         && let Some([wide, tall]) = shown.clip.size()
     {

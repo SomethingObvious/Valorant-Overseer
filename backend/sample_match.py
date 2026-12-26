@@ -12,10 +12,9 @@ import past_games
 import sample_data
 import valapi
 from agents import resolve_agent
+from board import assemble_player, finalize, side_now
 from career import career_summary, form_streak
-from live_match import assemble_player, finalize
-from smurf import compute_smurf
-from vconstants import GAMEMODES, MAPS, STATES, party_color, rank_from_tier
+from vconstants import GAMEMODES, MAPS, STATES, rank_from_tier
 
 _SKINS = [
     "Prime",
@@ -143,10 +142,7 @@ def _intel(
         games = rng.randint(2, 6)
         wins[map_name] = [rng.randint(0, games), games]
     return {
-        "topAgents": [
-            {"agent": a, "games": n, "role": (resolve_agent(a) or {}).get("role")}
-            for a, n in played
-        ],
+        "topAgents": [{"agentId": a, "games": n} for a, n in played],
         "form": form,
         "streak": form_streak(form),
         "mapWins": wins,
@@ -179,16 +175,6 @@ def _figures(rng: random.Random, around: int, *, smurf: bool) -> dict[str, Any]:
 
 
 def _row(rng: random.Random, figures: dict[str, Any], **known: Any) -> dict[str, Any]:
-    smurf, why = compute_smurf(
-        level=figures["level"],
-        peak_tier=figures["peak"],
-        rank_tier=figures["tier"],
-        kd=figures["kd"],
-        win_rate=figures["winRate"],
-        games=figures["games"],
-        kd_matches=5,
-        hs=float(figures["hs"]),
-    )
     return assemble_player(
         rank_tier=figures["tier"],
         rr=rng.randint(0, 99),
@@ -203,8 +189,6 @@ def _row(rng: random.Random, figures: dict[str, Any], **known: Any) -> dict[str,
         peak_act=f"V{rng.randint(25, 26)} Act {rng.randint(1, 5)}",
         title=rng.choice(_TITLES),
         player_card=valapi.player_card(rng.choice(_CARDS)),
-        smurf=smurf,
-        smurf_reasons=why,
         **known,
     )
 
@@ -229,7 +213,7 @@ def generate(seed: int = 7) -> dict[str, Any]:
     me = people["Blue", 0]["puuid"]
     parties: dict[str, dict[str, Any]] = {}
     for number, (team, members) in enumerate((("Blue", (0, 1, 2)), ("Red", (0, 1))), 1):
-        tag = {"id": sample_data.fake_puuid(rng), "color": party_color(0, ours=team == "Blue")}
+        tag = {"id": sample_data.fake_puuid(rng)}
         for n in members:
             parties[people[team, n]["puuid"]] = {**tag, "number": number}
     smurfs = {("Blue", 1), ("Red", 1)}
@@ -282,14 +266,17 @@ def generate_pregame(seed: int = 7) -> dict[str, Any]:
         p.update(
             agent=None,
             agentId=None,
-            agentPortrait=None,
-            agentArt=None,
             agentColor=None,
             role=None,
             selection="",
         )
     board.update(
         players=players,
+        teams={mine: board["teams"][mine]},
+        teamStats={mine: board["teamStats"][mine]},
+        winProb=None,
+        side=side_now("PREGAME", mine, "competitive", None),
+        lockProgress={"locked": 2, "total": len(players)},
         state="PREGAME",
         stateLabel=STATES["PREGAME"],
         score=None,
@@ -303,7 +290,7 @@ def generate_lobby(seed: int = 7) -> dict[str, Any]:
     rng = random.Random(seed * 31 + 5)
     size = rng.randint(2, 5)
     around = rng.randint(11, 24)
-    party = {"id": "lobby", "color": party_color(0, ours=True), "number": 1, "size": size}
+    party = {"id": "lobby", "number": 1, "size": size}
     players = [
         _row(
             rng,
@@ -411,12 +398,14 @@ def career(puuid: str, tier: int | None = None, rr: int | None = None) -> dict[s
         )
         if delta is not None:
             before = rr_after - delta
+            matches[-1]["rrMoved"] = delta
             tier_after += before // 100
             rr_after = before % 100
             if tier_after < 3:
                 tier_after, rr_after = 3, 0
             elif tier_after > 27:
                 tier_after = 27
+            matches[-1]["rankBefore"] = rank_from_tier(tier_after)["name"]
     rating = [
         {
             "matchId": m["matchId"],
@@ -426,6 +415,8 @@ def career(puuid: str, tier: int | None = None, rr: int | None = None) -> dict[s
             "rrAfter": m["rrAfter"],
             "rrDelta": m["rrDelta"],
             "rankAfter": m["rankAfter"],
+            "rrMoved": m.get("rrMoved"),
+            "rankBefore": m.get("rankBefore"),
         }
         for m in matches
         if m["tierAfter"]

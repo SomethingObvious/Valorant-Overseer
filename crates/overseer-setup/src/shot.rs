@@ -99,7 +99,7 @@ fn every_step_is_unchanged() {
     let mut harness = Harness::builder()
         .with_size(vec2(720.0, 420.0))
         .build_ui_state(|ui, state: &mut Scene| draw(ui, state), Scene::Blank);
-    overseer_ui::install_fonts(&harness.ctx);
+    overseer_ui::fonts::install_fonts(&harness.ctx);
     harness
         .ctx
         .set_style_of(egui::Theme::Dark, overseer_ui::style());

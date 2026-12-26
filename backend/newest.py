@@ -9,6 +9,7 @@ from typing import Any
 import overseerlog
 import requests
 from common.check import check
+from common.riot import own_headers
 
 LOG = overseerlog.get_logger("backend")
 
@@ -32,8 +33,9 @@ def newest() -> str | None:
             allow_redirects=False,
             timeout=5,
             headers={"User-Agent": "Valorant-Overseer"},
+            auth=own_headers,
         )
-    except requests.RequestException as e:
+    except OSError as e:
         LOG.info("could not ask which release is newest: %r", e)
         return None
     if answer.status_code not in _REDIRECTS:
@@ -42,8 +44,10 @@ def newest() -> str | None:
 
 
 def _self_check() -> None:
+    import logging
     from unittest import mock
 
+    logging.disable()
     page = _RELEASES + "tag/"
     check(version(page + "v2.10.0") == "2.10.0")
     check(version(page + "v02.1.0") == "2.1.0")

@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::{App, CreationContext, Frame};
 use egui::{Align2, CentralPanel, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use overseer_ui::chrome::{self, Button};
-use overseer_ui::{Face, art, caps_at, caps_text, colour, shape, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::{caps_at, caps_text};
+use overseer_ui::{art, colour, shape, size, space};
 
 use crate::plan::{self, Finding, REGIONS, Survey};
 use crate::run::{self, Line, Running};
@@ -24,7 +27,14 @@ pub(crate) struct Wizard {
     running: Option<Running>,
     log: Vec<String>,
     outcome: Option<bool>,
+    /// When a close was last refused because the installer was working.
+    refused: Option<Instant>,
 }
+
+/// How long after a refused close another one stops the installer.
+const AGAIN: Duration = Duration::from_secs(10);
+/// A close this soon after the first is the same double click.
+const SAME_CLICK: Duration = Duration::from_millis(500);
 
 impl std::fmt::Debug for Wizard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -37,7 +47,7 @@ impl std::fmt::Debug for Wizard {
 
 impl Wizard {
     pub(crate) fn new(cc: &CreationContext<'_>, root: PathBuf, carried: Option<PathBuf>) -> Self {
-        overseer_ui::install_fonts(&cc.egui_ctx);
+        overseer_ui::fonts::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         cc.egui_ctx
             .set_style_of(egui::Theme::Dark, overseer_ui::style());
@@ -51,6 +61,43 @@ impl Wizard {
             running: None,
             log: Vec::new(),
             outcome: None,
+            refused: None,
+        }
+    }
+
+    /// Refuses the first close while the installer works, since it dies halfway
+    /// with its output pipe. One that hangs can still be ended by a second.
+    fn closing(&mut self, ctx: &egui::Context) {
+        if !self.installing() || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let since = self.refused.map(|at| at.elapsed());
+        if since.is_some_and(|since| (SAME_CLICK..AGAIN).contains(&since))
+            && self.running.as_ref().is_some_and(Running::stop)
+        {
+            return;
+        }
+        if since.is_some_and(|since| (SAME_CLICK..AGAIN).contains(&since)) {
+            let told =
+                "  ! Setup can't be stopped during this step. Wait a moment, then try again.";
+            if self.log.last().is_none_or(|line| line != told) {
+                self.log.push(told.to_owned());
+            }
+        }
+        if since.is_none_or(|since| since >= AGAIN) {
+            self.refused = Some(Instant::now());
+            self.log.push("  ! Setup is still working. Close it again in the next 10 seconds to stop it, which leaves the install unfinished.".to_owned());
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    }
+
+    fn open(&mut self, ctx: &egui::Context) {
+        match run::open(&self.root) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.log.push(format!(
+                "  x Couldn't open Overseer: {e}. An antivirus may be blocking overseer.exe."
+            )),
         }
     }
 
@@ -71,11 +118,21 @@ impl Wizard {
         }
     }
 
+    const fn installing(&self) -> bool {
+        self.running.is_some() && self.outcome.is_none()
+    }
+
+    fn look_again(&mut self) {
+        self.survey = plan::survey(&self.root, self.carried.is_some());
+        self.region = self.survey.region.unwrap_or(self.region);
+    }
+
     fn begin(&mut self, ctx: &egui::Context) {
         let region = REGIONS.get(self.region).map_or("na", |r| r.0);
         let waker = ctx.clone();
         self.log.clear();
         self.outcome = None;
+        self.refused = None;
         self.running = Some(run::start(
             &self.root,
             region,
@@ -87,8 +144,13 @@ impl Wizard {
 }
 
 impl App for Wizard {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
+    // eframe calls this for a minimized window too, and `ui` only for one on screen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         self.pump();
+        self.closing(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         let chrome = egui::Frame::NONE.fill(colour::BG);
         let pressed = Panel::top("head")
             .exact_size(HEAD)
@@ -116,16 +178,11 @@ impl App for Wizard {
                         Action::Choose => self.step = Step::Choose,
                         Action::Back => self.step = Step::Look,
                         Action::Install => self.begin(ui.ctx()),
-                        Action::Open => {
-                            run::open(&self.root);
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
+                        Action::Open => self.open(ui.ctx()),
                         Action::Close => {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        Action::Recheck => {
-                            self.survey = plan::survey(&self.root, self.carried.is_some());
-                        }
+                        Action::Recheck => self.look_again(),
                         Action::CopyLog => ui.ctx().copy_text(self.log.join("\n")),
                     }
                 }
@@ -174,7 +231,7 @@ pub(crate) fn header(ui: &mut Ui, step: Step) -> Option<Button> {
     let font = Face::Display.at(size::TITLE);
     let mut start = rect.left() + space::XL;
     if let Some(mark) = art::mark(ui.ctx()) {
-        let galley = painter.layout_job(overseer_ui::caps(
+        let galley = painter.layout_job(overseer_ui::text::caps(
             "Valorant",
             font.clone(),
             colour::TEXT_STRONG,
@@ -253,7 +310,7 @@ pub(crate) fn look(ui: &mut Ui, survey: &Survey) {
             }
             if survey.blocked() {
                 ui.add_space(space::LG);
-                overseer_ui::say(
+                overseer_ui::widgets::say(
                     ui,
                     space::XL,
                     colour::BAD,
@@ -348,20 +405,38 @@ pub(crate) fn install(ui: &mut Ui, log: &[String], outcome: Option<bool>) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for line in log {
-                    let (rect, _response) = ui
-                        .allocate_exact_size(vec2(ui.available_width(), space::XL), Sense::hover());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    log_line(ui.painter(), rect, line);
+                    log_line(ui, line);
                 }
             });
     });
 }
 
-fn log_line(painter: &egui::Painter, rect: Rect, line: &str) {
+fn log_line(ui: &mut Ui, line: &str) {
     let trimmed = line.trim_start();
-    let middle = rect.center().y;
+    let words = ["+ ", "x ", "! "]
+        .iter()
+        .find_map(|mark| trimmed.strip_prefix(mark));
+    let indent = if words.is_some() { space::XL } else { 0.0 };
+    let body = ui.painter().layout(
+        words.unwrap_or(trimmed).to_owned(),
+        Face::Body.at(size::MICRO + 1.0),
+        if words.is_some() {
+            colour::TEXT
+        } else {
+            colour::TEXT_DIM
+        },
+        ui.available_width() - indent,
+    );
+    let first = body.rows.first().map_or(0.0, |r| r.height());
+    let (rect, _response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), space::XL + body.size().y - first),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let middle = rect.top() + space::XL / 2.0;
     if let Some(step) = trimmed.strip_prefix("==> ") {
         let _step = caps_text(
             painter,
@@ -374,9 +449,6 @@ fn log_line(painter: &egui::Painter, rect: Rect, line: &str) {
         return;
     }
     let tint = tint_for(line);
-    let words = ["+ ", "x ", "! "]
-        .iter()
-        .find_map(|mark| trimmed.strip_prefix(mark));
     let mark = pos2(rect.left() + space::SM, middle);
     let ink = egui::Stroke::new(1.5, tint);
     match trimmed.get(..2) {
@@ -399,17 +471,10 @@ fn log_line(painter: &egui::Painter, rect: Rect, line: &str) {
         }
         _ => {}
     }
-    let indent = if words.is_some() { space::XL } else { 0.0 };
-    painter.text(
-        pos2(rect.left() + indent, middle),
-        Align2::LEFT_CENTER,
-        words.unwrap_or(trimmed),
-        Face::Body.at(size::MICRO + 1.0),
-        if words.is_some() {
-            colour::TEXT
-        } else {
-            colour::TEXT_DIM
-        },
+    painter.galley(
+        pos2(rect.left() + indent, middle - first / 2.0),
+        body,
+        colour::TEXT_DIM,
     );
 }
 
@@ -447,22 +512,26 @@ fn title(ui: &mut Ui, text: &str, about: &str) {
 }
 
 fn note(ui: &mut Ui, text: &str, tint: egui::Color32) {
-    let (rect, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), space::XL), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    ui.painter().text(
-        pos2(rect.left() + space::XL, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
+    let words = ui.painter().layout(
+        text.to_owned(),
         Face::Body.at(size::MICRO),
         tint,
+        space::XL.mul_add(-2.0, ui.available_width()),
     );
+    let first = words.rows.first().map_or(0.0, |r| r.height());
+    let (rect, _response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), space::XL + words.size().y - first),
+        Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let top = rect.top() + (space::XL - first) / 2.0;
+        ui.painter()
+            .galley(pos2(rect.left() + space::XL, top), words, tint);
+    }
 }
 
 fn option_row(ui: &mut Ui, name: &str, about: &str, chosen: bool) -> bool {
-    overseer_ui::choice(ui, name, about, chosen, true, false)
+    overseer_ui::widgets::choice(ui, name, about, chosen, true, false)
 }
 
 pub(crate) fn footer(
@@ -514,7 +583,7 @@ fn button(ui: &Ui, footer: Rect, label: &str, from_right: usize, enabled: bool) 
     let width = space::XL
         .mul_add(
             2.0,
-            overseer_ui::caps_width(ui.painter(), label, font.clone()),
+            overseer_ui::text::caps_width(ui.painter(), label, font.clone()),
         )
         .max(narrow);
     let height = space::XXL;
@@ -570,8 +639,93 @@ fn button(ui: &Ui, footer: Rect, label: &str, from_right: usize, enabled: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::tint_for;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use eframe::App as _;
+    use egui::ViewportCommand;
     use overseer_ui::colour;
+
+    use super::{Step, Wizard, tint_for};
+    use crate::plan::Survey;
+    use crate::run::{Line, Running};
+
+    fn wizard(running: Option<Running>) -> Wizard {
+        Wizard {
+            root: PathBuf::from("Z:/nowhere"),
+            carried: None,
+            survey: Survey::default(),
+            step: Step::Install,
+            region: 0,
+            running,
+            log: Vec::new(),
+            outcome: None,
+            refused: None,
+        }
+    }
+
+    /// What the window is told when `run` meets a close, as eframe runs a
+    /// minimized one: the logic alone, with no `ui`.
+    fn minimized(run: impl FnMut(&egui::Context)) -> Vec<ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.events.push(egui::ViewportEvent::Close);
+        let out = egui::Context::default().run_logic(&input, run);
+        out.viewport_commands
+            .into_values()
+            .flat_map(IntoIterator::into_iter)
+            .collect()
+    }
+
+    fn close(wizard: &mut Wizard) -> bool {
+        let mut frame = eframe::Frame::_new_kittest();
+        !minimized(|ctx| wizard.logic(ctx, &mut frame)).contains(&ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn a_minimized_setup_refuses_a_close_only_while_it_installs() {
+        let (running, tx) = Running::idle();
+        let mut wizard = wizard(Some(running));
+        assert!(!close(&mut wizard));
+        assert_eq!(wizard.log.len(), 1);
+        assert!(!close(&mut wizard), "the same double click");
+        assert_eq!(wizard.log.len(), 1);
+        // Nothing has been started yet that a second close could stop.
+        wizard.refused = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(!close(&mut wizard));
+        assert!(wizard.log.last().unwrap().contains("can't be stopped"));
+        tx.send(Line::Done(true)).unwrap();
+        assert!(close(&mut wizard), "it's done");
+    }
+
+    #[test]
+    fn trying_again_forgets_a_close_that_was_refused() {
+        let mut wizard = wizard(None);
+        wizard.refused = Some(Instant::now());
+        wizard.begin(&egui::Context::default());
+        assert_eq!(wizard.refused, None);
+    }
+
+    #[test]
+    fn looking_again_takes_the_region_it_finds() {
+        let root =
+            std::env::temp_dir().join(format!("overseer-setup-again-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend").join(".env"), "RIOT_REGION=eu\n").unwrap();
+        let mut wizard = wizard(None);
+        wizard.root.clone_from(&root);
+        wizard.look_again();
+        drop(std::fs::remove_dir_all(&root));
+        assert_eq!(wizard.region, 1);
+    }
+
+    #[test]
+    fn a_window_that_does_not_open_keeps_setup_on_screen() {
+        let mut wizard = wizard(None);
+        let told = minimized(|ctx| wizard.open(ctx));
+        assert!(told.is_empty());
+        assert!(wizard.log.iter().any(|line| line.starts_with("  x ")));
+    }
 
     #[test]
     fn the_log_reads_the_installers_own_marks() {

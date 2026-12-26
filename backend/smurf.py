@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, TypedDict
+from typing import NotRequired, TypedDict, Unpack
 
 from common.check import check
 from vconstants import rank_from_tier
@@ -44,115 +44,103 @@ def _row(label: str, value: str, note: str | None = None) -> Evidence:
     return {"label": label, "value": value, "note": note}
 
 
-def smurf_signals(
-    *,
-    level: int | None,
-    peak_tier: int | None,
-    rank_tier: int | None,
-    kd: float | None,
-    win_rate: float | None,
-    games: int | None,
-    kd_matches: int | None = None,
-    hs: float | None = None,
-    peak_act: str | None = None,
-) -> list[tuple[str, int, list[Evidence]]]:
-    """Every signal that fires, each with what it is worth and its evidence rows."""
-    reasons: list[tuple[str, int, list[Evidence]]] = []
-    lvl = level or 0
-    fresh = lvl > 0
-    peak = peak_tier or 0
-    now = rank_tier or 0
+class Signs(TypedDict):
+    """What is known of an account."""
+
+    level: int | None
+    peak_tier: int | None
+    rank_tier: int | None
+    kd: float | None
+    win_rate: float | None
+    games: int | None
+    kd_matches: NotRequired[int | None]
+    hs: NotRequired[float | None]
+    peak_act: NotRequired[str | None]
+
+
+# A signal's text, what it is worth, and its evidence rows.
+Signal = tuple[str, int, list[Evidence]]
+
+
+def _young(signs: Signs, under: int) -> int | None:
+    """Return the account's level when it is known and under a limit."""
+    level = signs["level"] or 0
+    return level if 0 < level < under else None
+
+
+def _peak_signal(signs: Signs) -> Signal | None:
+    peak, now = signs["peak_tier"] or 0, signs["rank_tier"] or 0
+    if not peak:
+        return None
     gap = peak - now if now >= 3 else 0
-    matches = kd_matches or 0
-    peak_row = _row("Peak", rank_from_tier(peak)["name"], peak_act) if peak else None
-    high_peak = fresh and lvl < _SMURF_LEVEL and peak >= _SMURF_PEAK_TIER
-    if high_peak and peak_row:
-        reasons.append(
-            (
-                f"Level {lvl}, peak {peak_row['value']}",
-                2,
-                [_row("Level", str(lvl), f"under {_SMURF_LEVEL}"), peak_row],
-            )
-        )
-    elif gap >= _SMURF_GAP and peak_row:
+    level = _young(signs, _SMURF_LEVEL)
+    name = rank_from_tier(peak)["name"]
+    peak_row = _row("Peak", name, signs.get("peak_act"))
+    if level and peak >= _SMURF_PEAK_TIER:
+        rows = [_row("Level", str(level), f"under {_SMURF_LEVEL}"), peak_row]
+        return f"Level {level}, peak {name}", 2, rows
+    if gap >= _SMURF_GAP:
+        rows = [peak_row, _row("Below Peak", str(gap), "ranks")]
         weight = 2 if gap >= _SMURF_GAP_STRONG else 1
-        reasons.append(
-            (
-                f"{gap} ranks below their peak of {peak_row['value']}",
-                weight,
-                [peak_row, _row("Below Peak", str(gap), "ranks")],
-            )
-        )
-    elif fresh and lvl < _SMURF_LEVEL and peak_row and gap >= _SMURF_GAP_TIERS:
-        reasons.append(
-            (
-                f"{gap} ranks below peak",
-                1,
-                [peak_row, _row("Below Peak", str(gap), f"ranks at level {lvl}")],
-            )
-        )
-    if kd is not None and kd >= _SMURF_KD and matches >= _SMURF_KD_MATCHES:
-        low = fresh and lvl < _SMURF_KD_LEVEL
-        said = f"K/D {kd} at level {lvl}" if low else f"K/D {kd} over {matches} games"
-        rows = [_row("K/D", f"{kd}", f"over {matches} games")]
-        if low:
-            rows.append(_row("Level", str(lvl), f"under {_SMURF_KD_LEVEL}"))
-        if kd >= _SMURF_KD_STRONG:
-            reasons.append((said, 2, rows))
-        elif low:
-            reasons.append((said, 1, rows))
-    if win_rate is not None and win_rate >= _SMURF_WR and (games or 0) >= _SMURF_WR_GAMES:
-        strong = win_rate >= _SMURF_WR_STRONG and (games or 0) >= _SMURF_WR_GAMES_STRONG
-        rows = [_row("Won", f"{round(win_rate)}%", f"of {games} games")]
-        if strong:
-            reasons.append((f"Won {win_rate}% of {games} games", 2, rows))
-        elif fresh and lvl < _SMURF_WR_LEVEL:
-            rows.append(_row("Level", str(lvl), f"under {_SMURF_WR_LEVEL}"))
-            reasons.append((f"Won {win_rate}% of {games} games", 1, rows))
-    if hs is not None and hs >= _SMURF_HS and matches >= _SMURF_KD_MATCHES:
-        reasons.append(
-            (
-                f"{round(hs)}% headshots",
-                1,
-                [_row("Headshots", f"{round(hs)}%", f"over {matches} games")],
-            )
-        )
-    return reasons
+        return f"{gap} ranks below their peak of {name}", weight, rows
+    if level and gap >= _SMURF_GAP_TIERS:
+        rows = [peak_row, _row("Below Peak", str(gap), f"ranks at level {level}")]
+        return f"{gap} ranks below peak", 1, rows
+    return None
 
 
-def smurf_evidence(**signs: Any) -> list[Evidence]:
+def _kd_signal(signs: Signs) -> Signal | None:
+    kd, matches = signs["kd"], signs.get("kd_matches") or 0
+    if kd is None or kd < _SMURF_KD or matches < _SMURF_KD_MATCHES:
+        return None
+    level = _young(signs, _SMURF_KD_LEVEL)
+    weight = 2 if kd >= _SMURF_KD_STRONG else 1
+    row = _row("K/D", f"{kd}", f"over {matches} games")
+    if level:
+        rows = [row, _row("Level", str(level), f"under {_SMURF_KD_LEVEL}")]
+        return f"K/D {kd} at level {level}", weight, rows
+    return (f"K/D {kd} over {matches} games", weight, [row]) if weight == 2 else None
+
+
+def _wins_signal(signs: Signs) -> Signal | None:
+    rate, games = signs["win_rate"], signs["games"] or 0
+    if rate is None or rate < _SMURF_WR or games < _SMURF_WR_GAMES:
+        return None
+    said = f"Won {rate}% of {games} games"
+    row = _row("Won", f"{round(rate)}%", f"of {games} games")
+    if rate >= _SMURF_WR_STRONG and games >= _SMURF_WR_GAMES_STRONG:
+        return said, 2, [row]
+    level = _young(signs, _SMURF_WR_LEVEL)
+    if level:
+        return said, 1, [row, _row("Level", str(level), f"under {_SMURF_WR_LEVEL}")]
+    return None
+
+
+def _headshot_signal(signs: Signs) -> Signal | None:
+    hs, matches = signs.get("hs"), signs.get("kd_matches") or 0
+    if hs is None or hs < _SMURF_HS or matches < _SMURF_KD_MATCHES:
+        return None
+    row = _row("Headshots", f"{round(hs)}%", f"over {matches} games")
+    return f"{round(hs)}% headshots", 1, [row]
+
+
+def _signals(signs: Signs) -> list[Signal]:
+    found = (_peak_signal(signs), _kd_signal(signs), _wins_signal(signs), _headshot_signal(signs))
+    return [signal for signal in found if signal]
+
+
+def smurf_evidence(**signs: Unpack[Signs]) -> list[Evidence]:
     """Return the signals as rows for the panel, each label once, in the order they fired."""
     seen: dict[str, Evidence] = {}
-    for _, _, rows in smurf_signals(**signs):
+    for _, _, rows in _signals(signs):
         for row in rows:
             seen.setdefault(row["label"], row)
     return list(seen.values())
 
 
-def compute_smurf(
-    *,
-    level: int | None,
-    peak_tier: int | None,
-    rank_tier: int | None,
-    kd: float | None,
-    win_rate: float | None,
-    games: int | None,
-    kd_matches: int | None = None,
-    hs: float | None = None,
-) -> tuple[bool, list[str]]:
+def compute_smurf(**signs: Unpack[Signs]) -> tuple[bool, list[str]]:
     """Return whether a player looks like a smurf, and the reasons why."""
-    signals = smurf_signals(
-        level=level,
-        peak_tier=peak_tier,
-        rank_tier=rank_tier,
-        kd=kd,
-        win_rate=win_rate,
-        games=games,
-        kd_matches=kd_matches,
-        hs=hs,
-    )
-    if not signals:
-        return False, []
+    signals = _signals(signs)
     score = sum(weight for _, weight, _ in signals)
     return score >= _SMURF_FLAG_SCORE, [text for text, _, _ in signals]
 

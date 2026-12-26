@@ -1,4 +1,4 @@
-//! What the bridge broadcasts, typed, with the names `backend/live_match.py`
+//! What the bridge broadcasts, typed, with the names `backend/board.py`
 //! uses. Every field is optional because Riot drops fields mid patch, and a
 //! gap is better than a panic.
 
@@ -45,7 +45,7 @@ pub struct WeaponSkin {
     pub skin: Option<Skin>,
 }
 
-/// A party Riot told us about.
+/// A party Riot told us about, in this game or the one before.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Party {
@@ -65,9 +65,6 @@ pub struct StackGuess {
     /// How many the app thinks are together.
     #[serde(deserialize_with = "number::whole")]
     pub size: Option<u32>,
-    /// How sure it is, as a percentage.
-    #[serde(deserialize_with = "number::whole")]
-    pub confidence: Option<u32>,
     /// How many lobbies the two accounts have shared.
     #[serde(deserialize_with = "number::whole")]
     pub shared: Option<u32>,
@@ -266,8 +263,10 @@ pub struct Player {
     /// than were asked for, so the count won't grow.
     pub history_done: bool,
     /// Why their count stops short of what was asked for, once nothing more
-    /// is coming: every game was found, or Riot stopped answering.
+    /// is coming: every game was found, or some couldn't be read.
     pub history_note: Option<String>,
+    /// The mode those matches were, when they were all one.
+    pub read_queue: Option<String>,
     /// The run they are on.
     pub streak: Option<Streak>,
     /// What they play most.
@@ -622,6 +621,8 @@ pub struct Board {
     pub side: Option<String>,
     /// Riot's id for the match, which changes when a new one starts.
     pub match_id: Option<String>,
+    /// The account signed in to the Riot Client, once known.
+    pub self_puuid: Option<String>,
     /// The team this account is on, so the board knows which block is ours.
     pub self_team: Option<String>,
     /// Everyone the backend could see, both teams once the match starts.

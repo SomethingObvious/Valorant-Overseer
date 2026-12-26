@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from itertools import combinations
 from typing import Any
 
 from common.check import check
@@ -49,66 +50,56 @@ def _pair_history(
     return shared, same
 
 
+def _flagged(
+    board: dict[str, Any], rosters: list[dict[str, Any]]
+) -> list[tuple[str, str, int, int]]:
+    """Return the pairs who share a side too often for luck, with how often they met."""
+    sides: dict[str, list[str]] = {}
+    for player in board.get("players") or []:
+        if isinstance(player, dict) and player.get("puuid") and player.get("team"):
+            sides.setdefault(player["team"], []).append(player["puuid"])
+    pairs = [pair for members in sides.values() for pair in combinations(members, 2)]
+    limit = FALSE_CALL_BUDGET / max(1, len(pairs))
+    flagged = []
+    for a, b in pairs:
+        shared, same = _pair_history(rosters, a, b, board.get("matchId"))
+        if same >= MIN_SHARED and _tail(same, shared, SAME_TEAM_ODDS) <= limit:
+            flagged.append((a, b, shared, same))
+    return flagged
+
+
 def likely_stacks(
     board: dict[str, Any], rosters: list[dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
     """Guess who queued together, keyed by puuid."""
-    sides: dict[str, list[str]] = {}
-    for player in board.get("players") or []:
-        if not isinstance(player, dict):
-            continue
-        puuid, team = player.get("puuid"), player.get("team")
-        if puuid and team:
-            sides.setdefault(team, []).append(puuid)
-
-    skip = board.get("matchId")
-
-    tests = sum(len(m) * (len(m) - 1) // 2 for m in sides.values())
-    limit = FALSE_CALL_BUDGET / max(1, tests)
-
-    flagged: list[tuple[str, str, float, int, int]] = []
-    for members in sides.values():
-        for i, a in enumerate(members):
-            for b in members[i + 1 :]:
-                shared, same = _pair_history(rosters, a, b, skip)
-                if shared < MIN_SHARED or same < MIN_SHARED:
-                    continue
-                p = _tail(same, shared, SAME_TEAM_ODDS)
-                if p <= limit:
-                    flagged.append((a, b, p, shared, same))
-
     groups: list[dict[str, Any]] = []
-    for a, b, p, shared, same in flagged:
-        touching = [g for g in groups if a in g["members"] or b in g["members"]]
-        if touching:
-            target = touching[0]
-            for other in touching[1:]:
-                target["members"] |= other["members"]
-                target["p"] = max(target["p"], other["p"])
-                target["shared"] = max(target["shared"], other["shared"])
-                target["same"] = max(target["same"], other["same"])
-                groups.remove(other)
-        else:
-            target = {"members": set(), "p": 0.0, "shared": 0, "same": 0}
-            groups.append(target)
-        target["members"] |= {a, b}
-        target["p"] = max(target["p"], p)
-        target["shared"] = max(target["shared"], shared)
-        target["same"] = max(target["same"], same)
+    for a, b, shared, same in _flagged(board, rosters):
+        pair = {"members": {a, b}, "shared": shared, "same": same}
+        touching = [g for g in groups if g["members"] & {a, b}]
+        if not touching:
+            groups.append(pair)
+            continue
+        # A pair can join two groups, which are then one.
+        target, *others = touching
+        for other in (*others, pair):
+            target["members"] |= other["members"]
+            target["shared"] = max(target["shared"], other["shared"])
+            target["same"] = max(target["same"], other["same"])
+        groups = [g for g in groups if g not in others]
 
     out: dict[str, dict[str, Any]] = {}
     for index, group in enumerate(groups):
         members = sorted(group["members"])
+        # An account listed twice is no party.
         if len(members) < 2:
             continue
         for puuid in members:
             out[puuid] = {
                 "id": f"guess-{index}",
                 "size": len(members),
-                "confidence": round(100 * (1 - float(group["p"]))),
                 "members": members,
-                "shared": int(group["shared"]),
-                "same": int(group["same"]),
+                "shared": group["shared"],
+                "same": group["same"],
             }
     return out
 
@@ -146,7 +137,6 @@ def _self_check() -> None:
 
     check(sorted(stacks) == ["b0", "b1", "b2"], stacks)
     check(stacks["b0"]["id"] == stacks["b2"]["id"], stacks)
-    check(stacks["b0"]["confidence"] >= 99, stacks["b0"])
 
     check("b3" not in stacks, stacks)
     check("b4" not in stacks, stacks)

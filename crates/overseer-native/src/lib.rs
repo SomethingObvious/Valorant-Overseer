@@ -14,19 +14,27 @@
 mod buttons;
 mod helper;
 mod machine;
+mod once;
 mod pick;
+mod port;
 mod remote;
 mod video;
 mod window;
 
-pub use buttons::{Buttons, Held, Press, listen};
+pub use buttons::{Buttons, Held, Press, listen, question_key};
 pub use helper::serve;
 pub use machine::{
-    animations, any_gpu, graphics_card, launch, local_day, memory, one_core, step_back, text_scale,
+    animations, any_gpu, graphics_card, launch, local_day, memory, on_every_core, one_core,
+    step_back, text_scale,
 };
+pub use once::{Claim, Signal, claim};
 pub use pick::{pick_pictures, take_pictures};
+pub use port::listeners;
 pub use remote::{Video, let_go};
-pub use window::{hidden, never_activate, set_window};
+pub use window::{
+    Screen, alert, come_forward, fill, fit, game_screen, hidden, hold_at, is_open, maximize,
+    never_activate, normal_place, put_back, room, set_window, unminimize,
+};
 
 /// A box in the window's client area, in physical pixels: left, top, right
 /// and bottom.

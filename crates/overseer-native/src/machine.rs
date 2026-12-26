@@ -126,7 +126,11 @@ fn gpus() -> Vec<usize> {
         (0..)
             .map_while(|at| factory.EnumAdapters1(at).ok())
             .filter_map(|adapter| adapter.GetDesc1().ok())
-            .filter(|desc| desc.Flags & software == 0)
+            // Windows lists its own renderer without the flag as well.
+            .filter(|desc| {
+                desc.Flags & software == 0
+                    && !String::from_utf16_lossy(&desc.Description).contains("Basic Render Driver")
+            })
             .map(|desc| desc.DedicatedVideoMemory)
             .collect()
     }
@@ -143,9 +147,9 @@ pub fn step_back() {
 ///
 /// The renderer starts a thread for every core it can see, and they spend
 /// more time waiting on each other than drawing. Measured here, a frame took
-/// 0.5 core-seconds on one core and 8.7 across sixteen. The backend is
-/// already running by then and keeps every core, though clip programs
-/// started later share the one. Anything else goes through [`launch`].
+/// 0.5 core-seconds on one core and 8.7 across sixteen. Clip programs started
+/// later share the one. The backend is started through [`on_every_core`] and
+/// anything else through [`launch`].
 pub fn one_core() {
     let (mut mine, mut all) = (0_usize, 0_usize);
     // SAFETY: the pseudo handle for this process, which needs no closing,
@@ -157,6 +161,24 @@ pub fn one_core() {
     let last = 1_usize << (usize::BITS - 1 - mine.leading_zeros());
     // SAFETY: as above, with a mask inside the one Windows gave.
     let _set = unsafe { SetProcessAffinityMask(GetCurrentProcess(), last) };
+}
+
+/// Runs `work` with every core allowed, for starting a program that
+/// shouldn't inherit the one [`one_core`] left this process.
+pub fn on_every_core<T>(work: impl FnOnce() -> T) -> T {
+    let (mut mine, mut all) = (0_usize, 0_usize);
+    // SAFETY: the pseudo handle for this process, which needs no closing,
+    // and two plain values for Windows to fill in.
+    let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &raw mut mine, &raw mut all) };
+    if read.is_err() || mine == all || all == 0 {
+        return work();
+    }
+    // SAFETY: as above, with the masks Windows gave.
+    let _set = unsafe { SetProcessAffinityMask(GetCurrentProcess(), all) };
+    let done = work();
+    // SAFETY: as above.
+    let _set = unsafe { SetProcessAffinityMask(GetCurrentProcess(), mine) };
+    done
 }
 
 /// Starts a program with every core and normal priority.
@@ -189,5 +211,6 @@ mod tests {
         let scale = super::text_scale();
         assert!((1.0..=2.25).contains(&scale), "{scale}");
         let _on = super::animations();
+        assert_eq!(super::on_every_core(|| 7), 7);
     }
 }

@@ -329,6 +329,11 @@ impl EpiIntegration {
 
         let close_requested = raw_input.viewport().close_requested();
 
+        // Overseer: no pass runs, so egui's clock would stay at the last one.
+        if let Some(time) = raw_input.time {
+            self.egui_ctx.input_mut(|i| i.time = time);
+        }
+
         let logic_output = self.egui_ctx.run_logic(&raw_input, |ctx| {
             profiling::scope!("App::logic");
             app.logic(ctx, &mut self.frame);

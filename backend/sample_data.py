@@ -137,7 +137,6 @@ def generate_player(puuid: str, match_count: int = 20) -> dict[str, Any]:
                 "date": (now - timedelta(hours=n * rng.uniform(5, 30))).isoformat(),
                 "result": result,
                 "roundsWon": won,
-                "roundsLost": lost,
                 "agent": main if rng.random() < 0.45 else rng.choice(others),
                 "stats": _line(rng, won + lost, skill),
                 "teammates": team,

@@ -1,5 +1,7 @@
 use egui::{Color32, Ui, pos2, vec2};
-use overseer_ui::{Face, caps_text, colour, size, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, size, space};
 
 use super::paint;
 
@@ -138,15 +140,21 @@ pub(crate) fn show(ui: &mut Ui, card: &Card<'_>) {
         Face::Display.at(size::MICRO),
         colour::TEXT_FAINT,
     );
-    let rect = row(ui, 26.0);
-    let _word = caps_text(
-        ui.painter(),
-        pos2(rect.left() + space::LG, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        card.word,
-        Face::Heavy.at(22.0),
-        colour::TEXT_STRONG,
-    );
+    let font = Face::Heavy.at(22.0);
+    if overseer_ui::text::caps_width(ui.painter(), card.word, font.clone()) > WIDE {
+        let word = overseer_ui::text::capitals(card.word);
+        paragraph(ui, &word, &font, colour::TEXT_STRONG, None);
+    } else {
+        let rect = row(ui, 26.0);
+        let _word = caps_text(
+            ui.painter(),
+            pos2(rect.left() + space::LG, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            card.word,
+            font,
+            colour::TEXT_STRONG,
+        );
+    }
     if !card.means.is_empty() {
         paragraph(
             ui,
@@ -223,16 +231,18 @@ fn paragraph(
     tint: Color32,
     numbers: Option<Color32>,
 ) {
-    let mut job = egui::text::LayoutJob::default();
-    for (piece, is_number) in paint::split_numbers(text) {
-        let ink = match numbers {
-            Some(bright) if is_number => bright,
-            _ => tint,
-        };
-        job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), ink));
-    }
-    job.wrap.max_width = WIDE;
-    let galley = ui.painter().layout_job(job);
+    let galley = numbers.map_or_else(
+        || overseer_ui::text::prose(ui.painter(), text, font.clone(), tint, WIDE),
+        |bright| {
+            let mut job = egui::text::LayoutJob::default();
+            for (piece, is_number) in paint::split_numbers(text) {
+                let ink = if is_number { bright } else { tint };
+                job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), ink));
+            }
+            job.wrap.max_width = WIDE;
+            ui.painter().layout_job(job)
+        },
+    );
     let rect = row(ui, galley.size().y + 2.0);
     ui.painter().galley(
         pos2(rect.left() + space::LG, rect.top() + 1.0),

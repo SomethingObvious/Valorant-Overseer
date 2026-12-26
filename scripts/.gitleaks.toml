@@ -14,9 +14,8 @@ description = "Build output, installed dependencies and the localhost chat certi
 paths = [
   # The Rust build tree is 750 MB of compiled dependencies, and scanning it
   # took the secret check from under a second to eleven. The pattern has to
-  # match a path separator and not anchor at the start, because the gate scans
-  # an absolute path and gitleaks reports what it was given. Anchored at ^ it
-  # matched nothing.
+  # match a path separator, because the folder is crates/target and the gate
+  # scans from the repository root.
   '''(^|[\/])target[\/]''',
   # Installed packages are not this repository's source, and a Python tree
   # contains every byte pattern there is. cryptography's own .pyi files trip

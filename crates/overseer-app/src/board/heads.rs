@@ -1,15 +1,17 @@
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::Board;
-use overseer_ui::{Face, caps_text, colour, space};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{colour, space};
 
-use super::Side;
 use super::grid::Grid;
-use super::paint;
+use super::{Place, Side, paint};
 use crate::sort::{Direction, Sort};
 
 pub(crate) const PLATE: f32 = 36.0;
 
-pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str) -> bool {
+/// The plate over a team. True when its worth-a-look chip is clicked.
+pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str, place: Place) -> bool {
     let (rect, _response) =
         ui.allocate_exact_size(vec2(ui.available_width(), PLATE), Sense::hover());
     ui.add_space(space::SM);
@@ -19,6 +21,8 @@ pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str) -> bool {
     let painter = ui.painter().clone();
     let (fill, title) = match side {
         Side::Enemy if team == super::EVERYONE => (colour::ENEMY, "The Lobby"),
+        Side::Enemy if super::observing(board) => (colour::ENEMY, "Red Team"),
+        Side::Ally if super::observing(board) => (colour::ALLY, "Blue Team"),
         Side::Enemy => (colour::ENEMY, "Enemy Team"),
         Side::Ally => (colour::ALLY, "Your Team"),
     };
@@ -36,7 +40,7 @@ pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str) -> bool {
     let flagged = board
         .players
         .iter()
-        .filter(|p| side == Side::Enemy && super::on(p, team) && p.smurf)
+        .filter(|p| super::rival(board, side) && super::on(p, team) && p.smurf)
         .count();
     if flagged > 0 {
         let chip = worth_chip(
@@ -45,20 +49,22 @@ pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str) -> bool {
             flagged,
         );
         taken = chip.right();
-        let hit = ui.interact(chip, ui.id().with(("worth", team)), Sense::click());
-        hit.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("{flagged} worth a look, show the next"),
-            )
-        });
-        if hit.hovered() {
-            tilted_chip(&painter, chip, colour::WARN.gamma_multiply(0.18), -2.0);
+        if place == Place::Window {
+            let hit = ui.interact(chip, ui.id().with(("worth", team)), Sense::click());
+            hit.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("{flagged} worth a look, show the next"),
+                )
+            });
+            if hit.hovered() {
+                tilted_chip(&painter, chip, colour::WARN.gamma_multiply(0.18), -2.0);
+            }
+            clicked = hit
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
         }
-        clicked = hit
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
     }
     let right = rect.width().mul_add(-0.006, rect.right()) - space::LG;
     taken = economy(
@@ -126,7 +132,11 @@ fn tilted_chip(painter: &egui::Painter, chip: Rect, fill: Color32, degrees: f32)
 
 fn worth_chip(painter: &egui::Painter, at: Pos2, flagged: usize) -> Rect {
     let text = format!("{flagged} Worth a Look");
-    let galley = painter.layout_job(overseer_ui::caps(&text, Face::Cut.at(10.5), colour::WARN));
+    let galley = painter.layout_job(overseer_ui::text::caps(
+        &text,
+        Face::Cut.at(10.5),
+        colour::WARN,
+    ));
     let chip = Rect::from_min_size(
         pos2(at.x, at.y - 10.0),
         vec2(space::MD.mul_add(2.0, galley.size().x), 20.0),
@@ -160,15 +170,19 @@ fn economy(
         .into_iter()
         .zip([1.5, -1.0])
     {
-        let who: Vec<&str> = board
+        let who: Vec<String> = board
             .players
             .iter()
             .filter(|p| super::on(p, team))
             .filter(|p| p.auto_tags.iter().any(|t| t.tag.as_deref() == Some(tag)))
-            .map(|p| super::shown_name(p).0)
+            // A wrap inside a name would put its end first.
+            .map(|p| overseer_ui::bidi::in_order(super::shown_name(p).0).replace(' ', "\u{a0}"))
             .collect();
         let said = format!("{} {word}", who.len());
-        let wide = space::MD.mul_add(2.0, overseer_ui::caps_width(painter, &said, font.clone()));
+        let wide = space::MD.mul_add(
+            2.0,
+            overseer_ui::text::caps_width(painter, &said, font.clone()),
+        );
         if who.is_empty() || end + wide > limit {
             continue;
         }
@@ -197,7 +211,7 @@ fn economy(
         }
         end = chip.right() + space::SM;
     }
-    end + space::SM
+    end
 }
 
 /// The side's averages, right to left: the win rate, the K/D and the
@@ -221,8 +235,8 @@ fn averages(
         ("Avg", stats.rank.clone()),
     ] {
         let Some(value) = value else { continue };
-        let needs = overseer_ui::caps_width(painter, &value, value_font.clone())
-            + overseer_ui::caps_width(painter, name, paint::label())
+        let needs = overseer_ui::text::caps_width(painter, &value, value_font.clone())
+            + overseer_ui::text::caps_width(painter, name, paint::label())
             + space::SM;
         if x - needs < limit {
             break;

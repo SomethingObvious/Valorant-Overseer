@@ -1,8 +1,13 @@
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use overseer_core::{Ability, Atlas, Kit};
-use overseer_ui::{Face, art, caps_text, colour, size, space};
+use overseer_core::{Ability, Atlas, Kit, Lineup};
+use overseer_ui::fonts::Face;
+use overseer_ui::text::caps_text;
+use overseer_ui::{art, colour, size, space};
 
-use super::{Draft, face, side::words};
+use super::areas;
+use super::draft::{Draft, Place};
+use super::faces::face;
+use super::side::words;
 use crate::controls::{self, Tone};
 
 pub(super) const ANY: &str = "Any Agent";
@@ -14,6 +19,7 @@ pub(super) const CLASSES: [(&str, &str); 3] =
     [("Sniper", "Operator"), ("LMG", "Odin"), ("Rifle", "Vandal")];
 
 const TILE: f32 = 38.0;
+const ICON: f32 = 14.0;
 const FOUND: usize = 12;
 const GUN_TILE: egui::Vec2 = vec2(112.0, 64.0);
 
@@ -90,14 +96,18 @@ fn choose(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft, main: Option<&str>) {
         }
     });
     if let Some(name) = picked {
-        let keeps = draft
-            .lineup
-            .ability
-            .as_deref()
-            .and_then(|a| owner_of(atlas, a))
-            .is_some_and(|(k, _)| name == ANY || k.name == name);
+        let keeps = name == draft.lineup.agent
+            || draft
+                .lineup
+                .ability
+                .as_deref()
+                .and_then(|a| owner_of(atlas, a))
+                .is_some_and(|(k, _)| name == ANY || k.name == name);
         if !keeps {
-            draft.lineup.ability = None;
+            change_ability(&mut draft.lineup, None);
+        }
+        if name != SPIKE && draft.lineup.stand.is_none() {
+            draft.placing = Place::Stand;
         }
         draft.lineup.agent = name;
         draft.choosing = false;
@@ -181,10 +191,10 @@ pub(super) fn utility(ui: &mut Ui, atlas: &Atlas, draft: &mut Draft) {
             let icon = ability
                 .icon
                 .as_deref()
-                .and_then(|path| art::file(ui.ctx(), path));
+                .and_then(|path| art::file_near(ui.ctx(), path, ICON));
             let on = draft.lineup.ability.as_deref() == Some(name.as_str());
             if controls::chip_with(ui, icon.as_ref(), &label, on).clicked() {
-                draft.lineup.ability = if on { None } else { Some(name) };
+                change_ability(&mut draft.lineup, (!on).then_some(name));
             }
         }
     });
@@ -216,7 +226,7 @@ pub(super) fn gun(ui: &mut Ui, draft: &mut Draft) {
                     rect.min + vec2(space::MD, space::SM),
                     pos2(rect.right() - space::MD, rect.bottom() - 22.0),
                 );
-                super::gun(painter, picture, (weapon, false), (ink, 0.0));
+                super::faces::gun(painter, picture, (weapon, false), (ink, 0.0));
                 let _class = caps_text(
                     painter,
                     pos2(rect.center().x, rect.bottom() - 12.0),
@@ -241,10 +251,22 @@ pub(super) fn gun(ui: &mut Ui, draft: &mut Draft) {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, class)
             });
             if response.clicked() {
-                draft.lineup.ability = (!on).then(|| class.to_owned());
+                change_ability(&mut draft.lineup, (!on).then(|| class.to_owned()));
             }
         }
     });
+}
+
+/// Another ability's points mean something else, except between two that only
+/// have more places they land.
+fn change_ability(lineup: &mut Lineup, to: Option<String>) {
+    let was = std::mem::replace(&mut lineup.ability, to);
+    if [&was, &lineup.ability]
+        .iter()
+        .any(|a| areas::spots(a.as_deref()).is_none())
+    {
+        lineup.points.clear();
+    }
 }
 
 fn every(atlas: &Atlas) -> impl Iterator<Item = (&Kit, &Ability)> {
@@ -256,4 +278,52 @@ fn every(atlas: &Atlas) -> impl Iterator<Item = (&Kit, &Ability)> {
 
 fn owner_of<'a>(atlas: &'a Atlas, ability: &str) -> Option<(&'a Kit, &'a Ability)> {
     every(atlas).find(|(_, a)| a.name.as_deref() == Some(ability))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_agent_after_the_spike_starts_with_where_you_stand() {
+        use egui_kittest::kittest::Queryable as _;
+        let atlas = overseer_core::Atlas {
+            agents: vec![overseer_core::Kit {
+                name: "Sova".to_owned(),
+                ..overseer_core::Kit::default()
+            }],
+            ..overseer_core::Atlas::default()
+        };
+        let mut draft = super::Draft::new("Ascent", Some(super::SPIKE));
+        draft.placing = super::Place::Land;
+        let mut shot = egui_kittest::Harness::builder().build_ui_state(
+            move |ui, (ready, draft): &mut (bool, super::Draft)| {
+                if *ready {
+                    super::choose(ui, &atlas, draft, None);
+                }
+            },
+            (false, draft),
+        );
+        overseer_ui::fonts::install_fonts(&shot.ctx);
+        shot.state_mut().0 = true;
+        shot.run();
+        shot.get_by_label("Sova").click();
+        shot.run();
+        assert_eq!(shot.state().1.lineup.agent, "Sova");
+        assert_eq!(shot.state().1.placing, super::Place::Stand);
+    }
+
+    #[test]
+    fn only_more_landings_outlive_a_change_of_ability() {
+        let after = |was: &str, to: &str| {
+            let mut lineup = overseer_core::Lineup {
+                ability: Some(was.to_owned()),
+                points: vec![[0.5, 0.4], [0.5, 0.6]],
+                ..overseer_core::Lineup::default()
+            };
+            super::change_ability(&mut lineup, Some(to.to_owned()));
+            lineup.points.len()
+        };
+        assert_eq!(after("Trapwire", "Sky Smoke"), 0);
+        assert_eq!(after("Sky Smoke", "High Tide"), 0);
+        assert_eq!(after("Sky Smoke", "Dark Cover"), 2);
+    }
 }

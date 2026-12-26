@@ -15,7 +15,7 @@ use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
 use crate::board::Board;
 
-const SPEAKS: u32 = 2;
+const SPEAKS: u32 = 3;
 
 const RETRY_BASE: Duration = Duration::from_millis(500);
 const RETRY_CEILING: Duration = Duration::from_secs(10);
@@ -35,6 +35,10 @@ const GREETING: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(75);
 #[cfg(test)]
 const SILENCE: Duration = Duration::from_secs(2);
+
+/// A turn of the loop this long means that the PC slept through it, and that
+/// isn't the backend's silence.
+const STOOD_STILL: Duration = Duration::from_secs(5);
 
 /// Where the connection has got to, in the words the header uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +279,10 @@ fn connect(path: &Path) -> Result<WebSocket<TcpStream>, String> {
     stream
         .set_read_timeout(Some(GREETING))
         .map_err(unanswered)?;
+    // A backend that hangs stops reading, and a send would wait for it.
+    stream
+        .set_write_timeout(Some(GREETING))
+        .map_err(unanswered)?;
     let (mut socket, _response) =
         tungstenite::client(request, stream).map_err(|e| format!("bridge not answering: {e}"))?;
 
@@ -311,7 +319,13 @@ fn pump<W: Fn()>(
     let mut live = false;
     let greeted = Instant::now();
     let mut heard = Instant::now();
+    let mut turned = heard;
     loop {
+        let now = Instant::now();
+        if now - turned > STOOD_STILL {
+            heard = now;
+        }
+        turned = now;
         if stop.try_recv().is_ok() {
             return Pumped::Stopped;
         }
@@ -506,7 +520,8 @@ mod tests {
     fn a_port_that_never_answers_is_given_up_on() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent.local_addr().unwrap().port();
-        let dir = std::env::temp_dir().join("overseer-bridge-silent");
+        let dir =
+            std::env::temp_dir().join(format!("overseer-bridge-silent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bridge.json");
         std::fs::write(&path, format!(r#"{{"wsPort":{port},"token":"stale"}}"#)).unwrap();
@@ -573,7 +588,7 @@ mod tests {
 
     #[test]
     fn a_token_less_file_is_refused() {
-        let dir = std::env::temp_dir().join("overseer-bridge-test");
+        let dir = std::env::temp_dir().join(format!("overseer-bridge-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bridge.json");
         std::fs::write(&path, r#"{"wsPort":7878,"token":""}"#).unwrap();

@@ -56,6 +56,7 @@ pub(crate) fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Res
         .with_tooltip("Valorant Overseer")
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .map_err(|why| why.to_string())?;
 

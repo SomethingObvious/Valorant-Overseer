@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -12,12 +15,14 @@ import requests
 import valapi
 from common.check import check
 from common.jsonstore import data_path
-from common.png import save_png
+from common.png import is_whole, save_png
 
 LOG = overseerlog.get_logger("backend")
 
 ART = Path(data_path("art"))
 _MEDIA = "media.valorant-api.com"
+# How long a saved picture goes before the server is asked for a redrawn one.
+_FRESH = 86400.0
 
 
 def slug(name: object) -> str:
@@ -26,16 +31,18 @@ def slug(name: object) -> str:
 
 
 def _keep(url: object, path: Path) -> bool:
-    if path.exists():
+    saved = path.stat().st_mtime if is_whole(path) else None
+    if saved is not None and 0 <= time.time() - saved < _FRESH:
         return True
     address = urlparse(str(url or ""))
     if address.scheme != "https" or address.netloc != _MEDIA:
-        return False
+        return saved is not None
     try:
-        save_png(str(url), path)
+        if not save_png(str(url), path, since=saved):
+            path.touch()
     except (requests.RequestException, OSError, ValueError) as e:
         LOG.warning("could not fetch %s: %r", url, e)
-        return False
+        return saved is not None
     return True
 
 
@@ -61,6 +68,44 @@ def fetch(kind: object, name: object) -> dict[str, Any]:
     return {"ok": False}
 
 
+def refresh() -> None:
+    """Ask for a redrawn copy of each saved picture, since the window only asks for missing ones."""
+    for kind, folder in (("agent", "agents"), ("map", "maps"), ("weapon", "weapons")):
+        for path in (ART / folder).glob("*.png"):
+            fetch(kind, path.stem)
+
+
+def _saves(url: str, path: Path) -> bool:
+    try:
+        return save_png(url, path)
+    except OSError:
+        return False
+
+
+def _check_saved(out: Path) -> None:
+    from unittest import mock
+
+    from urllib3.exceptions import ReadTimeoutError
+
+    url = "http://localhost/a.png"
+    synced: list[bool] = []
+    answer = mock.Mock(status_code=200, content=b"\x89PNG")
+    reset = requests.ConnectionError("reset")
+    stalled = requests.ConnectionError(ReadTimeoutError(mock.Mock(), url, "stalled"))
+    for fault, asked in ((reset, 2), (requests.Timeout(), 1), (stalled, 1)):
+        with (
+            mock.patch.object(requests, "get", side_effect=fault) as got,
+            mock.patch("common.png._no_answer", {}),
+        ):
+            check(not _saves(url, out) and not _saves(url, out))
+            check(got.call_count == asked, (fault, got.call_count))
+    with (
+        mock.patch.object(requests, "get", return_value=answer),
+        mock.patch("common.png.os.fsync", side_effect=lambda _: synced.append(out.exists())),
+    ):
+        check(_saves(url, out) and synced == [False], "a picture wasn't synced before its rename")
+
+
 def _self_check() -> None:
     import tempfile
     from unittest import mock
@@ -77,11 +122,17 @@ def _self_check() -> None:
     ]
     maps = [{"displayName": "Newmap", "listViewIcon": "https://media.valorant-api.com/maps/m.png"}]
     fetched: list[str] = []
+    down: list[bool] = []
 
-    def fake_save(url: str, path: Path) -> None:
+    def fake_save(url: str, path: Path, since: float | None = None) -> bool:
+        if down:
+            raise requests.ConnectionError(url)
         fetched.append(url)
+        if since:
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"png")
+        path.write_bytes(b"png IEND")
+        return True
 
     def listed(path: str) -> Any:
         return maps if path == "maps" else agents
@@ -99,13 +150,30 @@ def _self_check() -> None:
     ):
         check(fetch("agent", "newcomer") == {"ok": True})
         check(fetch("agent", "newcomer") == {"ok": True} and len(fetched) == 2, "fetched once")
+        old = time.time() - 2 * _FRESH
+        portrait = Path(tmp) / "agents" / "newcomer.png"
+        os.utime(portrait, (old, old))
+        down.append(True)
+        check(fetch("agent", "newcomer") == {"ok": True}, "the saved picture stands in")
+        down.clear()
+        check(fetch("agent", "newcomer") == {"ok": True} and len(fetched) == 3, "asked again")
+        check(portrait.stat().st_mtime > old + 1, "and then left for a day")
+        os.utime(portrait, (old, old))
+        refresh()
+        check(len(fetched) == 4, "nothing asked for a redrawn picture")
+        portrait.write_bytes(bytes(40))
+        check(fetch("agent", "newcomer") == {"ok": True} and is_whole(portrait), "zeros stayed")
         check(fetch("agent", "elsewhere") == {"ok": False}, "only valorant-api's media host")
         check(fetch("map", "Newmap") == {"ok": True})
         check(fetch("weapon", "newgun") == {"ok": True})
         check(fetch("agent", "x" * 41) == {"ok": False})
         check(fetch("skin", "newcomer") == {"ok": False})
+    with tempfile.TemporaryDirectory() as tmp:
+        _check_saved(Path(tmp) / "a.png")
     print("art self-check OK (fetched once, one host, odd asks)")
 
 
 if __name__ == "__main__":
+    # What the checks make fail stays out of the logs in .overseer.
+    logging.disable()
     _self_check()

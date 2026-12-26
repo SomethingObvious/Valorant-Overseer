@@ -26,9 +26,6 @@ fn main() -> io::Result<()> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(io::Error::other)?);
     let ico = root.join("../../assets/overseer.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
-    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
-        return Ok(());
-    }
     let mut res = resources(&fs::read(&ico)?).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -45,6 +42,12 @@ fn main() -> io::Result<()> {
     let out = PathBuf::from(env::var("OUT_DIR").map_err(io::Error::other)?).join("icon.res");
     fs::write(&out, res)?;
     println!("cargo:rustc-link-arg-bins={}", out.display());
+    if name == "Valorant Overseer" {
+        // Windows N comes without this library, and only lineup clips need
+        // it. Loaded at the start, it would keep the window from opening.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:mfplat.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
     Ok(())
 }
 

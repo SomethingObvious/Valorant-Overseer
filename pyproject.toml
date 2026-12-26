@@ -65,7 +65,7 @@ ignore_missing_imports = true
 
 # The TLS adapter has to subclass requests' untyped one.
 [[tool.mypy.overrides]]
-module = "riot_client"
+module = "riot_web"
 disallow_subclassing_any = false
 
 # Domain words go here, never in an inline allow.

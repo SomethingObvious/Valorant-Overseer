@@ -82,14 +82,13 @@ def match_parties(
         before, who = meta["told"]
         groups = {**before, **groups}
         told |= who
-    sure = set(groups)
     meta["parties"] = {**meta.get("parties", {}), **_history_parties(list(team_of), team_of)}
     # In a custom match the whole lobby is one party, so there's no guess.
     if not custom:
         _add_earlier(groups, meta["parties"], told)
     if you.puuid:
         YOURS.update(next((ms for ms in groups.values() if you.puuid in ms), [you.puuid]))
-    return _tags(groups, sure), told
+    return _tags(groups), told
 
 
 def _add_earlier(
@@ -104,7 +103,7 @@ def _add_earlier(
             grouped.update(members)
 
 
-def _tags(groups: dict[str, list[str]], sure: set[str]) -> dict[str, dict[str, Any]]:
+def _tags(groups: dict[str, list[str]]) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for number, (party, members) in enumerate(groups.items(), 1):
         for m in members:
@@ -112,7 +111,6 @@ def _tags(groups: dict[str, list[str]], sure: set[str]) -> dict[str, dict[str, A
                 "id": party,
                 "number": number,
                 "size": len(members),
-                "earlier": party not in sure,
             }
     return found
 

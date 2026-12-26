@@ -45,7 +45,7 @@ pub struct WeaponSkin {
     pub skin: Option<Skin>,
 }
 
-/// A party Riot told us about.
+/// A party Riot told us about, in this game or the one before.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Party {
@@ -55,8 +55,6 @@ pub struct Party {
     /// How many of them there are.
     #[serde(deserialize_with = "number::whole")]
     pub size: Option<u32>,
-    /// Riot said so in an earlier game, and not about this one.
-    pub earlier: bool,
 }
 
 /// A party inferred from shared lobbies, for strangers whose party Riot hides.

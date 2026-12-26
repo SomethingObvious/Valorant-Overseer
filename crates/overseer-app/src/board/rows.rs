@@ -109,14 +109,13 @@ pub(crate) fn spoken(player: &Player) -> String {
             format!("K/D {kd:.2}")
         });
     }
-    if let Some((size, earlier)) = player
+    if let Some(size) = player
         .party
         .as_ref()
-        .and_then(|p| p.size.map(|size| (size, p.earlier)))
-        .filter(|&(n, _)| n > 1)
+        .and_then(|p| p.size)
+        .filter(|&n| n > 1)
     {
-        let maybe = if earlier { "maybe " } else { "" };
-        said.push(format!("{maybe}in a party of {size}"));
+        said.push(format!("in a party of {size}"));
     } else if let Some(size) = player
         .stack_guess
         .as_ref()

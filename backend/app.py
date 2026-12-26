@@ -48,13 +48,12 @@ import tags
 from agents import AGENTS
 from common import data_path, env_number, read_json, write_atomic
 from common.check import check
-from common.system import process_names
 from riot_chat import chat_presences, party_snapshot
 from riot_client import LocalAuth, RiotClient
 from riot_local import ClientNotReadyError
 from riot_log import GameNotStartedError
 from riot_web import trust_windows_roots
-from your_client import YourClient
+from your_client import YourClient, game_running
 
 import lineups
 
@@ -102,7 +101,7 @@ def _waiting_for(e: Exception) -> str | None:
         _GAME_WAIT.clear()
         return "riot"
     if isinstance(e, GameNotStartedError):
-        if not _game_running():
+        if not game_running():
             _GAME_WAIT.clear()
             return "game"
         now = time.monotonic()
@@ -154,14 +153,6 @@ def _add_met(board: dict[str, Any]) -> None:
     board.pop("partyTold", None)
 
 
-def _game_running() -> bool:
-    try:
-        return _GAME_EXE in process_names()
-    except Exception as e:
-        LOG.warning("could not list processes to look for VALORANT: %r", e)
-        return True
-
-
 def _client_notice() -> dict[str, Any]:
     if not LocalAuth.available():
         return {
@@ -181,7 +172,6 @@ _LAST_GOOD: dict[str, Any] = {"board": None, "at": 0.0, "notReady": False, "fail
 _HISTORY = {"failing": ""}
 _GAME_WAIT: dict[str, float] = {}
 _GAME_PATIENCE = 120.0
-_GAME_EXE = "valorant-win64-shipping.exe"
 _HOLD_SECS = 12
 # A match that nothing was heard of for this long is over.
 _MATCH_HOLD_SECS = 3600
@@ -341,7 +331,7 @@ def build_live(seed: int = 7, want_state: str | None = None) -> dict[str, Any]:
                     and LocalAuth.available()
                     # A client that nobody is signed in to fails the same way
                     # as one that doesn't answer.
-                    and _game_running()
+                    and game_running()
                 )
                 if held and last:
                     return {**last, "heldSince": _LAST_GOOD["at"], "reading": None}
@@ -448,7 +438,7 @@ _IN_ONE = "Finish this match first."
 
 def _busy() -> str | None:
     """Return what closing VALORANT now would interrupt, or None in the menus."""
-    if not _game_running():
+    if not game_running():
         return None
     # Asked of the client itself, since the last board can be old, or say
     # menus only because Riot didn't answer.
@@ -787,14 +777,14 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     _GAME_WAIT.clear()
     with (
         mock.patch.object(LocalAuth, "available", return_value=True),
-        mock.patch(f"{__name__}._game_running", return_value=True),
+        mock.patch(f"{__name__}.game_running", return_value=True),
         mock.patch(f"{__name__}.time.monotonic", side_effect=[1000.0, 1000.0 + _GAME_PATIENCE]),
     ):
         check(_waiting_for(GameNotStartedError()) == "game")
         check(_waiting_for(GameNotStartedError()) is None)
     with (
         mock.patch.object(LocalAuth, "available", return_value=True),
-        mock.patch(f"{__name__}._game_running", return_value=False),
+        mock.patch(f"{__name__}.game_running", return_value=False),
     ):
         check(_waiting_for(GameNotStartedError()) == "game" and not _GAME_WAIT, _GAME_WAIT)
     _GAME_WAIT["since"] = 0.0
@@ -840,7 +830,7 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     _party: dict[str, Any] = {"state": "DEFAULT"}
     with (
         mock.patch(f"{__name__}.LocalAuth"),
-        mock.patch(f"{__name__}._game_running", return_value=True) as _playing,
+        mock.patch(f"{__name__}.game_running", return_value=True) as _playing,
         mock.patch(f"{__name__}.chat_presences", return_value=[]),
         mock.patch(f"{__name__}.party_snapshot", return_value=_party),
         mock.patch(f"{__name__}.YourClient") as _reader,
@@ -902,7 +892,7 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
         mock.patch(f"{__name__}.YourClient", side_effect=OSError("wifi")),
         mock.patch(f"{__name__}._current_puuid", return_value=None),
         mock.patch(f"{__name__}.time.time", return_value=1e9),
-        mock.patch(f"{__name__}._game_running", return_value=True) as _playing,
+        mock.patch(f"{__name__}.game_running", return_value=True) as _playing,
     ):
         with mock.patch.object(LocalAuth, "available", return_value=True):
             for _on in ("INGAME", "PREGAME"):

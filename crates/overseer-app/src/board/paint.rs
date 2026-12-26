@@ -382,7 +382,7 @@ fn vivid(tint: Color32) -> Color32 {
 pub(crate) struct Spine {
     pub(crate) tint: Color32,
     pub(crate) size: u32,
-    /// Whether it's a guess, from a size alone or from an earlier game.
+    /// Whether it's a guess, from a size alone.
     pub(crate) guessed: bool,
     pub(crate) rows: (usize, usize),
 }
@@ -407,8 +407,7 @@ pub(crate) fn party_tints(members: &[&Player], side: Side) -> Vec<(u32, Color32)
 
 /// The party spines for a side, in the order its rows are drawn.
 // A party is a run of adjacent rows with one party number, so a sort can split
-// it. One known from an earlier game is drawn as a guess over the same runs. A
-// guess of a size alone covers one row, as nobody knows who it's with.
+// it. A guess of a size alone covers one row, as nobody knows who it's with.
 pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine> {
     let mut out: Vec<Spine> = Vec::new();
     for (i, player) in players.iter().enumerate() {
@@ -420,16 +419,14 @@ pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine
                 .find(|(n, _)| *n == number)
                 .map_or(colour::TEXT_FAINT, |(_, tint)| *tint);
             match out.last_mut() {
-                Some(run)
-                    if run.guessed == party.earlier && run.tint == tint && run.rows.1 + 1 == i =>
-                {
+                Some(run) if !run.guessed && run.tint == tint && run.rows.1 + 1 == i => {
                     run.rows.1 = i;
                     run.size = run.size.max(party.size.unwrap_or(0));
                 }
                 _ => out.push(Spine {
                     tint,
                     size: party.size.unwrap_or(0),
-                    guessed: party.earlier,
+                    guessed: false,
                     rows: (i, i),
                 }),
             }
@@ -484,9 +481,8 @@ pub(crate) fn spine(painter: &egui::Painter, spine: &Spine, rows: Rect) {
         3 => "Trio".to_owned(),
         n => format!("{n} stack"),
     };
-    let mark = if spine.guessed { "?" } else { "" };
     let font = Face::Display.at(size::LABEL);
-    for text in [format!("{word}{mark}"), format!("{}{mark}", spine.size)] {
+    for text in [word, spine.size.to_string()] {
         let long = overseer_ui::text::caps_width(painter, &text, font.clone());
         if 2.0f32.mul_add(run, long) + space::SM <= tab.height() {
             let galley = painter.layout_job(overseer_ui::text::caps(&text, font, ink));
@@ -564,29 +560,4 @@ pub(crate) const fn win(side: Side) -> Color32 {
 
 pub(crate) fn kd_heat(side: Side, kd: Option<f64>) -> Color32 {
     kd.map_or(colour::TEXT_FAINT, |v| heat(side, (v as f32 - 0.9) / 0.8))
-}
-
-#[cfg(test)]
-mod tests {
-    use overseer_core::{Party, Player};
-
-    use super::spines;
-
-    #[test]
-    fn a_party_from_an_earlier_game_is_drawn_as_a_guess() {
-        let row = |earlier| Player {
-            party: Some(Party {
-                number: Some(1),
-                size: Some(2),
-                earlier,
-            }),
-            ..Player::default()
-        };
-        let (known, old) = (row(false), row(true));
-        for (players, guessed) in [([&known, &known], false), ([&old, &old], true)] {
-            let drawn = spines(&players, &[]);
-            let tabs: Vec<bool> = drawn.iter().map(|tab| tab.guessed).collect();
-            assert_eq!(tabs, [guessed], "one tab for the two of them");
-        }
-    }
 }

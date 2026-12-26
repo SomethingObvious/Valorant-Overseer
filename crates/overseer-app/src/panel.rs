@@ -168,24 +168,14 @@ pub(crate) fn toggle(ui: &mut Ui, id: egui::Id, name: &str, count: usize) -> boo
 }
 
 fn group(ui: &mut Ui, player: &Player) {
-    if let Some((size, earlier)) = player
+    if let Some(size) = player
         .party
         .as_ref()
-        .and_then(|p| p.size.map(|size| (size, p.earlier)))
-        .filter(|(size, _)| *size > 1)
+        .and_then(|p| p.size)
+        .filter(|&n| n > 1)
     {
-        let (head, source) = if earlier {
-            ("Probably Together", "in an earlier game")
-        } else {
-            ("Party", "confirmed by Riot")
-        };
-        subheading(ui, head, colour::TEXT_DIM);
-        line(
-            ui,
-            &format!("{}, {source}", stack_word(size)),
-            colour::TEXT,
-            size::BODY,
-        );
+        subheading(ui, "Party", colour::TEXT_DIM);
+        line(ui, &stack_word(size), colour::TEXT, size::BODY);
         return;
     }
     let Some(guess) = player.stack_guess.as_ref() else {

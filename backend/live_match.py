@@ -591,6 +591,8 @@ def _check_match() -> None:
 
 
 def _check_chat_down() -> None:
+    from unittest import mock
+
     you, auth = _bare()
     everyone = ["me", "ex", "f1", "f2"]
     riot = _Match([{"Subject": s, "TeamID": "Red"} for s in everyone], "chat-1")
@@ -628,7 +630,7 @@ def _check_chat_down() -> None:
         made, by = rows(chat)
         check(made["partyTold"] == ["f1", "f2", "me"], (chat, made["partyTold"]))
         check(by["me"]["party"] is None, "a party from an earlier game, though you're alone")
-        check(by["f1"]["party"]["size"] == 2 and not by["f2"]["party"]["earlier"], (chat, by))
+        check(by["f1"]["party"]["size"] == 2, (chat, by))
     check(ranks_asked("f1"), "a rank waited")
 
     # Two friends still in the party of their last game, with two who may have
@@ -671,8 +673,11 @@ def _check_chat_down() -> None:
     board_cache.LOBBY.update(key=None, board=None)
     riot.here = {"httpStatus": 404}
     you.own_party([alone])
-    made, _ = rows([])
-    check(made["state"] == "MENUS" and "waiting" not in made, "chat being down closed the game")
+    with mock.patch("your_client.game_running", return_value=True) as is_open:
+        made, _ = rows([])
+        check(made["state"] == "MENUS" and "waiting" not in made, "chat being down closed the game")
+        is_open.return_value = False
+        check(rows([])[0].get("waiting") == "game", "the Riot Client alone passed for VALORANT")
     riot.here = {"MatchID": "chat-2"}
     check(rows([])[0]["state"] == "INGAME", "a match found while chat was down never showed")
 

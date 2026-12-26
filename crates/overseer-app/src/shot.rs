@@ -273,7 +273,6 @@ fn duo() -> overseer_core::Party {
     overseer_core::Party {
         number: Some(1),
         size: Some(2),
-        earlier: false,
     }
 }
 
@@ -357,7 +356,6 @@ fn smurf_ally() -> Player {
         party: Some(overseer_core::Party {
             number: Some(1),
             size: Some(2),
-            earlier: false,
         }),
         weapons: vec![overseer_core::WeaponSkin {
             weapon: Some("Vandal".to_owned()),
@@ -507,7 +505,6 @@ fn plain() -> Vec<Player> {
             party: Some(overseer_core::Party {
                 number: Some(1),
                 size: Some(2),
-                earlier: false,
             }),
             ..Player::default()
         },

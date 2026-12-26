@@ -10,6 +10,7 @@ import board_cache
 from common import console_logger
 from common.check import check
 from common.riot import decode_private, encode_private
+from common.system import process_names
 from lookups import RETRY_SECS, said_no
 from riot_chat import party_snapshot
 
@@ -41,6 +42,7 @@ PARTY: dict[str, Any] = {
     "owner": "",
 }
 _PARTY_SECS = 300.0
+_GAME_EXE = "valorant-win64-shipping.exe"
 _QUEUE: dict[str, Any] = {"at": 0.0, "data": None}
 
 _log = console_logger("reveal")
@@ -55,9 +57,19 @@ def settling(puuid: str) -> bool:
     )
 
 
+def game_running() -> bool:
+    """Whether VALORANT is open, or can't be looked for."""
+    try:
+        return _GAME_EXE in process_names()
+    except Exception as e:
+        _log(f"couldn't list processes to look for VALORANT: {e!r}")
+        return True
+
+
 def heard_lately() -> bool:
-    """Whether your presence was readable a moment ago, with chat down now."""
-    return 0 <= time.time() - PARTY["heard"] < board_cache.HOLD_SECS
+    """Whether VALORANT is open and your presence was readable a moment ago, with chat down now."""
+    # The Riot Client's chat is down for a while as it opens, with no game open.
+    return 0 <= time.time() - PARTY["heard"] < board_cache.HOLD_SECS and game_running()
 
 
 def decoded(private: Any) -> dict[str, Any]:
@@ -315,10 +327,13 @@ def _check_party() -> None:
     check(you.own_party(mine(2))[1] == ["me", "new"], "a swapped member was missed")
 
     SEEN["state"] = "MENUS"
-    check(you.own_party([{"puuid": "me"}])[0] == "pp", "a chat outage emptied the lobby")
-    check(you.own_party([{"puuid": "friend"}])[0] == "", "a closed game kept its party")
+    with mock.patch(f"{__name__}.game_running", return_value=True) as is_open:
+        check(you.own_party([{"puuid": "me"}])[0] == "pp", "a chat outage emptied the lobby")
+        check(you.own_party([{"puuid": "friend"}])[0] == "", "a closed game kept its party")
+        check(you.own_party([])[0] == "pp", PARTY)
+        is_open.return_value = False
+        check(you.own_party([])[0] == "", "a Riot Client that just opened kept the party")
     # Another account signs in while the party is still held.
-    check(you.own_party([])[0] == "pp", PARTY)
     other = YourClient(mock.Mock(puuid="other"))
     check(other.own_party([]) == ("", []), "the last account's party was shown")
     SEEN["state"] = ""

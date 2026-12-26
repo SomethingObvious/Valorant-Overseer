@@ -11,8 +11,10 @@ use overseer_ui::fonts::Face;
 use overseer_ui::text::caps_text;
 use overseer_ui::{self, colour, motion, size, space};
 
-use crate::board::{self, Asked};
+use crate::board::paint;
+use crate::board::{self, Asked, GUTTER};
 use crate::controls::{self, Tone};
+use crate::recap::{self, Recap, rank_name};
 
 const STEPS: [&str; 4] = ["Overseer", "Riot Client", "VALORANT", "Match"];
 
@@ -25,8 +27,8 @@ const LIVELY: f64 = 10.0;
 
 const AWAY: f64 = 300.0;
 
-/// How long the light takes to run along the line into the step being
-/// waited on, and its pip to pulse once, in seconds.
+/// How long the mark of the step being waited on takes to pulse once, in
+/// seconds.
 const BEAT: f64 = 1.2;
 
 struct Stage<'a> {
@@ -97,13 +99,16 @@ fn stage<'a>(
     }
 }
 
+/// Anything pressed, and the past game that was clicked.
+pub(super) type Pressed = (Option<Asked>, Option<String>);
+
 pub(super) fn empty(
     ui: &mut Ui,
     (status, board): (&Status, &Board),
     trouble: Option<(&str, &str)>,
-    fade: f32,
+    (fade, recap): (f32, &Recap<'_>),
     stopped: Option<bool>,
-) -> Option<Asked> {
+) -> Pressed {
     let stage = stage(status, board, trouble);
     let mut offers = Vec::new();
     if stopped.is_some_and(|s| s || matches!(status, Status::Lost(_))) {
@@ -121,58 +126,157 @@ pub(super) fn empty(
             format!("{}. {}", stage.title, stage.detail),
         )
     });
-    if room.height() < 210.0 {
+    if room.height() < LEAST {
         plain(ui, stage.title, stage.detail);
         let top = ui.cursor().top() + space::SM;
-        return offer(ui, room.center().x, top, &offers);
+        let count = offers.len() as f32;
+        let all = (200.0 + space::MD).mul_add(count, -space::MD);
+        return (offer(ui, room.center().x - all / 2.0, top, &offers), None);
     }
-    let (rect, _response) = ui.allocate_exact_size(room.size(), Sense::hover());
+    egui::ScrollArea::vertical()
+        .id_salt("waiting")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let asked = hero(ui, &stage, board, (fade, recap), &offers);
+            let mut game = None;
+            if !recap.games.is_empty() || recap.said.is_some() {
+                let margin = egui::Margin::symmetric(GUTTER as i8, space::XL as i8);
+                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                    motion::arrive(ui, egui::Id::new("waiting-recap"), 0.0, |ui| {
+                        game = recap::draw(ui, recap, board, f32::INFINITY).game;
+                    });
+                });
+            }
+            (asked, game)
+        })
+        .inner
+}
+
+/// The least height with room for the last map behind the words.
+const LEAST: f32 = 210.0;
+
+/// What is being waited on over the last map you played, with you beside it.
+fn hero(
+    ui: &mut Ui,
+    stage: &Stage<'_>,
+    board: &Board,
+    (fade, recap): (f32, &Recap<'_>),
+    offers: &[(Asked, &str)],
+) -> Option<Asked> {
+    let width = ui.available_width();
+    let game = recap.games.first();
+    let who = game
+        .and_then(crate::history::you)
+        .map(crate::history::stand_in);
+    let who = who.or_else(|| board.you.as_ref().map(|you| you.player.clone()));
+    let card = who
+        .as_ref()
+        .and_then(|p| overseer_ui::art::card(ui.ctx(), p.agent.as_deref()?))
+        .filter(|_| width >= CARD_FROM);
+    let painter = ui.painter().clone();
+    let beside = if card.is_some() {
+        width * CARD_MOST
+    } else {
+        0.0
+    };
+    let words = GUTTER.mul_add(-2.0, width - beside).min(560.0);
+    let title = titled(&painter, stage.title, words)?;
+    let sentence = painter.layout(
+        stage.detail.to_owned(),
+        Face::Body.at(size::BODY + 1.0),
+        colour::TEXT,
+        words,
+    );
+    let steps = space::XL + title.size().y + space::SM + sentence.size().y + space::XL;
+    let under = steps + STEP + space::XL;
+    let ends = if offers.is_empty() {
+        under
+    } else {
+        under + space::XXL + space::XL
+    };
+    let (rect, _response) =
+        ui.allocate_exact_size(vec2(width, (ends + space::SM).max(LEAST)), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let painter = ui.painter().clone();
-    let width = 440.0_f32.min(space::XXL.mul_add(-2.0, rect.width()));
-    let job = egui::text::LayoutJob::simple(
-        stage.detail.to_owned(),
-        Face::Body.at(size::BODY),
-        colour::TEXT_DIM,
-        space::XL.mul_add(-2.0, width),
+    let shade = [(0.0, 235), (0.45, 190), (0.75, 90), (1.0, 140)];
+    crate::header::band(
+        &painter,
+        rect,
+        game.and_then(|g| g.map.as_deref()),
+        170,
+        &shade,
     );
-    let sentence = painter.layout_job(job);
-    let plate = Rect::from_center_size(
-        pos2(
-            rect.center().x,
-            rect.top() + (rect.height() * 0.44).max(120.0),
-        ),
-        vec2(width, 54.0 + sentence.size().y + space::XL + 58.0),
-    );
-    board::paint::slab(&painter, plate, colour::BG_RAISED, 0.0, false);
+    if let Some(card) = card {
+        portrait(&painter, rect, &card, who.as_ref());
+    }
+    you(&painter, rect, board, recap, beside > 0.0);
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::LINE));
+
     let since = since(ui, stage.title);
     // The words fade in again whenever they change, and the steps light up
     // in turn, so the backend and Riot coming up read as progress.
-    let mut ink = painter.clone();
+    let mut ink = painter;
     if fade > 0.0 {
         ink.multiply_opacity(motion::eased(since as f32 / fade));
     }
-    words(
-        &ink,
-        plate,
-        stage.title,
-        sentence,
-        &since_text(since, fade == 0.0),
+    let at = rect.min + vec2(GUTTER, space::XL);
+    let below = at.y + title.size().y + space::SM;
+    ink.galley(at, title, colour::TEXT_STRONG);
+    ink.galley(pos2(at.x, below), sentence, colour::TEXT);
+    progress(
+        ui,
+        stage,
+        pos2(at.x, rect.top() + steps + STEP / 2.0),
+        (words, fade, since),
     );
+    offer(ui, at.x, rect.top() + under, offers)
+}
+
+/// The title at the largest size that fits `words`, or the smallest.
+fn titled(
+    painter: &egui::Painter,
+    title: &str,
+    words: f32,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    [40.0, 30.0, 24.0]
+        .map(|points| {
+            let font = Face::Heavy.at(points);
+            painter.layout_job(overseer_ui::text::caps(title, font, colour::TEXT_STRONG))
+        })
+        .into_iter()
+        .reduce(|big, small| if big.size().x <= words { big } else { small })
+}
+
+/// The steps from `at` and how long this one has been waited on, in up to
+/// `words` of width.
+fn progress(ui: &Ui, stage: &Stage<'_>, at: egui::Pos2, (words, fade, since): (f32, f32, f64)) {
+    let painter = ui.painter();
     let lit = ui.ctx().animate_value_with_time(
         egui::Id::new("empty-steps"),
         stage.step as f32,
         fade * 2.0,
     );
     let moving = fade > 0.0 && !stage.failed && since < LIVELY;
-    chain(
-        &painter,
-        plate,
+    let end = chain(
+        painter,
+        at,
         (lit, stage.step, stage.failed),
         moving.then_some(since),
     );
+    let clock = since_text(since, fade == 0.0);
+    let small = Face::Display.at(size::LABEL);
+    if end + overseer_ui::text::caps_width(painter, &clock, small.clone()) < at.x + words {
+        overseer_ui::text::caps_at(
+            painter,
+            pos2(end, at.y),
+            Align2::LEFT_CENTER,
+            &clock,
+            small,
+            colour::TEXT_DIM,
+        );
+    }
     // The clock only needs its next second, or its next minute after the
     // first, unless something is moving.
     let fading = fade > 0.0 && since < f64::from(fade);
@@ -183,22 +287,103 @@ pub(super) fn empty(
         motion::turn_over(step - since.rem_euclid(step))
     };
     ui.ctx().request_repaint_after(next);
-    offer(ui, plate.center().x, plate.bottom() + space::LG, &offers)
 }
 
-fn offer(ui: &mut Ui, x: f32, top: f32, offers: &[(Asked, &str)]) -> Option<Asked> {
+/// The width with room for your agent beside the words, and the most of it
+/// the card takes.
+const CARD_FROM: f32 = 700.0;
+const CARD_MOST: f32 = 0.42;
+/// The bound cards are this much wider than tall.
+const CARD_WIDE: f32 = 2.4;
+
+fn portrait(
+    painter: &egui::Painter,
+    hero: Rect,
+    card: &egui::TextureHandle,
+    who: Option<&overseer_core::Player>,
+) {
+    let wide = (hero.height() * CARD_WIDE).min(hero.width() * CARD_MOST);
+    let rect = Rect::from_min_max(pos2(hero.right() - wide, hero.top()), hero.max);
+    // The face is in the middle, so a card with less room loses both sides.
+    let whole = Rect::from_center_size(
+        rect.center(),
+        vec2(hero.height() * CARD_WIDE, hero.height()),
+    );
+    let shape = [
+        rect.left_top() + vec2(hero.height() * paint::LEAN, 0.0),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let tint = who.and_then(|p| overseer_ui::hex(p.agent_color.as_deref()));
+    let ground = overseer_ui::shape::blend(tint.unwrap_or(colour::BG_INSET), colour::BG, 0.55);
+    painter.add(egui::Shape::convex_polygon(
+        shape.to_vec(),
+        ground,
+        egui::Stroke::NONE,
+    ));
+    paint::paint_face(painter, card, whole, &shape, Color32::WHITE);
+    let foot = Rect::from_min_max(pos2(rect.left(), rect.center().y), rect.max);
+    painter.with_clip_rect(foot).add(egui::Shape::gradient_rect(
+        foot,
+        egui::Direction::TopDown,
+        [
+            colour::BG.gamma_multiply(0.0),
+            colour::BG.gamma_multiply(0.85),
+        ],
+    ));
+}
+
+/// Your name, rank and RR in the corner of your agent's card.
+fn you(painter: &egui::Painter, hero: Rect, board: &Board, recap: &Recap<'_>, room: bool) {
+    let Some(you) = board.you.as_ref().filter(|_| room) else {
+        return;
+    };
+    let right = hero.right() - GUTTER;
+    let line = hero.bottom() - space::XXL;
+    let heavy = |x: f32, y: f32, text: &str, points: f32| {
+        caps_text(
+            painter,
+            pos2(x, y),
+            Align2::RIGHT_CENTER,
+            text,
+            Face::Heavy.at(points),
+            colour::TEXT_STRONG,
+        )
+    };
+    let standing = recap::standing(board, recap.games).filter(|(tier, _)| *tier >= 3);
+    let name = board::shown_name(&you.player).0;
+    if let Some((tier, rr)) = standing {
+        let rr = caps_text(
+            painter,
+            pos2(right, line),
+            Align2::RIGHT_CENTER,
+            &format!("{rr} RR"),
+            Face::Display.at(size::BODY + 1.0),
+            colour::TEXT_STRONG,
+        );
+        let rank = heavy(rr.left() - space::MD, line, &rank_name(tier), 18.0);
+        let mark = pos2(rank.left() - space::MD - 13.0, line);
+        paint::emblem(painter, tier, mark, 26.0, 0.0);
+    }
+    let up = if standing.is_some() {
+        space::XXL + space::SM
+    } else {
+        0.0
+    };
+    let _name = heavy(right, line - up, name, 28.0);
+}
+
+/// The offers from `left`, one after another.
+fn offer(ui: &mut Ui, left: f32, top: f32, offers: &[(Asked, &str)]) -> Option<Asked> {
     let wide: f32 = 200.0;
-    let count = offers.len() as f32;
-    let all = wide.mul_add(count, space::MD * (count - 1.0).max(0.0));
     let mut asked = None;
     for (i, (what, label)) in offers.iter().enumerate() {
-        let left = (wide + space::MD).mul_add(i as f32, x - all / 2.0);
+        let left = (wide + space::MD).mul_add(i as f32, left);
         let spot = Rect::from_min_size(pos2(left, top), vec2(wide, space::XXL));
-        let pressed = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(spot), |ui| {
-                controls::button_wide(ui, label, (Tone::Plain, true), wide).clicked()
-            })
-            .inner;
+        // A child, so the page under this doesn't start from the button.
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+        let pressed = controls::button_wide(&mut child, label, (Tone::Plain, true), wide).clicked();
         if pressed {
             asked = Some(*what);
         }
@@ -266,95 +451,44 @@ pub(crate) fn kept_board(you: &Saved, tags: &crate::settings::TagSettings) -> Bo
     }
 }
 
-fn words(
-    painter: &egui::Painter,
-    plate: Rect,
-    title: &str,
-    sentence: std::sync::Arc<egui::Galley>,
-    clock: &str,
-) {
-    let _title = caps_text(
-        painter,
-        pos2(plate.left() + space::XL, plate.top() + 28.0),
-        Align2::LEFT_CENTER,
-        title,
-        Face::Heavy.at(24.0),
-        colour::TEXT_STRONG,
-    );
-    painter.galley(
-        pos2(plate.left() + space::XL, plate.top() + 52.0),
-        sentence,
-        colour::TEXT_DIM,
-    );
-    let line = plate.bottom() - 58.0;
-    let clock = caps_text(
-        painter,
-        pos2(plate.right() - space::XL, line),
-        Align2::RIGHT_CENTER,
-        clock,
-        Face::Display.at(size::MICRO),
-        colour::TEXT_FAINT,
-    );
-    painter.hline(
-        plate.left() + space::XL..=clock.left() - space::MD,
-        line,
-        (1.0, colour::LINE),
-    );
-}
+const STEP: f32 = 16.0;
 
+/// The steps in a row from `at`, each a mark and its name. Returns where the
+/// row ends, with room for what comes after it.
 fn chain(
     painter: &egui::Painter,
-    plate: Rect,
+    at: egui::Pos2,
     (lit, step, failed): (f32, usize, bool),
     since: Option<f64>,
-) {
-    let column = space::XL.mul_add(-2.0, plate.width()) / STEPS.len() as f32;
-    let middle = |at: usize| plate.left() + space::XL + column * (at as f32 + 0.5);
-    let (pips, names) = (plate.bottom() - 34.0, plate.bottom() - 14.0);
+) -> f32 {
     let beat = since.map(|s| (s / BEAT).fract() as f32);
-    for (at, name) in STEPS.into_iter().enumerate() {
-        let x = middle(at);
-        let done = (lit - at as f32).clamp(0.0, 1.0);
-        let waited_on = at == step;
-        if at > 0 {
-            let (from, to) = (middle(at - 1) + 12.0, x - 12.0);
-            painter.hline(
-                from..=to,
-                pips,
-                (1.5, colour::LINE.lerp_to_gamma(colour::ALLY, done * 0.6)),
-            );
-            if waited_on
-                && !failed
-                && let Some(t) = beat
-            {
-                let head = (to - from).mul_add(motion::eased(t), from);
-                painter.hline(
-                    (head - 14.0).max(from)..=head,
-                    pips,
-                    (2.0, colour::ALLY.gamma_multiply(t.mul_add(-0.5, 1.0))),
-                );
-            }
-        }
+    let mut x = at.x;
+    for (n, name) in STEPS.into_iter().enumerate() {
+        let done = (lit - n as f32).clamp(0.0, 1.0);
+        let waited_on = n == step;
         let look = match (waited_on, failed) {
             (true, true) => Pip::Failed,
             (true, false) => Pip::Waiting(beat),
             (false, _) => Pip::Done(done),
         };
-        pip(painter, pos2(x, pips), look);
-        let ink: Color32 = if waited_on {
+        let mark = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 12.0));
+        pip(painter, mark, look);
+        let ink = if waited_on {
             colour::TEXT_STRONG
         } else {
             colour::TEXT_FAINT.lerp_to_gamma(colour::TEXT, done)
         };
-        let _name = caps_text(
+        let named = caps_text(
             painter,
-            pos2(x, names),
-            Align2::CENTER_CENTER,
+            pos2(mark.right() + space::MD, at.y),
+            Align2::LEFT_CENTER,
             name,
-            Face::Display.at(size::MICRO),
+            Face::Display.at(size::LABEL + 1.0),
             ink,
         );
+        x = named.right() + space::XL + space::SM;
     }
+    x
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,38 +498,29 @@ enum Pip {
     Failed,
 }
 
-/// A step's pip at `centre`. The one being waited on is outlined, so it
-/// reads apart from the done ones even when nothing moves, and when it does
-/// move its fill fades and comes back once a beat as a ring goes out of it.
-fn pip(painter: &egui::Painter, centre: egui::Pos2, look: Pip) {
-    // Round, since the slanted pip is a game's result everywhere else.
-    let radius = 6.5;
+/// A step's mark. A done one is filled and the rest are outlines, so they
+/// read apart with nothing moving. The one being waited on fills and empties
+/// once a beat while it moves.
+fn pip(painter: &egui::Painter, mark: Rect, look: Pip) {
     let (fill, edge) = match look {
         Pip::Done(done) => (
-            colour::TEXT_FAINT
-                .lerp_to_gamma(colour::ALLY, done)
-                .gamma_multiply(0.65_f32.mul_add(done, 0.35)),
-            egui::Stroke::NONE,
+            colour::ALLY.gamma_multiply(done),
+            colour::EDGE.lerp_to_gamma(colour::ALLY, done),
         ),
-        Pip::Failed => (colour::ENEMY, egui::Stroke::NONE),
+        Pip::Failed => (colour::ENEMY, colour::ENEMY),
         Pip::Waiting(beat) => {
-            if let Some(t) = beat {
-                painter.circle_filled(
-                    centre,
-                    radius * t.mul_add(1.2, 1.0),
-                    colour::ALLY.gamma_multiply(0.35 * (1.0 - t)),
-                );
-            }
-            let solid = beat.map_or(0.5, |t| {
-                0.45_f32.mul_add((t * std::f32::consts::TAU).cos(), 0.55)
+            let full = beat.map_or(0.0, |t| {
+                0.5_f32.mul_add(-(t * std::f32::consts::TAU).cos(), 0.5)
             });
-            (
-                colour::ALLY.gamma_multiply(solid * 0.6),
-                egui::Stroke::new(1.5, colour::ALLY),
-            )
+            (colour::ALLY.gamma_multiply(full * 0.7), colour::ALLY)
         }
     };
-    painter.circle(centre, radius, fill, edge);
+    painter.add(paint::slant(mark, true, true, fill));
+    paint::outline(
+        painter,
+        paint::slanted(mark.shrink(0.75), true, true),
+        (1.5, edge),
+    );
 }
 
 fn plain(ui: &mut Ui, title: &str, detail: &str) {

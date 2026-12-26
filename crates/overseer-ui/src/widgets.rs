@@ -134,6 +134,9 @@ const MARKED: f32 = space::XL + 12.0;
 
 const ROW_CHOICE: f32 = 32.0;
 
+/// Narrower than this, a choice is in one of two columns.
+const HALF: f32 = 440.0;
+
 /// A choice's explanation wrapped, how far in it starts, and whether it goes beside the name.
 fn explanation(
     ui: &egui::Ui,
@@ -141,12 +144,24 @@ fn explanation(
     named: f32,
 ) -> (std::sync::Arc<egui::Galley>, f32, bool) {
     let end = 3.0f32.mul_add(-space::LG, ui.available_width());
-    let at = (MARKED + widest_name(ui, named)).max(190.0) + space::LG;
-    let beside = about.is_empty() || end - at >= NARROWEST;
+    // Half a page wide has no room to line up with the full rows.
+    let least = if ui.available_width() < HALF {
+        0.0
+    } else {
+        190.0
+    };
+    let at = (MARKED + widest_name(ui, named)).max(least) + space::LG;
+    let font = Face::Body.at(size::LABEL + 1.0);
+    let whole = ui
+        .painter()
+        .layout_no_wrap(about.to_owned(), font.clone(), colour::TEXT_FAINT)
+        .size()
+        .x;
+    let beside = whole <= end - at || end - at >= NARROWEST;
     let at = if beside { at } else { MARKED + space::LG };
     let galley = ui.painter().layout(
         about.to_owned(),
-        Face::Body.at(size::LABEL + 1.0),
+        font,
         colour::TEXT_FAINT,
         (end - at).max(1.0),
     );
@@ -166,15 +181,14 @@ fn widest_name(ui: &egui::Ui, named: f32) -> f32 {
     named.max(before)
 }
 
-/// The slanted pip that says a switch is on, `on`, or off, for anything
-/// else that is on or done, so the app says it one way.
+/// The mark that says a switch is on, `on`, or off, for anything else that is
+/// on or done, so the app says it one way.
 pub fn pip(painter: &egui::Painter, rect: egui::Rect, on: bool) {
     mark(painter, rect, on, false);
 }
 
-/// A tick box for a switch and a round dot for one of several, the marks
-/// every app uses for them. The slanted pip is kept for a game's result, so
-/// it only ever means one thing.
+/// A leaning tick box for a switch and a round dot for one of several. The
+/// tick is in it so it never reads as a game's result, which has none.
 fn mark(painter: &egui::Painter, pip: egui::Rect, on: bool, one_of: bool) {
     let centre = pip.center();
     let edge = Stroke::new(
@@ -192,9 +206,22 @@ fn mark(painter: &egui::Painter, pip: egui::Rect, on: bool, one_of: bool) {
         }
         return;
     }
-    let square = egui::Rect::from_center_size(centre, egui::vec2(14.0, 14.0));
+    let (half, lean) = (7.0, 1.5);
+    let corners = |inset: f32| {
+        let half = half - inset;
+        vec![
+            centre + egui::vec2(lean - half, -half),
+            centre + egui::vec2(lean + half, -half),
+            centre + egui::vec2(half - lean, half),
+            centre + egui::vec2(-half - lean, half),
+        ]
+    };
     if on {
-        painter.rect_filled(square, 2.0, colour::TEXT_STRONG);
+        painter.add(egui::Shape::convex_polygon(
+            corners(0.0),
+            colour::ALLY,
+            Stroke::NONE,
+        ));
         painter.add(egui::Shape::line(
             vec![
                 centre + egui::vec2(-3.5, 0.0),
@@ -204,7 +231,7 @@ fn mark(painter: &egui::Painter, pip: egui::Rect, on: bool, one_of: bool) {
             Stroke::new(1.75, colour::VOID),
         ));
     } else {
-        painter.rect_stroke(square.shrink(0.75), 2.0, edge, egui::StrokeKind::Inside);
+        painter.add(egui::Shape::closed_line(corners(0.75), edge));
     }
 }
 

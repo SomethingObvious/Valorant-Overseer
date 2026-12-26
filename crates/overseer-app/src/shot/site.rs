@@ -1,11 +1,10 @@
 //! The website's and the README's pictures, rendered at three times the size
-//! from the snapshots' board. They use a site lobby's names and numbers, so no
-//! real player's Riot ID is ever published. Run with `SITE_OUT=<folder> cargo
-//! test -p overseer-app site -- --ignored`, then crop and save them as WebP
-//! into `docs/assets/shots`. `SITE_ATLAS=<file>` adds the Lineups picture,
-//! from a JSON file with a map and an agent the way the backend's
-//! `lineup_store.overview()` gives them, since the minimap is fetched onto this
-//! machine.
+//! from the snapshots' board, with every player's numbers filled in. Run with
+//! `SITE_OUT=<folder> cargo test -p overseer-app site -- --ignored`, then crop
+//! and save them as WebP into `docs/assets/shots`. `SITE_ATLAS=<file>` adds the
+//! Lineups picture, from a JSON file with a map and an agent the way the
+//! backend's `lineup_store.overview()` gives them, since the minimap is fetched
+//! onto this machine.
 
 use egui::{Ui, Vec2, vec2};
 use egui_kittest::Harness;
@@ -21,37 +20,9 @@ use crate::lineups::Lineups;
 use crate::settings::{MapTurn, Quality, Settings};
 use crate::view;
 
-/// The snapshots' players as the site shows them: well-known pros' handles
-/// bent far enough that none is a real Riot ID, with the short custom tags
-/// most players set. The two flagged as Worth a Look keep invented names, so no real
-/// person reads as a smurf.
-const NAMES: [(&str, &str); 15] = [
-    ("NeonLock#VAL", SELECTED),
-    ("SilentEnt#GG", "Riftborn#0210"),
-    ("GhostDash#OCE", "Aspasito#777"),
-    ("FrostSpike#VAL", "Lessless#2211"),
-    ("DriftAim#GG", "Boastful#yuh"),
-    ("Day#9932", YOU),
-    ("AVeryLongNameIndeed#0000", "Demonwon#1337"),
-    ("DriftFrag#RR", "Zekkerz#zkn"),
-    ("SageDiff#EUW", "Sacymono#2403"),
-    ("SaltiSmySugar#OBAMA", YOU),
-    ("Xan#NA1", "ChronoKale#kale"),
-    ("SumsItUp#777", "f0rsook#1231"),
-    ("Spectre#GG", "Alfajores#7z"),
-    ("Pepsi Man#COLA", "CryoCellar#ice"),
-    ("Wanderlust#EUW", "Derkovic#003"),
-];
-
 const SELECTED: &str = "Vexlyn#4AM";
 
 const YOU: &str = "Tenzei#0505";
-
-fn renamed(text: &str) -> String {
-    NAMES
-        .iter()
-        .fold(text.to_owned(), |text, (from, to)| text.replace(from, to))
-}
 
 struct Line {
     name: &'static str,
@@ -658,7 +629,7 @@ fn shots() -> Vec<(&'static str, Vec2, Shot)> {
         Shot::Window(Box::new(
             Scene::of(Some(SELECTED))
                 .with(lobby())
-                .lived(career(&renamed(A_HISTORY))),
+                .lived(career(A_HISTORY)),
         ))
     };
     vec![
@@ -673,8 +644,7 @@ fn shots() -> Vec<(&'static str, Vec2, Shot)> {
             "history",
             vec2(1600.0, 955.0),
             Shot::History(Box::new(History::showing(
-                serde_json::from_str(&renamed(&past_games().to_string()))
-                    .expect("renaming keeps the JSON whole"),
+                serde_json::from_value(past_games()).expect("the fixture is the wire format"),
             ))),
         ),
         (
@@ -861,10 +831,6 @@ fn the_site_lobby_reads_like_a_real_match() {
         named.iter().all(|n| !n.contains([' ', '.'])),
         "handles have no spaces or periods: {named:?}"
     );
-    let left = |text: &str| NAMES.iter().filter(|(from, _)| text.contains(from)).count();
-    assert_eq!(named.iter().map(|n| left(n)).sum::<usize>(), 0);
-    assert_eq!(left(&renamed(A_HISTORY)), 0);
-    assert_eq!(left(&renamed(&past_games().to_string())), 0);
     let tiers: Vec<u32> = board.players.iter().filter_map(|p| p.rank_tier).collect();
     assert_eq!(tiers.len(), 10);
     let spread = tiers.iter().max().unwrap_or(&0) - tiers.iter().min().unwrap_or(&0);

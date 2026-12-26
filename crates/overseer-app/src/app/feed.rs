@@ -33,7 +33,11 @@ impl Overseer {
                 Event::Board(board) => {
                     let was = self.board.state.clone();
                     let was_on = self.board.map.clone();
+                    let was_up = in_lobby(&self.board);
                     self.take(*board);
+                    if !was_up && in_lobby(&self.board) {
+                        self.history.lobby_up(was.as_deref() == Some("INGAME"));
+                    }
                     if let Some(map) = self.board.map.as_deref()
                         && was_on.as_deref() != Some(map)
                     {
@@ -181,6 +185,11 @@ pub(super) fn me(board: &Board) -> Option<&str> {
 
 pub(super) fn playing(state: Option<&str>) -> bool {
     matches!(state, Some("PREGAME" | "INGAME"))
+}
+
+/// Whether the board has you in the menus, with or without a party.
+pub(super) fn in_lobby(board: &Board) -> bool {
+    !board.players.is_empty() && !playing(board.state.as_deref())
 }
 
 fn match_began(was: Option<&str>, now: Option<&str>) -> bool {

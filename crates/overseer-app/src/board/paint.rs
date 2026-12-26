@@ -34,6 +34,40 @@ pub(crate) fn double_rule(painter: &egui::Painter, x: std::ops::RangeInclusive<f
     );
 }
 
+/// A section's name with the double line after it, and `right` at the end of
+/// the line.
+pub(crate) fn heading(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    right: &str,
+    points: f32,
+) -> Rect {
+    let middle = rect.center().y;
+    let drawn = overseer_ui::text::caps_text(
+        painter,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        text,
+        Face::Heavy.at(points),
+        colour::TEXT_STRONG,
+    );
+    let mut end = rect.right();
+    if !right.is_empty() {
+        let said = overseer_ui::text::caps_text(
+            painter,
+            pos2(end, middle + 1.0),
+            Align2::RIGHT_CENTER,
+            right,
+            label(),
+            colour::TEXT_DIM,
+        );
+        end = said.left() - space::MD;
+    }
+    double_rule(painter, drawn.right() + space::MD..=end, middle + 1.0);
+    drawn
+}
+
 pub(crate) fn slant(rect: Rect, lead: bool, tail: bool, fill: Color32) -> Shape {
     Shape::convex_polygon(slanted(rect, lead, tail), fill, egui::Stroke::NONE)
 }
@@ -188,7 +222,7 @@ pub(crate) fn figure(painter: &egui::Painter, player: &Player, square: Rect, rim
     }
 }
 
-fn paint_face(
+pub(crate) fn paint_face(
     painter: &egui::Painter,
     face: &egui::TextureHandle,
     rect: Rect,
@@ -382,8 +416,6 @@ fn vivid(tint: Color32) -> Color32 {
 pub(crate) struct Spine {
     pub(crate) tint: Color32,
     pub(crate) size: u32,
-    /// Whether it's a guess, from a size alone.
-    pub(crate) guessed: bool,
     pub(crate) rows: (usize, usize),
 }
 
@@ -407,7 +439,8 @@ pub(crate) fn party_tints(members: &[&Player], side: Side) -> Vec<(u32, Color32)
 
 /// The party spines for a side, in the order its rows are drawn.
 // A party is a run of adjacent rows with one party number, so a sort can split
-// it. A guess of a size alone covers one row, as nobody knows who it's with.
+// it. A guess of a size alone gets no tab, as nobody knows who it's with, and
+// the panel says it instead.
 pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine> {
     let mut out: Vec<Spine> = Vec::new();
     for (i, player) in players.iter().enumerate() {
@@ -419,24 +452,16 @@ pub(crate) fn spines(players: &[&Player], tints: &[(u32, Color32)]) -> Vec<Spine
                 .find(|(n, _)| *n == number)
                 .map_or(colour::TEXT_FAINT, |(_, tint)| *tint);
             match out.last_mut() {
-                Some(run) if !run.guessed && run.tint == tint && run.rows.1 + 1 == i => {
+                Some(run) if run.tint == tint && run.rows.1 + 1 == i => {
                     run.rows.1 = i;
                     run.size = run.size.max(party.size.unwrap_or(0));
                 }
                 _ => out.push(Spine {
                     tint,
                     size: party.size.unwrap_or(0),
-                    guessed: false,
                     rows: (i, i),
                 }),
             }
-        } else if let Some(size) = player.stack_guess.as_ref().and_then(|g| g.size) {
-            out.push(Spine {
-                tint: colour::TEXT_FAINT,
-                size,
-                guessed: true,
-                rows: (i, i),
-            });
         }
     }
     for run in &mut out {
@@ -462,20 +487,11 @@ pub(crate) fn spine(painter: &egui::Painter, spine: &Spine, rows: Rect) {
         pos2(tab.right(), tab.bottom() - run),
         tab.left_bottom(),
     ];
-    let ink = if spine.guessed {
-        let edge = egui::Stroke::new(1.5, spine.tint);
-        let mut closed = corners.to_vec();
-        closed.push(corners[0]);
-        painter.extend(Shape::dashed_line(&closed, edge, 4.0, 3.0));
-        spine.tint
-    } else {
-        painter.add(Shape::convex_polygon(
-            corners.to_vec(),
-            spine.tint,
-            egui::Stroke::NONE,
-        ));
-        colour::BG
-    };
+    painter.add(Shape::convex_polygon(
+        corners.to_vec(),
+        spine.tint,
+        egui::Stroke::NONE,
+    ));
     let word = match spine.size {
         2 => "Duo".to_owned(),
         3 => "Trio".to_owned(),
@@ -485,11 +501,11 @@ pub(crate) fn spine(painter: &egui::Painter, spine: &Spine, rows: Rect) {
     for text in [word, spine.size.to_string()] {
         let long = overseer_ui::text::caps_width(painter, &text, font.clone());
         if 2.0f32.mul_add(run, long) + space::SM <= tab.height() {
-            let galley = painter.layout_job(overseer_ui::text::caps(&text, font, ink));
+            let galley = painter.layout_job(overseer_ui::text::caps(&text, font, colour::BG));
             let tall = galley.size().y;
             let at = pos2(tab.center().x - tall / 2.0, tab.center().y + long / 2.0);
             painter.add(
-                egui::epaint::TextShape::new(at, galley, ink)
+                egui::epaint::TextShape::new(at, galley, colour::BG)
                     .with_angle(-std::f32::consts::FRAC_PI_2),
             );
             return;

@@ -28,6 +28,7 @@ struct Scene {
     notes: Notes,
     career: Career,
     settings: Settings,
+    past: History,
     ready: bool,
 }
 
@@ -43,6 +44,7 @@ impl Scene {
                 welcome: Welcome::Seen,
                 ..Settings::default()
             },
+            past: History::default(),
             ready: true,
         }
     }
@@ -73,11 +75,20 @@ impl Scene {
         self
     }
 
+    fn played(self, past: History) -> Self {
+        Self { past, ..self }
+    }
+
     fn lived(self, career: Career) -> Self {
         Self { career, ..self }
     }
 }
 
+/// The site's lobby with the hard cases put in: somebody hidden, unranked, on a
+/// long name, or stopped after two games. The names are well-known pros' handles
+/// bent far enough that none is a real Riot ID, with the short custom tags most
+/// players set. The two flagged as Worth a Look keep invented names, so no real
+/// person reads as a smurf.
 pub(crate) fn sample() -> Board {
     let mut players = vec![smurf_ally(), smurf_enemy()];
     players.extend(plain());
@@ -134,7 +145,7 @@ fn more_allies() -> Vec<Player> {
     vec![
         Player {
             puuid: Some("h".to_owned()),
-            name: Some("DriftFrag#RR".to_owned()),
+            name: Some("Zekkerz#zkn".to_owned()),
             team: Some("Blue".to_owned()),
             agent: Some("Reyna".to_owned()),
             agent_color: Some("#D1548C".to_owned()),
@@ -151,7 +162,7 @@ fn more_allies() -> Vec<Player> {
         },
         Player {
             puuid: Some("i".to_owned()),
-            name: Some("SageDiff#EUW".to_owned()),
+            name: Some("Sacymono#2403".to_owned()),
             team: Some("Blue".to_owned()),
             agent: Some("Viper".to_owned()),
             agent_color: Some("#27AF75".to_owned()),
@@ -178,7 +189,7 @@ fn more_enemies() -> Vec<Player> {
     vec![
         Player {
             puuid: Some("f".to_owned()),
-            name: Some("GhostDash#OCE".to_owned()),
+            name: Some("Aspasito#777".to_owned()),
             team: Some("Red".to_owned()),
             agent: Some("Phoenix".to_owned()),
             agent_color: Some("#F5955B".to_owned()),
@@ -198,7 +209,7 @@ fn more_enemies() -> Vec<Player> {
         },
         Player {
             puuid: Some("g".to_owned()),
-            name: Some("FrostSpike#VAL".to_owned()),
+            name: Some("Lessless#2211".to_owned()),
             team: Some("Red".to_owned()),
             agent: Some("Yoru".to_owned()),
             agent_color: Some("#5A9FE1".to_owned()),
@@ -216,7 +227,7 @@ fn more_enemies() -> Vec<Player> {
         },
         Player {
             puuid: Some("j".to_owned()),
-            name: Some("DriftAim#GG".to_owned()),
+            name: Some("Boastful#yuh".to_owned()),
             team: Some("Red".to_owned()),
             agent: Some("Skye".to_owned()),
             agent_color: Some("#6AE2AF".to_owned()),
@@ -233,13 +244,13 @@ fn more_enemies() -> Vec<Player> {
             peak_rank: Some("Diamond 2".to_owned()),
             peak_rank_tier: Some(19),
             peak_act: Some("V25 Act 2".to_owned()),
-            auto_tags: drift_tags(),
+            auto_tags: save_tags(),
             ..Player::default()
         },
     ]
 }
 
-fn drift_tags() -> Vec<overseer_core::AutoTag> {
+fn save_tags() -> Vec<overseer_core::AutoTag> {
     vec![
         likely(
             "Save 75%",
@@ -316,7 +327,7 @@ fn met_before((words, score): Shared) -> overseer_core::Meeting {
 fn smurf_ally() -> Player {
     Player {
         puuid: Some("a".to_owned()),
-        name: Some("SilentEnt#GG".to_owned()),
+        name: Some("Riftborn#0210".to_owned()),
         team: Some("Blue".to_owned()),
         agent: Some("KAY/O".to_owned()),
         agent_color: Some("#4A6B8A".to_owned()),
@@ -396,7 +407,7 @@ fn smurf_ally() -> Player {
 fn smurf_enemy() -> Player {
     Player {
         puuid: Some("d".to_owned()),
-        name: Some("NeonLock#VAL".to_owned()),
+        name: Some("Vexlyn#4AM".to_owned()),
         team: Some("Red".to_owned()),
         agent: Some("Clove".to_owned()),
         agent_color: Some("#D1548C".to_owned()),
@@ -479,7 +490,7 @@ fn plain() -> Vec<Player> {
     vec![
         Player {
             puuid: Some("b".to_owned()),
-            name: Some("Day#9932".to_owned()),
+            name: Some("Tenzei#0505".to_owned()),
             team: Some("Blue".to_owned()),
             agent: Some("Chamber".to_owned()),
             agent_color: Some("#C9A227".to_owned()),
@@ -510,7 +521,7 @@ fn plain() -> Vec<Player> {
         },
         Player {
             puuid: Some("c".to_owned()),
-            name: Some("AVeryLongNameIndeed#0000".to_owned()),
+            name: Some("DemonwonOnALongName#1337".to_owned()),
             team: Some("Blue".to_owned()),
             agent: Some("Astra".to_owned()),
             agent_color: Some("#6F4ACC".to_owned()),
@@ -542,6 +553,7 @@ fn draw(ui: &mut Ui, scene: &mut Scene) {
             sort: &scene.sort,
             notes: &mut scene.notes,
             career: &scene.career,
+            recap: &scene.past.recap(true, NOW_MS),
         },
     );
 }
@@ -583,8 +595,8 @@ const A_HISTORY: &str = r#"{
         "averages": {"games":8,"wins":5,"winRate":63,"kills":17.9,"deaths":15.9,
                      "assists":4.5,"kd":1.13,"hsPct":26},
         "coPlayers": [
-          {"puuid":"a","name":"SilentEnt#GG","sharedMatches":5,"winRate":60,"agents":["KAY/O"],"isParty":true},
-          {"puuid":"d","name":"NeonLock#VAL","sharedMatches":2,"winRate":50,"agents":["Clove"],"isParty":false}
+          {"puuid":"a","name":"Riftborn#0210","sharedMatches":5,"winRate":60,"agents":["KAY/O"],"isParty":true},
+          {"puuid":"d","name":"Vexlyn#4AM","sharedMatches":2,"winRate":50,"agents":["Clove"],"isParty":false}
         ],
         "topGuns": [
           {"name":"Vandal","kills":92,"share":46,"hsPct":24},
@@ -619,7 +631,7 @@ fn remembered() -> Notes {
         Note {
             text: "Plays for picks early, then hides. Worth watching the flank.".to_owned(),
             tags: vec!["flanks".to_owned(), "duo".to_owned()],
-            name: "Day#9932".to_owned(),
+            name: "Tenzei#0505".to_owned(),
         },
     );
     notes
@@ -629,8 +641,8 @@ fn kept() -> Saved {
     let player = sample()
         .players
         .into_iter()
-        .find(|p| p.name.as_deref() == Some("Day#9932"))
-        .expect("the sample board has Day#9932");
+        .find(|p| p.name.as_deref() == Some("Tenzei#0505"))
+        .expect("the sample board has Tenzei#0505");
     Saved {
         player,
         at: Some(0.0),
@@ -639,11 +651,15 @@ fn kept() -> Saved {
 
 fn scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
     vec![
-        ("wide", vec2(1200.0, 480.0), Scene::of(Some("SilentEnt#GG"))),
+        (
+            "wide",
+            vec2(1200.0, 480.0),
+            Scene::of(Some("Riftborn#0210")),
+        ),
         (
             "sorted",
             vec2(1200.0, 480.0),
-            Scene::of(Some("NeonLock#VAL")).sorted(Sort {
+            Scene::of(Some("Vexlyn#4AM")).sorted(Sort {
                 column: Some("k/d".to_owned()),
                 direction: Some(Direction::Down),
             }),
@@ -651,19 +667,23 @@ fn scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
         (
             "noted",
             vec2(1200.0, 480.0),
-            Scene::of(Some("Day#9932")).noted(remembered()),
+            Scene::of(Some("Tenzei#0505")).noted(remembered()),
         ),
-        ("normal", vec2(860.0, 480.0), Scene::of(Some("Day#9932"))),
+        ("normal", vec2(860.0, 480.0), Scene::of(Some("Tenzei#0505"))),
         (
             "welcome",
             vec2(860.0, 480.0),
-            Scene::of(Some("Day#9932")).first(),
+            Scene::of(Some("Tenzei#0505")).first(),
         ),
-        ("compact", vec2(460.0, 460.0), Scene::of(Some("Day#9932"))),
+        (
+            "compact",
+            vec2(460.0, 460.0),
+            Scene::of(Some("Tenzei#0505")),
+        ),
         (
             "career",
             vec2(1200.0, 1240.0),
-            Scene::of(Some("Day#9932")).lived(a_history()),
+            Scene::of(Some("Tenzei#0505")).lived(a_history()),
         ),
         ("opening", vec2(860.0, 420.0), Scene::empty()),
         ("waiting", vec2(860.0, 240.0), Scene::empty()),
@@ -678,14 +698,108 @@ fn scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
         (
             "last-stats",
             vec2(860.0, 480.0),
-            Scene::of(Some("Day#9932")).with(app::snapshot_kept(&kept())),
+            Scene::of(Some("Tenzei#0505")).with(app::snapshot_kept(&kept())),
         ),
         (
             "update",
             vec2(860.0, 240.0),
             Scene::empty().updated("99.0.0"),
         ),
+        ("home", vec2(1200.0, 680.0), home(an_evening())),
+        ("home-compact", vec2(520.0, 900.0), home(an_evening())),
+        ("home-loading", vec2(860.0, 420.0), home(History::loading())),
+        ("home-unranked", vec2(1200.0, 680.0), unranked()),
+        (
+            "home-lobby",
+            vec2(1200.0, 640.0),
+            Scene::of(None).with(alone()).played(an_evening()),
+        ),
     ]
+}
+
+/// Waiting for the Riot Client with your row and your games kept.
+fn home(past: History) -> Scene {
+    Scene::empty()
+        .with(Board {
+            you: Some(kept()),
+            ..Board::default()
+        })
+        .played(past)
+}
+
+/// The menus with nobody else in the party.
+fn alone() -> Board {
+    let board = sample();
+    Board {
+        state: Some("MENUS".to_owned()),
+        state_label: Some("Signed In".to_owned()),
+        players: board
+            .players
+            .into_iter()
+            .filter(|p| p.is_self)
+            .map(|p| Player { party: None, ..p })
+            .collect(),
+        self_team: board.self_team,
+        session: board.session,
+        ..Board::default()
+    }
+}
+
+pub(crate) fn an_evening() -> History {
+    let hours = [(4, 12), (5, -14), (6, 17), (7, -19), (8, 14)];
+    History::showing(with_more(past_games(), &hours))
+}
+
+/// An unrated game by somebody with no rank and nothing usual to compare with.
+fn unranked() -> Scene {
+    let mut you = kept();
+    (you.player.rank_tier, you.player.rr) = (Some(0), None);
+    Scene::empty()
+        .with(Board {
+            you: Some(you),
+            ..Board::default()
+        })
+        .played(unrated())
+}
+
+fn unrated() -> History {
+    let you = serde_json::json!({
+        "puuid": "me", "name": "Tenzei#0505", "team": "Blue", "agent": "Brimstone",
+        "kills": 14, "deaths": 16, "assists": 5, "acs": 188, "adr": 121, "isSubject": true,
+    });
+    History::showing(serde_json::json!({ "games": [{
+        "matchId": "unrated", "map": "Haven", "mode": "Unrated",
+        "startedAt": NOW_MS - 30 * 60_000, "lengthMs": 2_100_000,
+        "score": [9, 13], "result": "Defeat", "yourTeam": "Blue", "players": [you],
+    }] }))
+}
+
+/// `games` with more ranked ones that began so many hours ago.
+fn with_more(mut games: serde_json::Value, more: &[(i64, i64)]) -> serde_json::Value {
+    let Some(list) = games.get_mut("games").and_then(|g| g.as_array_mut()) else {
+        return games;
+    };
+    let maps = ["Lotus", "Sunset", "Bind", "Split", "Pearl"];
+    for (&(hours, rr), map) in more.iter().zip(maps.iter().cycle()) {
+        let won = rr > 0;
+        list.push(serde_json::json!({
+            "matchId": format!("more-{hours}"), "map": map, "mode": "Competitive",
+            "startedAt": NOW_MS - hours * 3_600_000, "lengthMs": 2_100_000,
+            "score": if won { [13, 8] } else { [9, 13] },
+            "result": if won { "Victory" } else { "Defeat" }, "rrDelta": rr, "yourTeam": "Blue",
+            "rrAfter": 50, "tierAfter": 14, "rankAfter": "Gold 3", "tierBefore": 14,
+            "players": [{
+                "puuid": "me", "name": "Tenzei#0505", "team": "Blue", "agent": "Brimstone",
+                "kills": 18, "deaths": 14, "assists": 7, "acs": 221, "isSubject": true,
+            }],
+        }));
+    }
+    list.sort_by_key(|g| {
+        -g.get("startedAt")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    });
+    games
 }
 
 #[test]
@@ -721,10 +835,14 @@ fn every_layout_is_unchanged() {
         harness.snapshot(name);
     }
 
-    let mut results = settings_shot();
+    let mut results = settings_shot("settings", vec2(880.0, 2700.0));
+    results.extend(settings_shot("settings-small", vec2(540.0, 1100.0)));
+    results.extend(settings_shot("settings-wide", vec2(1600.0, 700.0)));
     results.extend(help_shot());
     results.extend(overlay_shot());
-    results.extend(history_shot());
+    results.extend(history_shot("history", vec2(1200.0, 860.0)));
+    results.extend(history_shot("history-wide", vec2(1600.0, 860.0)));
+    results.extend(history_shot("history-small", vec2(520.0, 860.0)));
     results.extend(lineups_shot());
     results.extend(harness.take_snapshot_results());
     if let Err(failed) = results.into_result() {
@@ -764,7 +882,7 @@ fn past_games() -> serde_json::Value {
             "puuid": name, "name": name, "team": team, "agent": agent,
             "kills": k, "deaths": d, "assists": a, "acs": acs,
             "adr": (f64::from(acs) * 0.6).round(), "hsPct": 18 + k.rem_euclid(9), "kast": 64 + a.rem_euclid(30),
-            "firstBloods": k.rem_euclid(5), "isSubject": name == "SaltiSmySugar#OBAMA",
+            "firstBloods": k.rem_euclid(5), "isSubject": name == "Tenzei#0505",
             "tier": 12 + at, "rank": RANKS.get(at), "peak": 12 + peak, "peakRank": RANKS.get(peak),
             "met": (k + d) % 3,
         })
@@ -779,16 +897,16 @@ fn past_games() -> serde_json::Value {
                 "rrAfter": 14, "tierAfter": 15, "rankAfter": "Platinum 1", "tierBefore": 14,
                 "usual": {"games": 20, "kd": 1.12, "acs": 214.6, "adr": 139.2, "hsPct": 23.1, "kast": 74.0},
                 "players": [
-                    line("SaltiSmySugar#OBAMA", "Blue", "Brimstone", 21, 15, 15, 242),
-                    line("NeonLock#VAL", "Red", "Clove", 24, 17, 6, 268),
-                    line("Xan#NA1", "Blue", "Jett", 19, 16, 4, 231),
-                    line("GhostDash#OCE", "Red", "Phoenix", 18, 18, 7, 214),
-                    line("SumsItUp#777", "Blue", "Sova", 15, 14, 11, 198),
-                    line("FrostSpike#VAL", "Red", "Yoru", 16, 19, 3, 190),
-                    line("Spectre#GG", "Blue", "Killjoy", 13, 15, 6, 171),
-                    line("DriftAim#GG", "Red", "Skye", 12, 18, 13, 162),
-                    line("Pepsi Man#COLA", "Blue", "Omen", 11, 17, 9, 150),
-                    line("Wanderlust#EUW", "Red", "Viper", 10, 19, 8, 139),
+                    line("Tenzei#0505", "Blue", "Brimstone", 21, 15, 15, 242),
+                    line("Vexlyn#4AM", "Red", "Clove", 24, 17, 6, 268),
+                    line("ChronoKale#kale", "Blue", "Jett", 19, 16, 4, 231),
+                    line("Aspasito#777", "Red", "Phoenix", 18, 18, 7, 214),
+                    line("f0rsook#1231", "Blue", "Sova", 15, 14, 11, 198),
+                    line("Lessless#2211", "Red", "Yoru", 16, 19, 3, 190),
+                    line("Alfajores#7z", "Blue", "Killjoy", 13, 15, 6, 171),
+                    line("Boastful#yuh", "Red", "Skye", 12, 18, 13, 162),
+                    line("CryoCellar#ice", "Blue", "Omen", 11, 17, 9, 150),
+                    line("Derkovic#003", "Red", "Viper", 10, 19, 8, 139),
                 ],
             },
             {
@@ -796,24 +914,28 @@ fn past_games() -> serde_json::Value {
                 "startedAt": NOW_MS - 24 * 3_600_000, "lengthMs": 2_040_000,
                 "score": [10, 13], "result": "Defeat", "rrDelta": -22, "yourTeam": "Blue",
                 "rrAfter": 87, "tierAfter": 14, "rankAfter": "Gold 3", "tierBefore": 15,
-                "players": [line("SaltiSmySugar#OBAMA", "Blue", "Brimstone", 14, 15, 9, 206)],
+                "players": [line("Tenzei#0505", "Blue", "Brimstone", 14, 15, 9, 206)],
             },
             {
                 "matchId": "m3", "map": "Corrode", "mode": "Swiftplay",
                 "startedAt": NOW_MS - 3 * 86_400_000, "lengthMs": 720_000,
                 "score": [5, 3], "result": "Victory", "yourTeam": "Blue",
-                "players": [line("SaltiSmySugar#OBAMA", "Blue", "Brimstone", 10, 6, 6, 378)],
+                "players": [line("Tenzei#0505", "Blue", "Brimstone", 10, 6, 6, 378)],
             },
         ],
     })
 }
 
 fn noted_history() -> History {
-    let mut history = History::showing(past_games());
+    let moves = [
+        16, -14, 21, -19, 15, 24, -17, 19, -20, 22, 17, -23, 18, -16, 20, -15, 14,
+    ];
+    let hours: Vec<(i64, i64)> = (100..).step_by(9).zip(moves).collect();
+    let mut history = History::showing(with_more(past_games(), &hours));
     history.notes.set(
         "m1",
         Note {
-            text: "Duo with Xan, held B the whole second half".to_owned(),
+            text: "Duo with ChronoKale, held B the whole second half".to_owned(),
             ..Note::default()
         },
     );
@@ -823,24 +945,22 @@ fn noted_history() -> History {
 /// The clock the History snapshot reads, so "3 hours ago" stays true.
 const NOW_MS: i64 = 1_790_000_000_000;
 
-fn history_shot() -> egui_kittest::SnapshotResults {
-    let mut shot = Harness::builder()
-        .with_size(vec2(1200.0, 780.0))
-        .build_ui_state(
-            |ui, state: &mut (bool, History)| {
-                if state.0 {
-                    let _noted = state.1.show(ui, NOW_MS, true);
-                }
-            },
-            (false, noted_history()),
-        );
+fn history_shot(name: &str, size: egui::Vec2) -> egui_kittest::SnapshotResults {
+    let mut shot = Harness::builder().with_size(size).build_ui_state(
+        |ui, state: &mut (bool, History)| {
+            if state.0 {
+                let _noted = state.1.show(ui, NOW_MS, true);
+            }
+        },
+        (false, noted_history()),
+    );
     design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
     shot.run();
-    shot.snapshot("history");
+    shot.snapshot(name);
     shot.take_snapshot_results()
 }
 
@@ -1517,6 +1637,7 @@ fn overlay_board(ui: &mut Ui, board: &Board) {
             still: true,
             since: 10.0,
             lost: false,
+            recap: None,
         },
     );
 }
@@ -1567,42 +1688,40 @@ fn help_shot() -> egui_kittest::SnapshotResults {
     shot.take_snapshot_results()
 }
 
-fn settings_shot() -> egui_kittest::SnapshotResults {
-    let mut shot = Harness::builder()
-        .with_size(vec2(880.0, 2700.0))
-        .build_ui_state(
-            |ui, state: &mut (bool, Settings)| {
-                if state.0 {
-                    view::settings(
-                        ui,
-                        &mut state.1,
-                        (Quality::Rich, None, &machine()),
-                        (
-                            view::Trouble {
-                                hotkey: Some("Access is denied."),
-                                tray: Some("assets/overseer.ico: not found"),
-                            },
-                            std::path::Path::new("."),
-                            // The proxy isn't running, so the switch says
-                            // what turning it on will do.
-                            &mut {
-                                let mut offline = crate::offline::Offline::default();
-                                offline.state = Some(crate::offline::State::default());
-                                offline
-                            },
-                        ),
-                    );
-                }
-            },
-            (false, Settings::default()),
-        );
+fn settings_shot(name: &str, size: egui::Vec2) -> egui_kittest::SnapshotResults {
+    let mut shot = Harness::builder().with_size(size).build_ui_state(
+        |ui, state: &mut (bool, Settings)| {
+            if state.0 {
+                view::settings(
+                    ui,
+                    &mut state.1,
+                    (Quality::Rich, None, &machine()),
+                    (
+                        view::Trouble {
+                            hotkey: Some("Access is denied."),
+                            tray: Some("assets/overseer.ico: not found"),
+                        },
+                        std::path::Path::new("."),
+                        // The proxy isn't running, so the switch says
+                        // what turning it on will do.
+                        &mut {
+                            let mut offline = crate::offline::Offline::default();
+                            offline.state = Some(crate::offline::State::default());
+                            offline
+                        },
+                    ),
+                );
+            }
+        },
+        (false, Settings::default()),
+    );
     design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
     shot.run();
-    shot.snapshot("settings");
+    shot.snapshot(name);
     shot.take_snapshot_results()
 }
 
@@ -1680,7 +1799,7 @@ fn a_row_says_who_it_is() {
     shot.run();
     assert!(
         shot.query_by_label(
-            "NeonLock#VAL, Clove, Immortal 1, K/D 1.79, maybe in a party of 3, worth a look, Level 43, peak Immortal 1"
+            "Vexlyn#4AM, Clove, Immortal 1, K/D 1.79, maybe in a party of 3, worth a look, Level 43, peak Immortal 1"
         )
         .is_some()
     );

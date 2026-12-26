@@ -104,12 +104,13 @@ fn main_row(ui: &mut Ui, agent: &overseer_core::TopAgent, most: u32) {
         );
     }
     let x = face.right() + space::MD;
-    let named = painter.text(
-        pos2(x, rect.center().y - 1.0),
+    let named = caps_text(
+        painter,
+        pos2(x, rect.center().y),
         Align2::LEFT_BOTTOM,
         name,
-        Face::Body.at(size::BODY),
-        colour::TEXT,
+        Face::Display.at(size::TITLE),
+        colour::TEXT_STRONG,
     );
     let role = agent.role.as_deref().unwrap_or("Agent");
     let roled = caps_text(

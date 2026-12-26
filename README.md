@@ -66,9 +66,14 @@ Under the board, a ladder lays the lobby's ranks out with your team below it
 and the other team above. Your session's RR keeps count of the night beneath
 it.
 
-Your match history shows each game's score, your K/D/A, your ACS and the RR
-you won or lost. Open one for the full scoreboard, with ADR, headshot rate,
-KAST and first bloods for all ten players.
+While you wait for a match, the window shows how your last one compares with
+your usual, the RR from each game in your session, and about how many wins the
+next rank is away.
+
+Your match history shows each game's score, your K/D/A, your ACS, and the RR
+you won or lost, with your last 20 results along the top. Open a game to see
+whether you did better than usual, and the full scoreboard with ADR, headshot
+rate, KAST, and first bloods for all ten players.
 
 The lineup planner covers every map. Drag from where you stand to where the
 ability ends up, pick the agent and the ability, and add a clip from a YouTube

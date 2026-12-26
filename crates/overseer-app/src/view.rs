@@ -397,7 +397,7 @@ const MARKS: [(&str, &str); 13] = [
     ),
     (
         "Party Tab",
-        "A tab down the left joins players who queued together. Dashed with a question mark is a guess.",
+        "A tab down the left joins players who queued together.",
     ),
     (
         "Last 5 Games",

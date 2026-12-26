@@ -26,7 +26,7 @@ fn harness() -> Harness<'static, bool> {
                         ui,
                         view::Shown {
                             board: &board(),
-                            selected: Some("Day#9932"),
+                            selected: Some("Tenzei#0505"),
                             settings: &Settings::default(),
                             sort: &Sort::default(),
                             notes: &mut crate::notes::Notes::default(),
@@ -87,7 +87,7 @@ fn a_full_board_stays_inside_its_shape_budget() {
             ui,
             view::Shown {
                 board: &board(),
-                selected: Some("Day#9932"),
+                selected: Some("Tenzei#0505"),
                 settings: &Settings::default(),
                 sort: &Sort::default(),
                 notes: &mut crate::notes::Notes::default(),

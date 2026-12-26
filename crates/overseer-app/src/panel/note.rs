@@ -351,7 +351,7 @@ mod tests {
     fn what_you_type_about_somebody_is_kept() {
         let player = Player {
             puuid: Some("p1".to_owned()),
-            name: Some("Day#9932".to_owned()),
+            name: Some("Tenzei#0505".to_owned()),
             ..Player::default()
         };
         // More than the line may hold, as after a file that was read late.

@@ -273,7 +273,7 @@ mod tests {
             Note {
                 text: "instalocks Reyna".to_owned(),
                 tags: vec!["instalock".to_owned()],
-                name: "Day#9932".to_owned(),
+                name: "Tenzei#0505".to_owned(),
             },
         );
         assert!(save(&root, About::Players, &notes));

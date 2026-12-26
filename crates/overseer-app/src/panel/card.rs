@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn tab_stops_at_a_card_only_when_there_is_a_name_to_copy() {
-        for (name, stops) in [("Jett", false), ("Day#9932", true)] {
+        for (name, stops) in [("Jett", false), ("Tenzei#0505", true)] {
             let player = Player {
                 name: Some(name.to_owned()),
                 ..Player::default()

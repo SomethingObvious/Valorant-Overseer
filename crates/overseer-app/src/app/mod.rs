@@ -798,30 +798,33 @@ mod tests {
             Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))
         });
         if let Some(at) = spots {
-            assert!(rests_on("Day#9932", at), "resting at {at:?} opened nothing");
+            assert!(
+                rests_on("Tenzei#0505", at),
+                "resting at {at:?} opened nothing"
+            );
             return;
         }
         let spots = [
-            ("NeonLock#VAL", (200.0, 186.0), "an enemy's row"),
-            ("Day#9932", (191.0, 604.0), "your own row"),
-            ("Day#9932", (954.0, 257.0), "the panel's reads"),
-            ("Day#9932", (880.0, 505.0), "a stat"),
+            ("Vexlyn#4AM", (200.0, 186.0), "an enemy's row"),
+            ("Tenzei#0505", (191.0, 604.0), "your own row"),
+            ("Tenzei#0505", (954.0, 257.0), "the panel's reads"),
+            ("Tenzei#0505", (880.0, 505.0), "a stat"),
         ];
         for (name, (x, y), what) in spots {
             assert!(rests_on(name, egui::pos2(x, y)), "{what} opened nothing");
         }
         assert!(
-            !rests_on("Day#9932", egui::pos2(700.0, 860.0)),
+            !rests_on("Tenzei#0505", egui::pos2(700.0, 860.0)),
             "a card opened over nothing"
         );
         let odin = egui::pos2(191.0, 604.0);
         let beside = egui::pos2(260.0, 604.0);
         assert!(
-            moves_off("Day#9932", odin, Some((beside, 1))),
+            moves_off("Tenzei#0505", odin, Some((beside, 1))),
             "it dropped at once"
         );
         assert!(
-            !moves_off("Day#9932", odin, Some((beside, 20))),
+            !moves_off("Tenzei#0505", odin, Some((beside, 20))),
             "it never went"
         );
     }

@@ -10,89 +10,100 @@ use overseer_ui::{colour, motion, size, space};
 use crate::board::{self, Side, paint};
 use crate::career::{ASK_AGAIN, FRESH};
 use crate::notes::Notes;
+use crate::recap::{Recap, move_bar, rank_name};
 use crate::{controls, header, view};
 
 /// How many games History asks for, which is the most Riot gives at once.
 pub(crate) const GAMES: u32 = 20;
 
-const STRIP: f32 = 60.0;
-const ROW: f32 = 30.0;
-const CROP: f32 = 60.0;
+const STRIP: f32 = 64.0;
+const EDGE: f32 = 18.0;
+const ROW: f32 = 34.0;
+const CROP: f32 = 72.0;
 const NAME: f32 = 150.0;
 const RANK: f32 = 124.0;
 const MET: f32 = 40.0;
 const STANDING: f32 = MET + RANK + RANK;
 
+#[derive(Debug)]
 struct Column {
     head: &'static str,
     width: f32,
-    cell: fn(&Line) -> Option<String>,
-    /// How good the figure is, from ordinary at 0 to as good as it gets at 1,
-    /// or `None` for one left plain. Only K/D and ACS are coloured, since a
-    /// whole row lit up hides the game that stood out.
-    good: fn(&Line) -> Option<f32>,
-}
-
-fn scale(value: f64, ordinary: f64, excellent: f64) -> f32 {
-    ((value - ordinary) / (excellent - ordinary)) as f32
+    value: fn(&Line) -> Option<f64>,
+    unit: Unit,
+    /// Whether the lowest figure is the best one.
+    low: bool,
 }
 
 const COLUMNS: [Column; 9] = [
     Column {
         head: "K",
         width: 34.0,
-        cell: |l| l.kills.map(|n| n.to_string()),
-        good: |_| None,
+        value: |l| whole(l.kills),
+        unit: Unit::Whole,
+        low: false,
     },
     Column {
         head: "D",
         width: 34.0,
-        cell: |l| l.deaths.map(|n| n.to_string()),
-        good: |_| None,
+        value: |l| whole(l.deaths),
+        unit: Unit::Whole,
+        low: true,
     },
     Column {
         head: "A",
         width: 34.0,
-        cell: |l| l.assists.map(|n| n.to_string()),
-        good: |_| None,
+        value: |l| whole(l.assists),
+        unit: Unit::Whole,
+        low: false,
     },
     Column {
         head: "K/D",
         width: 52.0,
-        cell: |l| kd(l).map(|kd| format!("{kd:.2}")),
-        good: |l| kd(l).map(|kd| scale(kd, 0.9, 1.7)),
+        value: kd,
+        unit: Unit::Ratio,
+        low: false,
     },
     Column {
         head: "ACS",
         width: 50.0,
-        cell: |l| l.acs.map(|n| n.to_string()),
-        good: |l| l.acs.map(|n| scale(f64::from(n), 180.0, 300.0)),
+        value: |l| whole(l.acs),
+        unit: Unit::Whole,
+        low: false,
     },
     Column {
         head: "ADR",
         width: 50.0,
-        cell: |l| l.adr.map(|n| n.to_string()),
-        good: |_| None,
+        value: |l| whole(l.adr),
+        unit: Unit::Whole,
+        low: false,
     },
     Column {
         head: "HS%",
         width: 50.0,
-        cell: |l| l.hs_pct.map(|n| format!("{n}%")),
-        good: |_| None,
+        value: |l| whole(l.hs_pct),
+        unit: Unit::Share,
+        low: false,
     },
     Column {
         head: "KAST",
         width: 56.0,
-        cell: |l| l.kast.map(|n| format!("{n}%")),
-        good: |_| None,
+        value: |l| whole(l.kast),
+        unit: Unit::Share,
+        low: false,
     },
     Column {
         head: "FB",
         width: 34.0,
-        cell: |l| l.first_bloods.map(|n| n.to_string()),
-        good: |_| None,
+        value: |l| whole(l.first_bloods),
+        unit: Unit::Whole,
+        low: false,
     },
 ];
+
+fn whole(n: Option<u32>) -> Option<f64> {
+    n.map(f64::from)
+}
 
 #[derive(Debug, Default)]
 enum Past {
@@ -133,13 +144,28 @@ impl Past {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct History {
     past: Past,
+    /// How many more times the board may ask by itself, since it can stay up
+    /// all day and nothing new comes without a match.
+    asks: u8,
     /// The account signed in when the games were asked for, once known.
     whose: Option<String>,
     open: HashSet<String>,
     pub(crate) notes: Notes,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            past: Past::Idle,
+            asks: 1,
+            whose: None,
+            open: HashSet::new(),
+            notes: Notes::default(),
+        }
+    }
 }
 
 impl History {
@@ -175,6 +201,7 @@ impl History {
         if others {
             self.past = Past::Idle;
             self.open.clear();
+            self.asks = self.asks.max(1);
         }
         others
     }
@@ -189,9 +216,18 @@ impl History {
                 .map_err(|_| "Your games came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned())
         });
         let kept = std::mem::take(&mut self.past).into_kept();
+        self.asks = self.asks.saturating_sub(1);
         self.past = match read {
             Ok(games) => {
-                let due = Instant::now() + lasts(&games, kept.as_ref().map(|(old, _)| &**old));
+                let newest = |of: &Recent| of.games.first().and_then(|g| g.match_id.clone());
+                if kept.as_ref().map(|(old, _)| newest(old)) != Some(newest(&games)) {
+                    self.asks = 0;
+                }
+                let mut wait = lasts(&games, kept.as_ref().map(|(old, _)| &**old));
+                if self.asks > 0 {
+                    wait = wait.min(ASK_AGAIN);
+                }
+                let due = Instant::now() + wait;
                 if kept.is_none()
                     && self.open.is_empty()
                     && let Some(id) = games.games.first().and_then(|g| g.match_id.clone())
@@ -218,11 +254,60 @@ impl History {
         Some(due.saturating_duration_since(Instant::now()))
     }
 
+    /// The same for the board, which asks only for what may be new.
+    pub(crate) fn asks_for_board(&self) -> Option<Duration> {
+        match self.past {
+            _ if self.asks == 0 => None,
+            Past::Idle => Some(Duration::ZERO),
+            _ => self.asks_again(),
+        }
+    }
+
+    /// A lobby came up, `played` when it's from a match that just ended.
+    // Riot lists a match up to a few minutes late, and never lists a custom
+    // game that was left, so it's asked for a few times and then let go.
+    pub(crate) fn lobby_up(&mut self, played: bool) {
+        self.asks = if played { 3 } else { 1 };
+        if let Past::Have((_, due)) = &mut self.past {
+            *due = Instant::now() + if played { ASK_AGAIN } else { Duration::ZERO };
+        }
+    }
+
+    pub(crate) fn recap(&self, live: bool, now_ms: i64) -> Recap<'_> {
+        let games = self.past.shown().map_or(&[][..], |past| &past.games);
+        Recap {
+            games,
+            said: games
+                .is_empty()
+                .then(|| self.status(live, now_ms))
+                .flatten(),
+            now_ms,
+        }
+    }
+
+    pub(crate) fn open_only(&mut self, id: String) {
+        self.open.clear();
+        self.open.insert(id);
+    }
+
     #[cfg(test)]
     pub(crate) fn showing(recent: serde_json::Value) -> Self {
         let mut history = Self::default();
         history.answered(Ok(recent));
         history
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self, id: &str) -> bool {
+        self.open.contains(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loading() -> Self {
+        Self {
+            past: Past::Asking { id: 0, kept: None },
+            ..Self::default()
+        }
     }
 
     pub(crate) fn reconnected(&mut self) {
@@ -240,11 +325,11 @@ impl History {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(space::LG);
-                view::title(
-                    ui,
-                    "History",
-                    "Your last 20 games. Click one for its scoreboard, or press Esc to go back.",
-                );
+                let about = "Click a game for its scoreboard, or press Esc to go back.";
+                let top = ui.cursor().min;
+                view::title(ui, "History", about);
+                let head = Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.cursor().top()));
+                form(ui, self.past.shown(), head, about);
                 if let Some(words) = self.status(live, now_ms) {
                     view::note(ui, &words);
                 }
@@ -334,10 +419,9 @@ fn strip(
         open.insert(id.to_owned());
     }
     let is_open = open.contains(id);
-    let map = game.map.as_deref().unwrap_or("Unknown Map");
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, map));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, spoken(game)));
     let ctx = ui.ctx().clone();
     let hover = ctx.animate_bool_with_time(
         egui::Id::new(("history-hover", id)),
@@ -351,15 +435,23 @@ fn strip(
     );
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
-        header::backdrop(&painter, rect, game.map.as_deref());
+        // Dark behind the words on both sides, with the art clear between.
+        let words = (240.0 / rect.width()).min(0.56);
+        let clear = f32::midpoint(words, 0.62);
+        let shade = [
+            (0.0, 225),
+            (words, 165),
+            (clear, 25),
+            (0.64, 215),
+            (1.0, 225),
+        ];
+        header::band(&painter, rect, game.map.as_deref(), 215, &shade);
         if hover > 0.0 {
             painter.rect_filled(rect, 0, colour::TEXT_STRONG.gamma_multiply(0.05 * hover));
         }
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(2.0f32.mul_add(hover, 4.0), STRIP)),
-            0,
-            outcome(game),
-        );
+        let edge = Rect::from_min_size(rect.min, vec2(space::SM.mul_add(hover, EDGE), STRIP));
+        painter.add(paint::slant(edge, false, true, outcome(game)));
+        let rect = rect.shrink2(vec2(0.0, 2.0));
         let limit = left(&painter, rect, game, (now_ms, notes.has(id)));
         right(&painter, rect, game, (limit, turned));
     }
@@ -551,69 +643,215 @@ fn written(ui: &mut Ui, text: &str) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::Text)
 }
 
-const AGAINST_WIDE: f32 = 104.0;
+/// The width that fits the verdict beside the figures it's about.
+const AGAINST_WIDE: f32 = 960.0;
+const VERDICT: f32 = 320.0;
 
 fn against(ui: &mut Ui, game: &Game) {
-    let (Some(usual), Some(you)) = (
-        game.usual.as_ref(),
-        game.players.iter().find(|p| p.is_subject),
-    ) else {
+    let (Some(usual), Some(you)) = (game.usual.as_ref(), you(game)) else {
         return;
     };
-    let (outer, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    let measures = measures(you, Some(usual));
+    let spoken = verdict(&measures).unwrap_or_else(|| "Against your usual".to_owned());
+    let games = usual.games.unwrap_or_default();
+    let mode = game.mode.as_deref().unwrap_or("earlier").to_lowercase();
+    let before = if games == 1 { "game" } else { "games" };
+    let over = format!("Against your {games} {mode} {before} before it");
+
+    let wide = 2.0f32.mul_add(-space::XL, ui.available_width());
+    let beside = wide >= AGAINST_WIDE;
+    let room = if beside { VERDICT } else { wide } - space::LG;
+    let headline = headline(ui.painter(), &spoken, 22.0, room);
+    let said = headline.size().y + space::XL + space::SM;
+    let tall = if beside {
+        said.max(COMPARED) + space::XXL
+    } else {
+        said + space::MD + COMPARED + space::XL
+    };
+    let (outer, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+    response.widget_info(|| {
+        let figures: Vec<String> = measures.iter().map(Measure::spoken).collect();
+        let said = format!("{spoken}. {over}. {}", figures.join(", "));
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said)
+    });
     let rect = outer.shrink2(vec2(space::XL, 0.0));
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    let said = caps_text(
-        painter,
-        pos2(rect.left() + space::MD, rect.top() + 18.0),
-        Align2::LEFT_CENTER,
-        "Against Your Usual",
-        Face::Heavy.at(size::TITLE),
+    let left = rect.left() + space::LG;
+    let top = rect.top() + space::LG;
+    painter.text(
+        pos2(left, top + said),
+        Align2::LEFT_BOTTOM,
+        &over,
+        Face::Body.at(size::LABEL + 1.0),
         colour::TEXT_DIM,
     );
-    let games = usual.games.unwrap_or_default();
-    let over = format!(
-        "Your {games} {} {} before this one",
-        game.mode.as_deref().unwrap_or("earlier"),
-        if games == 1 { "game" } else { "games" }
-    );
-    let sub = caps_text(
-        painter,
-        pos2(rect.left() + space::MD, rect.top() + 36.0),
-        Align2::LEFT_CENTER,
-        &over,
-        Face::Display.at(size::MICRO),
-        colour::TEXT_FAINT,
-    );
-    let mut x = rect.right() - space::LG;
-    let limit = said.right().max(sub.right()) + space::LG;
-    let fit = ((x - limit) / AGAINST_WIDE).max(0.0) as usize;
-    let mut known: Vec<_> = figures(you, usual)
-        .into_iter()
-        .filter_map(|(head, now, then, unit)| Some((head, now?, then?, unit)))
-        .collect();
-    known.truncate(fit);
-    for (head, now, then, unit) in known.into_iter().rev() {
-        compared(painter, (x, rect.top()), head, (now, then), unit);
-        x -= AGAINST_WIDE;
+    painter.galley(pos2(left, top), headline, colour::TEXT_STRONG);
+    let (from, y) = if beside {
+        (
+            rect.left() + VERDICT + space::LG,
+            rect.center().y - COMPARED / 2.0,
+        )
+    } else {
+        (left, top + said + space::MD)
+    };
+    let gap = if beside { space::XXL } else { space::LG };
+    let column = (rect.right() - space::LG - from + gap) / measures.len().max(1) as f32;
+    for (at, measure) in measures.iter().enumerate() {
+        let area = Rect::from_min_size(
+            pos2(column.mul_add(at as f32, from), y),
+            vec2(column - gap, COMPARED),
+        );
+        compared(painter, area, measure);
     }
 }
 
-type Figure = (&'static str, Option<f64>, Option<f64>, Unit);
+/// One of your figures in a game, and what you usually get.
+#[derive(Debug)]
+pub(crate) struct Measure {
+    pub(crate) head: &'static str,
+    now: f64,
+    usual: Option<f64>,
+    unit: Unit,
+}
 
-fn figures(you: &Line, usual: &Usual) -> [Figure; 5] {
-    let whole = |n: Option<u32>| n.map(f64::from);
+pub(crate) fn measures(you: &Line, usual: Option<&Usual>) -> Vec<Measure> {
     [
-        ("K/D", kd(you), usual.kd, Unit::Ratio),
-        ("ACS", whole(you.acs), usual.acs, Unit::Whole),
-        ("ADR", whole(you.adr), usual.adr, Unit::Whole),
-        ("HS%", whole(you.hs_pct), usual.hs_pct, Unit::Share),
-        ("KAST", whole(you.kast), usual.kast, Unit::Share),
+        ("K/D", kd(you), usual.and_then(|u| u.kd), Unit::Ratio),
+        (
+            "ACS",
+            whole(you.acs),
+            usual.and_then(|u| u.acs),
+            Unit::Whole,
+        ),
+        (
+            "ADR",
+            whole(you.adr),
+            usual.and_then(|u| u.adr),
+            Unit::Whole,
+        ),
+        (
+            "HS",
+            whole(you.hs_pct),
+            usual.and_then(|u| u.hs_pct),
+            Unit::Share,
+        ),
+        (
+            "KAST",
+            whole(you.kast),
+            usual.and_then(|u| u.kast),
+            Unit::Share,
+        ),
     ]
+    .into_iter()
+    .filter_map(|(head, now, usual, unit)| {
+        Some(Measure {
+            head,
+            now: now?,
+            usual,
+            unit,
+        })
+    })
+    .collect()
+}
+
+impl Measure {
+    pub(crate) fn value(&self) -> String {
+        self.unit.write(self.now)
+    }
+
+    /// Which side of your usual it's on, with a little either way as level.
+    fn way(&self) -> Option<std::cmp::Ordering> {
+        let gap = self.now - self.usual?;
+        Some(if gap.abs() < self.unit.even() {
+            std::cmp::Ordering::Equal
+        } else {
+            gap.total_cmp(&0.0)
+        })
+    }
+
+    pub(crate) fn gap(&self) -> Option<(String, Color32)> {
+        let tint = match self.way()? {
+            std::cmp::Ordering::Greater => colour::ALLY,
+            std::cmp::Ordering::Equal => colour::TEXT_DIM,
+            std::cmp::Ordering::Less => colour::BAD,
+        };
+        Some((self.unit.write_gap(self.now - self.usual?), tint))
+    }
+
+    pub(crate) fn spoken(&self) -> String {
+        let gap = self
+            .gap()
+            .map_or_else(String::new, |(gap, _)| format!(" {gap}"));
+        format!("{} {}{gap}", self.head, self.value())
+    }
+
+    /// How far a bar runs from its middle, where a third off your usual fills it.
+    fn reach(&self) -> f32 {
+        let usual = self.usual.unwrap_or(self.now);
+        ((self.now - usual) / usual.abs().max(0.01) * 3.0).clamp(-1.0, 1.0) as f32
+    }
+}
+
+/// A verdict in one line, or with its count on a second one where it's tight.
+pub(crate) fn headline(
+    painter: &egui::Painter,
+    said: &str,
+    points: f32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let font = Face::Heavy.at(points);
+    let set = |said: &str| {
+        let mut job = overseer_ui::text::caps(said, font.clone(), colour::TEXT_STRONG);
+        job.wrap.max_width = width;
+        painter.layout_job(job)
+    };
+    if caps_width(painter, said, font.clone()) > width {
+        set(&said.replacen(" in ", "\nin ", 1))
+    } else {
+        set(said)
+    }
+}
+
+/// How a game went against your usual, or `None` with too little to go by.
+pub(crate) fn verdict(measures: &[Measure]) -> Option<String> {
+    let ways: Vec<_> = measures.iter().filter_map(Measure::way).collect();
+    let all = ways.len() as u32;
+    if all < 3 {
+        return None;
+    }
+    let count = |way| ways.iter().filter(|w| **w == way).count() as u32;
+    let (better, worse) = (
+        count(std::cmp::Ordering::Greater),
+        count(std::cmp::Ordering::Less),
+    );
+    let of = |n: u32| {
+        if n == all {
+            format!("all {}", word(all))
+        } else {
+            format!("{} of {}", word(n), word(all))
+        }
+    };
+    Some(if better * 2 > all {
+        format!("Better than your usual in {}", of(better))
+    } else if worse * 2 > all {
+        format!("Below your usual in {}", of(worse))
+    } else {
+        "About your usual".to_owned()
+    })
+}
+
+/// A count in words up to ten.
+pub(crate) fn word(n: u32) -> String {
+    const WORDS: [&str; 11] = [
+        "no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    WORDS
+        .get(n as usize)
+        .map_or_else(|| n.to_string(), |word| (*word).to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,50 +890,138 @@ impl Unit {
     }
 }
 
-fn compared(
-    painter: &egui::Painter,
-    (x, top): (f32, f32),
-    head: &str,
-    (now, then): (f64, f64),
-    unit: Unit,
-) {
-    let gap = now - then;
-    let tint = if gap.abs() < unit.even() {
-        colour::TEXT_DIM
-    } else if gap > 0.0 {
-        colour::ALLY
-    } else {
-        colour::ENEMY
-    };
+const COMPARED: f32 = 46.0;
+
+fn compared(painter: &egui::Painter, area: Rect, measure: &Measure) {
+    let inline = area.width() >= 140.0;
+    let numbers = area.top() + 26.0;
+    let label = if inline { numbers } else { area.top() + 6.0 };
     let _head = caps_text(
         painter,
-        pos2(x, top + 12.0),
-        Align2::RIGHT_CENTER,
-        head,
+        pos2(area.left(), label),
+        Align2::LEFT_CENTER,
+        measure.head,
         paint::label(),
         colour::TEXT_FAINT,
     );
-    let numbers = Face::Number.at(size::BODY + 1.0);
-    let moved = paint::numeral(
+    if let Some((gap, tint)) = measure.gap() {
+        let _gap = caps_text(
+            painter,
+            pos2(area.right(), numbers + 1.0),
+            Align2::RIGHT_CENTER,
+            &gap,
+            Face::Display.at(size::BODY + 1.0),
+            tint,
+        );
+    }
+    let (x, anchor) = if inline {
+        (area.right() - 46.0, Align2::RIGHT_CENTER)
+    } else {
+        (area.left(), Align2::LEFT_CENTER)
+    };
+    let _now = caps_text(
         painter,
-        &unit.write_gap(gap),
-        pos2(x, top + 32.0),
-        &numbers,
-        tint,
-    );
-    let _now = paint::numeral(
-        painter,
-        &unit.write(now),
-        pos2(moved.left() - space::SM, top + 32.0),
-        &numbers,
+        pos2(x, numbers),
+        anchor,
+        &measure.value(),
+        Face::Heavy.at(size::DISPLAY),
         colour::TEXT_STRONG,
     );
+    let track = Rect::from_min_max(pos2(area.left(), area.bottom() - 6.0), area.max);
+    painter.rect_filled(track, 0, colour::BG_INSET);
+    let middle = track.center().x;
+    let reach = (track.width() / 2.0).mul_add(measure.reach(), middle);
+    let run = Rect::from_x_y_ranges(middle.min(reach)..=middle.max(reach), track.y_range());
+    let tint = measure.gap().map_or(colour::TEXT_DIM, |(_, tint)| tint);
+    painter.rect_filled(run, 0, tint);
+    painter.rect_filled(
+        Rect::from_center_size(track.center(), vec2(2.0, 12.0)),
+        0,
+        colour::TEXT_STRONG,
+    );
+}
+
+const FORM_BAR: f32 = 13.0;
+const FORM_STEP: f32 = 19.0;
+
+/// Your last games as bars, oldest first, with what they came to. The bars go
+/// first when they'd reach the title, and then the words.
+fn form(ui: &Ui, recent: Option<&Recent>, head: Rect, about: &str) {
+    let games: Vec<&Game> = recent
+        .iter()
+        .flat_map(|r| &r.games)
+        .filter(|g| g.result.is_some())
+        .collect();
+    if games.is_empty() {
+        return;
+    }
+    let painter = ui.painter();
+    let won = games
+        .iter()
+        .filter(|g| g.result.as_deref() == Some("Victory"))
+        .count();
+    let won = format!("{won} of your last {} won", games.len());
+    let moves: Vec<i64> = games.iter().filter_map(|g| rated(g)).collect();
+    let net = (!moves.is_empty()).then(|| moves.iter().sum::<i64>());
+    let about = painter.layout_no_wrap(
+        about.to_owned(),
+        Face::Display.at(size::TITLE),
+        colour::TEXT_DIM,
+    );
+    let limit = head.left() + space::XL + about.size().x + space::XXL;
+    let right = head.right() - space::XL;
+    let wide = caps_width(painter, &won, paint::label());
+    if right - wide < limit {
+        return;
+    }
+    let _won = caps_text(
+        painter,
+        pos2(right, head.bottom() - space::MD),
+        Align2::RIGHT_CENTER,
+        &won,
+        paint::label(),
+        colour::TEXT_DIM,
+    );
+    if let Some(net) = net {
+        let _net = caps_text(
+            painter,
+            pos2(right, head.top() + space::LG),
+            Align2::RIGHT_CENTER,
+            &format!("{} RR", crate::panel::signed(net)),
+            Face::Heavy.at(22.0),
+            if net < 0 { colour::BAD } else { colour::ALLY },
+        );
+    }
+    let said = ui.interact(head.with_min_x(limit), ui.id().with("form"), Sense::hover());
+    said.widget_info(|| {
+        let net = net.map_or_else(String::new, |n| format!(", {} RR", crate::panel::signed(n)));
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{won}{net}"))
+    });
+    let end = right - wide - space::XXL;
+    let fit = ((end - limit) / FORM_STEP).max(0.0) as usize;
+    if fit < games.len().min(5) {
+        return;
+    }
+    for (at, game) in games.iter().take(fit).enumerate() {
+        let lost = game.result.as_deref() == Some("Defeat");
+        let (tall, tint) = rated(game)
+            .map_or((if lost { -5.0 } else { 5.0 }, colour::TEXT_FAINT), |rr| {
+                (rr.clamp(-30, 30) as f32 * 0.65, outcome(game))
+            });
+        let left = FORM_STEP.mul_add(-(at as f32), end - FORM_BAR);
+        let tint = if at == 0 {
+            tint
+        } else {
+            tint.gamma_multiply(0.72)
+        };
+        let _bar = move_bar(painter, (left, FORM_BAR), head.center().y, (tall, tint));
+    }
 }
 
 fn left(painter: &egui::Painter, rect: Rect, game: &Game, (now_ms, noted): (i64, bool)) -> f32 {
     let map = caps_text(
         painter,
-        pos2(rect.left() + space::XL, rect.top() + 23.0),
+        pos2(rect.left() + EDGE + space::LG, rect.top() + 23.0),
         Align2::LEFT_CENTER,
         game.map.as_deref().unwrap_or("Unknown Map"),
         Face::Heavy.at(22.0),
@@ -713,11 +1039,11 @@ fn left(painter: &egui::Painter, rect: Rect, game: &Game, (now_ms, noted): (i64,
     }
     let meta = caps_text(
         painter,
-        pos2(rect.left() + space::XL + 1.0, rect.top() + 44.0),
+        pos2(rect.left() + EDGE + space::LG, rect.top() + 44.0),
         Align2::LEFT_CENTER,
         &about.join("  \u{b7}  "),
         Face::Display.at(size::MICRO),
-        colour::TEXT_DIM,
+        colour::TEXT,
     );
     map.right().max(meta.right())
 }
@@ -764,8 +1090,7 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
     if ranked {
         rank_after(painter, (rank_at, rect), game);
     }
-    let placing = game.tier_after.is_some_and(|t| t < 3);
-    if let Some(change) = game.rr_delta.filter(|_| !placing)
+    if let Some(change) = rated(game)
         && shown > 2
     {
         let tint = match change.signum() {
@@ -773,14 +1098,10 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
             -1 => colour::ENEMY,
             _ => colour::TEXT_DIM,
         };
-        let value = if change > 0 {
-            format!("+{change}")
-        } else {
-            change.to_string()
-        };
+        let value = crate::panel::signed(change);
         figure(painter, (rr, rect), (&value, "RR"), tint);
     }
-    let Some(you) = game.players.iter().find(|p| p.is_subject) else {
+    let Some(you) = you(game) else {
         return;
     };
     if shown > 4 {
@@ -797,7 +1118,7 @@ fn right(painter: &egui::Painter, rect: Rect, game: &Game, (limit, turned): (f32
     }
     if shown > 1 {
         let face =
-            Rect::from_min_size(pos2(agent - CROP, rect.center().y - 15.0), vec2(CROP, 30.0));
+            Rect::from_min_size(pos2(agent - CROP, rect.center().y - 18.0), vec2(CROP, 36.0));
         paint::crop(painter, &stand_in(you), face);
     }
 }
@@ -851,15 +1172,27 @@ fn rank_after(painter: &egui::Painter, (x, rect): (f32, Rect), game: &Game) {
         Some(std::cmp::Ordering::Less) => ("Derank", colour::ENEMY),
         _ => return,
     };
-    let font = Face::Cut.at(size::MICRO);
-    let wide = space::MD.mul_add(2.0, caps_width(painter, word, font.clone()));
     let at = if rr.is_empty() {
         text_x
     } else {
         said.right() + space::MD
     };
-    let chip = Rect::from_min_size(pos2(at, rect.top() + 44.0 - 7.5), vec2(wide, 15.0));
     let fill = overseer_ui::shape::blend(tint, colour::TEXT_STRONG, lit);
+    let at = pos2(at, rect.top() + 44.0);
+    let _chip = chip(painter, at, Align2::LEFT_CENTER, word, fill);
+}
+
+/// A result or a change of rank in black on its colour.
+pub(crate) fn chip(
+    painter: &egui::Painter,
+    at: Pos2,
+    anchor: Align2,
+    word: &str,
+    fill: Color32,
+) -> Rect {
+    let font = Face::Cut.at(size::MICRO);
+    let wide = space::MD.mul_add(2.0, caps_width(painter, word, font.clone()));
+    let chip = anchor.anchor_size(at, vec2(wide, 15.0));
     painter.add(paint::slant(chip, true, true, fill));
     let _word = caps_text(
         painter,
@@ -869,6 +1202,7 @@ fn rank_after(painter: &egui::Painter, (x, rect): (f32, Rect), game: &Game) {
         font,
         colour::BG,
     );
+    chip
 }
 
 fn figure(
@@ -921,21 +1255,8 @@ fn score(painter: &egui::Painter, (x, rect): (f32, Rect), game: &Game) {
     if result.is_empty() {
         return;
     }
-    let font = Face::Cut.at(size::MICRO);
-    let wide = space::MD.mul_add(2.0, caps_width(painter, result, font.clone()));
-    let chip = Rect::from_center_size(
-        pos2(f32::midpoint(ours.left(), x), rect.top() + 44.0),
-        vec2(wide, 15.0),
-    );
-    painter.add(paint::slant(chip, true, true, tint));
-    let _result = caps_text(
-        painter,
-        chip.center(),
-        Align2::CENTER_CENTER,
-        result,
-        font,
-        colour::BG,
-    );
+    let at = pos2(f32::midpoint(ours.left(), x), rect.top() + 44.0);
+    let _chip = chip(painter, at, Align2::CENTER_CENTER, result, tint);
 }
 
 pub(crate) fn chevron(painter: &egui::Painter, c: Pos2, open: bool, tint: Color32) {
@@ -967,7 +1288,7 @@ fn scoreboard(ui: &mut Ui, game: &Game) {
         let everybody: Vec<&Line> = game.players.iter().collect();
         block(
             ui,
-            ("The Lobby", colour::TEXT_STRONG, Side::Enemy),
+            ("The Lobby", colour::ENEMY, Side::Enemy),
             &everybody,
             fitted,
         );
@@ -986,13 +1307,37 @@ fn sides(game: &Game) -> Option<(Vec<&Line>, Vec<&Line>)> {
     (!ours.is_empty() && !theirs.is_empty()).then_some((ours, theirs))
 }
 
-/// The columns that fit, and the room for times met, rank and peak before them.
-type Fitted = (&'static [Column], f32);
+/// The columns that fit, the room for times met, rank and peak before them,
+/// and how far a wide window spreads them.
+#[derive(Debug, Clone, Copy)]
+struct Fitted {
+    columns: &'static [Column],
+    standing: f32,
+    spread: f32,
+}
+
+impl Fitted {
+    fn rank(self) -> f32 {
+        RANK * self.spread
+    }
+
+    fn stands(self) -> f32 {
+        self.standing * self.spread
+    }
+
+    fn of(self, column: &Column) -> f32 {
+        column.width * self.spread
+    }
+}
+
+/// Past this a column is too far from the next one to read across.
+const SPREAD: f32 = 1.6;
 
 /// Times met, rank and peak go when they would cost K, D, A, K/D or ACS.
 fn fitting(width: f32) -> Fitted {
+    let room = width - CROP - space::LG;
     let most = |standing: f32| {
-        let mut left = width - (CROP + NAME + standing + space::LG);
+        let mut left = room - NAME - standing;
         COLUMNS
             .iter()
             .take_while(|c| {
@@ -1005,7 +1350,13 @@ fn fitting(width: f32) -> Fitted {
         keep if keep >= FIRST => (keep, STANDING),
         _ => (most(0.0), 0.0),
     };
-    (COLUMNS.get(..keep).unwrap_or(&[]), standing)
+    let columns = COLUMNS.get(..keep).unwrap_or(&[]);
+    let taken = NAME + standing + columns.iter().map(|c| c.width).sum::<f32>();
+    Fitted {
+        columns,
+        standing,
+        spread: (room / taken).clamp(1.0, SPREAD),
+    }
 }
 
 /// How many columns come before anybody's standing: K, D, A, K/D and ACS.
@@ -1015,134 +1366,195 @@ fn block(
     ui: &mut Ui,
     (title, tint, side): (&str, Color32, Side),
     players: &[&Line],
-    (columns, standing): Fitted,
+    fitted: Fitted,
 ) {
+    ui.add_space(space::SM);
     let (outer, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), board::PLATE), Sense::hover());
     let rect = outer.shrink2(vec2(space::XL, 0.0));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(
-            Rect::from_min_size(pos2(rect.left(), rect.center().y - 7.0), vec2(3.0, 14.0)),
-            0,
-            tint,
-        );
-        let _title = caps_text(
+        board::plate(painter, rect, tint);
+        let titled = caps_text(
             painter,
-            pos2(rect.left() + space::MD, rect.center().y),
+            pos2(rect.left() + space::LG, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            Face::Heavy.at(size::TITLE),
-            tint,
+            Face::Cut.at(17.0),
+            colour::BG,
         );
-        let mut x = rect.right() - space::LG;
-        for column in columns.iter().rev() {
-            let _head = caps_text(
-                painter,
-                pos2(x, rect.center().y + 1.0),
-                Align2::RIGHT_CENTER,
-                column.head,
-                paint::label(),
-                colour::TEXT_FAINT,
-            );
-            x -= column.width;
-        }
-        for (head, at, align) in [
-            ("Met", met_right(x), Align2::RIGHT_CENTER),
-            ("Rank", x - RANK - RANK, Align2::LEFT_CENTER),
-            ("Peak", x - RANK, Align2::LEFT_CENTER),
-        ]
-        .into_iter()
-        .filter(|_| standing > 0.0)
-        {
-            let _head = caps_text(
-                painter,
-                pos2(at, rect.center().y + 1.0),
-                align,
-                head,
-                paint::label(),
-                colour::TEXT_FAINT,
-            );
-        }
+        let ends = (titled.right() + space::LG, rect.right() - space::XL);
+        board::plate_figures(painter, averages(players), ends, rect.center().y);
     }
+    heads(ui, fitted);
+    let best = |column: &Column| best(column, players);
+    let best: Vec<Option<f64>> = fitted.columns.iter().map(best).collect();
     for (n, player) in players.iter().enumerate() {
         let id = ui.id().with(("history-line", n, title));
         motion::arrive(ui, id, motion::stagger(n, players.len()), |ui| {
-            let stripe = n.is_multiple_of(2);
-            line(ui, player, (side, stripe), (columns, standing));
+            line(ui, player, (side, &best), fitted);
         });
     }
     ui.add_space(space::MD);
 }
 
-fn line(ui: &mut Ui, player: &Line, (side, stripe): (Side, bool), (columns, standing): Fitted) {
+fn heads(ui: &mut Ui, fitted: Fitted) {
     let (outer, _response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::hover());
+    let rect = outer.shrink2(vec2(space::XL, 0.0));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let head = |head: &str, x: f32, align: Align2| {
+        let at = pos2(x, rect.center().y + space::SM);
+        let _head = caps_text(
+            ui.painter(),
+            at,
+            align,
+            head,
+            paint::label(),
+            colour::TEXT_FAINT,
+        );
+    };
+    let mut x = rect.right() - space::LG;
+    for column in fitted.columns.iter().rev() {
+        head(column.head, x, Align2::RIGHT_CENTER);
+        x -= fitted.of(column);
+    }
+    if fitted.standing > 0.0 {
+        head("Met", met_right(x, fitted), Align2::RIGHT_CENTER);
+        head("Rank", fitted.rank().mul_add(-2.0, x), Align2::LEFT_CENTER);
+        head("Peak", x - fitted.rank(), Align2::LEFT_CENTER);
+    }
+}
+
+/// A side's ACS, K/D and average rank, the way its plate draws them.
+fn averages(players: &[&Line]) -> [(&'static str, Option<String>); 3] {
+    let mean =
+        |of: &[u32]| (!of.is_empty()).then(|| f64::from(of.iter().sum::<u32>()) / of.len() as f64);
+    let every =
+        |of: fn(&Line) -> Option<u32>| players.iter().filter_map(|p| of(p)).collect::<Vec<_>>();
+    let ranked = every(|p| p.tier.filter(|t| *t >= 3));
+    let (kills, deaths) = (every(|p| p.kills), every(|p| p.deaths));
+    let deaths = f64::from(deaths.iter().sum::<u32>()).max(1.0);
+    [
+        ("ACS", mean(&every(|p| p.acs)).map(|n| format!("{n:.0}"))),
+        (
+            "K/D",
+            (!kills.is_empty())
+                .then(|| format!("{:.2}", f64::from(kills.iter().sum::<u32>()) / deaths)),
+        ),
+        ("Avg", mean(&ranked).map(|n| rank_name(n.round() as u32))),
+    ]
+}
+
+/// The best figure a side had in a column, or `None` when nobody stood out.
+fn best(column: &Column, players: &[&Line]) -> Option<f64> {
+    let figures = || players.iter().filter_map(|p| (column.value)(p));
+    let (low, high) = (figures().reduce(f64::min)?, figures().reduce(f64::max)?);
+    (low < high).then_some(if column.low { low } else { high })
+}
+
+fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted: Fitted) {
+    let (outer, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    response.widget_info(|| {
+        let said = [
+            player.name.clone(),
+            player.agent.clone(),
+            player.rank.clone(),
+            Some(kda(player)),
+            player.acs.map(|acs| format!("ACS {acs}")),
+        ];
+        let said: Vec<String> = said.into_iter().flatten().collect();
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said.join(", "))
+    });
     let rect = outer.shrink2(vec2(space::XL, 0.0));
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    if player.is_subject {
-        painter.rect_filled(rect, 0, colour::BG_SELECTED);
-    } else if stripe {
-        painter.rect_filled(rect, 0, colour::BG_RAISED);
-    }
+    let ground = if player.is_subject {
+        colour::BG_SELECTED
+    } else {
+        colour::BG_RAISED
+    };
+    painter.rect_filled(rect, 0, ground);
     let face = stand_in(player);
     paint::crop(
         painter,
         &face,
-        Rect::from_min_size(rect.min + vec2(0.0, 1.0), vec2(CROP, ROW - 2.0)),
+        Rect::from_min_size(rect.min, vec2(CROP, ROW)),
     );
+    let middle = rect.center().y;
     let mut x = rect.right() - space::LG;
     let numbers = Face::Number.at(size::BODY + 1.0);
-    for column in columns.iter().rev() {
-        let text = (column.cell)(player).unwrap_or_else(|| "-".to_owned());
-        let tint = match (column.good)(player) {
-            Some(good) => paint::heat(side, good),
-            None if player.is_subject => colour::TEXT_STRONG,
-            None => colour::TEXT,
+    for (column, best) in fitted.columns.iter().zip(best).rev() {
+        let value = (column.value)(player);
+        let text = value.map_or_else(|| "-".to_owned(), |n| column.unit.write(n));
+        // The same numbers at both ends of the comparison, so equal is exact.
+        let _cell = if value.is_some() && value == *best {
+            caps_text(
+                painter,
+                pos2(x, middle),
+                Align2::RIGHT_CENTER,
+                &text,
+                Face::Heavy.at(18.0),
+                paint::win(side),
+            )
+        } else {
+            let tint = if player.is_subject {
+                colour::TEXT_STRONG
+            } else {
+                colour::TEXT
+            };
+            paint::numeral(painter, &text, pos2(x, middle), &numbers, tint)
         };
-        let _cell = paint::numeral(painter, &text, pos2(x, rect.center().y), &numbers, tint);
-        x -= column.width;
+        x -= fitted.of(column);
     }
-    let middle = rect.center().y;
-    if standing > 0.0 {
-        rank(
-            painter,
-            (player.tier, player.rank.as_deref()),
-            pos2(x - RANK - RANK, middle),
-            player.is_subject,
-        );
-        rank(
-            painter,
-            (player.peak, player.peak_rank.as_deref()),
-            pos2(x - RANK, middle),
-            player.is_subject,
-        );
-    }
-    if let Some(met) = player.met.filter(|&n| n > 0 && standing > 0.0) {
-        let _met = paint::numeral(
-            painter,
-            &format!("{met}x"),
-            pos2(met_right(x), middle),
-            &Face::Number.at(size::BODY),
-            colour::INFO,
-        );
+    if fitted.standing > 0.0 {
+        standing(painter, player, pos2(x, middle), fitted);
     }
     name(
         painter,
         &face,
-        (rect.left() + CROP + space::LG, x - standing - space::LG),
-        rect.center().y,
+        (
+            rect.left() + CROP + space::LG,
+            x - fitted.stands() - space::LG,
+        ),
+        middle,
         player.is_subject,
     );
 }
 
+/// Their rank, their peak and times met, up to where the figures begin.
+fn standing(painter: &egui::Painter, player: &Line, at: Pos2, fitted: Fitted) {
+    rank(
+        painter,
+        (player.tier, player.rank.as_deref()),
+        pos2(fitted.rank().mul_add(-2.0, at.x), at.y),
+        player.is_subject,
+    );
+    rank(
+        painter,
+        (player.peak, player.peak_rank.as_deref()),
+        pos2(at.x - fitted.rank(), at.y),
+        player.is_subject,
+    );
+    if let Some(met) = player.met.filter(|&n| n > 0) {
+        let _met = paint::numeral(
+            painter,
+            &format!("{met}x"),
+            pos2(met_right(at.x, fitted), at.y),
+            &Face::Number.at(size::BODY),
+            colour::INFO,
+        );
+    }
+}
+
 /// Where times met ends, right aligned like the figures, given where the
 /// figures begin.
-fn met_right(figures: f32) -> f32 {
-    figures - RANK - RANK - space::LG
+fn met_right(figures: f32, fitted: Fitted) -> f32 {
+    fitted.rank().mul_add(-2.0, figures) - space::LG
 }
 
 /// A rank with its emblem, their rank in that game or their peak, or a dash
@@ -1208,7 +1620,7 @@ fn name(painter: &egui::Painter, face: &Player, (left, right): (f32, f32), middl
     }
 }
 
-fn stand_in(line: &Line) -> Player {
+pub(crate) fn stand_in(line: &Line) -> Player {
     Player {
         name: line.name.clone(),
         agent: line.agent.clone(),
@@ -1225,7 +1637,7 @@ fn kd(line: &Line) -> Option<f64> {
     )
 }
 
-fn kda(line: &Line) -> String {
+pub(crate) fn kda(line: &Line) -> String {
     let each = |n: Option<u32>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
     format!(
         "{} / {} / {}",
@@ -1235,7 +1647,31 @@ fn kda(line: &Line) -> String {
     )
 }
 
-fn outcome(game: &Game) -> Color32 {
+/// Your line on its scoreboard.
+pub(crate) fn you(game: &Game) -> Option<&Line> {
+    game.players.iter().find(|p| p.is_subject)
+}
+
+/// What it did to your rating, but for a placement, which has none to move.
+pub(crate) fn rated(game: &Game) -> Option<i64> {
+    game.rr_delta
+        .filter(|_| game.tier_after.is_none_or(|tier| tier >= 3))
+}
+
+/// A game in a sentence, for a screen reader.
+pub(crate) fn spoken(game: &Game) -> String {
+    let mut said = vec![game.map.clone().unwrap_or_else(|| "Unknown Map".to_owned())];
+    said.extend(game.mode.clone());
+    said.extend(game.result.clone());
+    said.extend(
+        game.score
+            .map(|[ours, theirs]| format!("{ours} to {theirs}")),
+    );
+    said.extend(rated(game).map(|rr| format!("{} RR", crate::panel::signed(rr))));
+    said.join(", ")
+}
+
+pub(crate) fn outcome(game: &Game) -> Color32 {
     match game.result.as_deref() {
         Some("Victory") => colour::ALLY,
         Some("Defeat") => colour::ENEMY,
@@ -1332,7 +1768,10 @@ fn dated(now_ms: i64, then_ms: i64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASK_AGAIN, FRESH, History, Past, Unit, ago, day_number, days_ago, fitting, shown};
+    use super::{
+        ASK_AGAIN, FRESH, History, Past, Unit, ago, day_number, days_ago, fitting, measures, shown,
+        verdict,
+    };
     use overseer_ui::space;
 
     #[test]
@@ -1450,12 +1889,85 @@ mod tests {
             "the rank goes first"
         );
         assert_eq!(
-            shown(space::XL.mul_add(1.0, 150.0)),
+            shown(space::XL.mul_add(1.0, 162.0)),
             2,
             "the score and the agent"
         );
         assert_eq!(shown(90.0), 1);
         assert_eq!(shown(80.0), 0);
+    }
+
+    #[test]
+    fn the_verdict_counts_what_beat_your_usual() {
+        let you = overseer_core::Line {
+            kills: Some(20),
+            deaths: Some(10),
+            acs: Some(200),
+            adr: Some(140),
+            hs_pct: Some(20),
+            kast: Some(75),
+            ..overseer_core::Line::default()
+        };
+        let said = |kd: f64, acs: f64, adr: f64, hs: f64, kast: f64| {
+            let usual = overseer_core::Usual {
+                kd: Some(kd),
+                acs: Some(acs),
+                adr: Some(adr),
+                hs_pct: Some(hs),
+                kast: Some(kast),
+                ..overseer_core::Usual::default()
+            };
+            verdict(&measures(&you, Some(&usual)))
+        };
+        let is = |said: Option<String>, what: &str| assert_eq!(said.as_deref(), Some(what));
+        is(
+            said(1.0, 150.0, 120.0, 30.0, 60.0),
+            "Better than your usual in four of five",
+        );
+        is(
+            said(1.0, 150.0, 120.0, 10.0, 60.0),
+            "Better than your usual in all five",
+        );
+        is(
+            said(3.0, 250.0, 160.0, 20.0, 75.0),
+            "Below your usual in three of five",
+        );
+        is(said(2.0, 201.0, 139.0, 20.0, 75.0), "About your usual");
+        assert_eq!(verdict(&measures(&you, None)), None, "nothing to compare");
+    }
+
+    #[test]
+    fn the_best_of_a_side_needs_somebody_to_beat() {
+        let line = |kills, deaths| overseer_core::Line {
+            kills: Some(kills),
+            deaths: Some(deaths),
+            ..overseer_core::Line::default()
+        };
+        let (a, b) = (line(20, 15), line(12, 9));
+        let [kills, deaths, ..] = &super::COLUMNS;
+        assert_eq!(super::best(kills, &[&a, &b]), Some(20.0));
+        assert_eq!(super::best(deaths, &[&a, &b]), Some(9.0));
+        assert_eq!(super::best(kills, &[&a]), None);
+    }
+
+    #[test]
+    fn the_board_asks_a_few_times_after_a_match_and_then_stops() {
+        let games = |id: &str| serde_json::json!({ "games": [{ "matchId": id }] });
+        let mut history = History::showing(games("a"));
+        assert_eq!(history.asks_for_board(), None);
+        let again = |history: &mut History, id: &str| {
+            let kept = std::mem::take(&mut history.past).into_kept();
+            history.past = Past::Asking { id: 1, kept };
+            history.answered(Ok(games(id)));
+            history.asks_for_board().is_some()
+        };
+        history.lobby_up(true);
+        assert!(again(&mut history, "a"), "Riot hasn't listed it yet");
+        assert!(again(&mut history, "a"));
+        assert!(!again(&mut history, "a"), "it was never listed");
+        history.lobby_up(true);
+        assert!(!again(&mut history, "b"), "it came");
+        assert!(History::default().asks_for_board().is_some());
     }
 
     #[test]
@@ -1516,11 +2028,11 @@ mod tests {
     #[test]
     fn a_narrow_scoreboard_keeps_the_game_over_the_ranks() {
         for width in (440..1400).step_by(20) {
-            let (columns, standing) = fitting(width as f32);
-            assert!(columns.len() >= 5, "{width} wide loses ACS");
-            assert!(standing == 0.0 || width > 700, "{width} wide");
+            let fitted = fitting(width as f32);
+            assert!(fitted.columns.len() >= 5, "{width} wide loses ACS");
+            assert!(fitted.standing == 0.0 || width > 700, "{width} wide");
         }
-        assert!(fitting(1200.0).1 > 0.0);
+        assert!(fitting(1200.0).standing > 0.0);
     }
 
     #[test]

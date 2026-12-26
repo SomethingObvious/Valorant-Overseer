@@ -306,6 +306,10 @@ impl Overseer {
         if let Some(team) = touched.worth {
             self.next_flagged(Some(&team));
         }
+        if let Some(game) = touched.game {
+            self.history.open_only(game);
+            self.perform(ui.ctx(), super::keys::Hint::History);
+        }
         match touched.waiting {
             Some(Asked::LastStats) => self.empty = Empty::LastStats,
             Some(Asked::Reconnect) => self.reconnect(ui.ctx()),
@@ -329,19 +333,21 @@ impl Overseer {
     fn rows(&self, ui: &mut Ui, place: Place) -> board::Touched {
         let kept;
         let mut said = None;
+        let recap = self.history.recap(self.link.live(), now_ms());
         let shown = if self.board.players.is_empty() {
             let asked = self.showing_kept() && place == Place::Window;
             let Some(you) = self.board.you.as_ref().filter(|_| asked) else {
-                let waiting = empty(
+                let (waiting, game) = empty(
                     ui,
                     (&self.link.status, &self.board),
                     self.reason(),
-                    self.pace(RESTATE),
+                    (self.pace(RESTATE), &recap),
                     (place == Place::Window)
                         .then_some(self.link.stopped.is_some() || self.link.broken.is_some()),
                 );
                 return board::Touched {
                     waiting,
+                    game,
                     ..board::Touched::default()
                 };
             };
@@ -369,6 +375,10 @@ impl Overseer {
             still: self.quality() == Quality::Efficient,
             since: (now - self.picks.roster_at) as f32,
             lost: self.link.lost_at.is_some(),
+            recap: (place == Place::Window
+                && super::feed::in_lobby(shown)
+                && !recap.games.is_empty())
+            .then_some(&recap),
         };
         let Some(said) = said else {
             return board::draw(ui, &scene);

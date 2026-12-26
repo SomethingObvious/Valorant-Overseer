@@ -26,6 +26,7 @@ mod overlay;
 mod panel;
 mod perf;
 mod probe;
+mod recap;
 mod settings;
 mod shot;
 mod sort;

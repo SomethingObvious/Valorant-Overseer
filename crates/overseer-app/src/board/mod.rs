@@ -8,6 +8,7 @@ mod rows;
 pub(crate) mod tip;
 
 pub(crate) use grid::COLUMNS;
+pub(crate) use heads::{PLATE, plate, plate_figures};
 pub(crate) use rows::{agent_beside, few_games, fit, rr, shown_name};
 
 use egui::{Margin, Rect, ScrollArea, Ui, pos2};
@@ -15,6 +16,7 @@ use overseer_core::Board;
 use overseer_ui::{colour, motion, space};
 
 use crate::notes::Notes;
+use crate::recap::{self, Recap};
 use crate::sort::{self, Sort};
 use rows::{ALLY, ENEMY, Look, Metrics, SMALL};
 
@@ -27,7 +29,7 @@ pub(crate) use card::STRIP_MIDDLE;
 
 const ITEM: f32 = space::SM;
 
-const NARROW: f32 = 640.0;
+pub(crate) const NARROW: f32 = 640.0;
 
 /// How long the red slab takes to wipe off the enemy block when a lobby
 /// lands.
@@ -61,6 +63,8 @@ pub(crate) struct Scene<'a> {
     pub(crate) still: bool,
     pub(crate) since: f32,
     pub(crate) lost: bool,
+    /// Your last match, for the room under a lobby with nobody to size up.
+    pub(crate) recap: Option<&'a Recap<'a>>,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +75,8 @@ pub(crate) struct Touched {
     pub(crate) heading: Option<&'static str>,
     pub(crate) worth: Option<String>,
     pub(crate) waiting: Option<Asked>,
+    /// The past game that was clicked.
+    pub(crate) game: Option<String>,
     /// The order the rows are in, from [`grid::Grid::sorted`].
     pub(crate) sorted: Sort,
 }
@@ -283,7 +289,15 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
     }
     ladder::draw(ui, scene.board, order);
     foot::notice(ui, scene.board);
-    foot::session(ui, scene.board);
+    let room = ui.clip_rect().bottom() - ui.cursor().top() - space::MD;
+    let drew = scene
+        .recap
+        .map(|recap| recap::draw(ui, recap, scene.board, room))
+        .unwrap_or_default();
+    touched.game = drew.game;
+    if !drew.session {
+        foot::session(ui, scene.board);
+    }
 }
 
 pub(crate) const LAST_SELECTED: &str = "board-selected";
@@ -310,7 +324,7 @@ pub(crate) fn full_width() -> f32 {
     2.0f32.mul_add(GUTTER, identity(false) + grid::full())
 }
 
-fn identity(narrow: bool) -> f32 {
+pub(crate) fn identity(narrow: bool) -> f32 {
     if narrow {
         SMALL.crop() + space::LG + 116.0
     } else {
@@ -466,6 +480,7 @@ mod tests {
                 still: true,
                 since: 0.0,
                 lost: false,
+                recap: None,
             };
             super::selection_moved(&ctx, &scene)
         };

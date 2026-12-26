@@ -28,6 +28,7 @@ struct Scene {
     notes: Notes,
     career: Career,
     settings: Settings,
+    past: History,
     ready: bool,
 }
 
@@ -43,6 +44,7 @@ impl Scene {
                 welcome: Welcome::Seen,
                 ..Settings::default()
             },
+            past: History::default(),
             ready: true,
         }
     }
@@ -71,6 +73,10 @@ impl Scene {
     fn updated(mut self, newest: &str) -> Self {
         self.settings.updates.newest_release = Some(newest.to_owned());
         self
+    }
+
+    fn played(self, past: History) -> Self {
+        Self { past, ..self }
     }
 
     fn lived(self, career: Career) -> Self {
@@ -547,6 +553,7 @@ fn draw(ui: &mut Ui, scene: &mut Scene) {
             sort: &scene.sort,
             notes: &mut scene.notes,
             career: &scene.career,
+            recap: &scene.past.recap(true, NOW_MS),
         },
     );
 }
@@ -698,7 +705,101 @@ fn scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
             vec2(860.0, 240.0),
             Scene::empty().updated("99.0.0"),
         ),
+        ("home", vec2(1200.0, 680.0), home(an_evening())),
+        ("home-compact", vec2(520.0, 900.0), home(an_evening())),
+        ("home-loading", vec2(860.0, 420.0), home(History::loading())),
+        ("home-unranked", vec2(1200.0, 680.0), unranked()),
+        (
+            "home-lobby",
+            vec2(1200.0, 640.0),
+            Scene::of(None).with(alone()).played(an_evening()),
+        ),
     ]
+}
+
+/// Waiting for the Riot Client with your row and your games kept.
+fn home(past: History) -> Scene {
+    Scene::empty()
+        .with(Board {
+            you: Some(kept()),
+            ..Board::default()
+        })
+        .played(past)
+}
+
+/// The menus with nobody else in the party.
+fn alone() -> Board {
+    let board = sample();
+    Board {
+        state: Some("MENUS".to_owned()),
+        state_label: Some("Signed In".to_owned()),
+        players: board
+            .players
+            .into_iter()
+            .filter(|p| p.is_self)
+            .map(|p| Player { party: None, ..p })
+            .collect(),
+        self_team: board.self_team,
+        session: board.session,
+        ..Board::default()
+    }
+}
+
+pub(crate) fn an_evening() -> History {
+    let hours = [(4, 12), (5, -14), (6, 17), (7, -19), (8, 14)];
+    History::showing(with_more(past_games(), &hours))
+}
+
+/// An unrated game by somebody with no rank and nothing usual to compare with.
+fn unranked() -> Scene {
+    let mut you = kept();
+    (you.player.rank_tier, you.player.rr) = (Some(0), None);
+    Scene::empty()
+        .with(Board {
+            you: Some(you),
+            ..Board::default()
+        })
+        .played(unrated())
+}
+
+fn unrated() -> History {
+    let you = serde_json::json!({
+        "puuid": "me", "name": "Tenzei#0505", "team": "Blue", "agent": "Brimstone",
+        "kills": 14, "deaths": 16, "assists": 5, "acs": 188, "adr": 121, "isSubject": true,
+    });
+    History::showing(serde_json::json!({ "games": [{
+        "matchId": "unrated", "map": "Haven", "mode": "Unrated",
+        "startedAt": NOW_MS - 30 * 60_000, "lengthMs": 2_100_000,
+        "score": [9, 13], "result": "Defeat", "yourTeam": "Blue", "players": [you],
+    }] }))
+}
+
+/// `games` with more ranked ones that began so many hours ago.
+fn with_more(mut games: serde_json::Value, more: &[(i64, i64)]) -> serde_json::Value {
+    let Some(list) = games.get_mut("games").and_then(|g| g.as_array_mut()) else {
+        return games;
+    };
+    let maps = ["Lotus", "Sunset", "Bind", "Split", "Pearl"];
+    for (&(hours, rr), map) in more.iter().zip(maps.iter().cycle()) {
+        let won = rr > 0;
+        list.push(serde_json::json!({
+            "matchId": format!("more-{hours}"), "map": map, "mode": "Competitive",
+            "startedAt": NOW_MS - hours * 3_600_000, "lengthMs": 2_100_000,
+            "score": if won { [13, 8] } else { [9, 13] },
+            "result": if won { "Victory" } else { "Defeat" }, "rrDelta": rr, "yourTeam": "Blue",
+            "rrAfter": 50, "tierAfter": 14, "rankAfter": "Gold 3", "tierBefore": 14,
+            "players": [{
+                "puuid": "me", "name": "Tenzei#0505", "team": "Blue", "agent": "Brimstone",
+                "kills": 18, "deaths": 14, "assists": 7, "acs": 221, "isSubject": true,
+            }],
+        }));
+    }
+    list.sort_by_key(|g| {
+        -g.get("startedAt")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    });
+    games
 }
 
 #[test]
@@ -734,10 +835,14 @@ fn every_layout_is_unchanged() {
         harness.snapshot(name);
     }
 
-    let mut results = settings_shot();
+    let mut results = settings_shot("settings", vec2(880.0, 2700.0));
+    results.extend(settings_shot("settings-small", vec2(540.0, 1100.0)));
+    results.extend(settings_shot("settings-wide", vec2(1600.0, 700.0)));
     results.extend(help_shot());
     results.extend(overlay_shot());
-    results.extend(history_shot());
+    results.extend(history_shot("history", vec2(1200.0, 860.0)));
+    results.extend(history_shot("history-wide", vec2(1600.0, 860.0)));
+    results.extend(history_shot("history-small", vec2(520.0, 860.0)));
     results.extend(lineups_shot());
     results.extend(harness.take_snapshot_results());
     if let Err(failed) = results.into_result() {
@@ -822,7 +927,11 @@ fn past_games() -> serde_json::Value {
 }
 
 fn noted_history() -> History {
-    let mut history = History::showing(past_games());
+    let moves = [
+        16, -14, 21, -19, 15, 24, -17, 19, -20, 22, 17, -23, 18, -16, 20, -15, 14,
+    ];
+    let hours: Vec<(i64, i64)> = (100..).step_by(9).zip(moves).collect();
+    let mut history = History::showing(with_more(past_games(), &hours));
     history.notes.set(
         "m1",
         Note {
@@ -836,24 +945,22 @@ fn noted_history() -> History {
 /// The clock the History snapshot reads, so "3 hours ago" stays true.
 const NOW_MS: i64 = 1_790_000_000_000;
 
-fn history_shot() -> egui_kittest::SnapshotResults {
-    let mut shot = Harness::builder()
-        .with_size(vec2(1200.0, 780.0))
-        .build_ui_state(
-            |ui, state: &mut (bool, History)| {
-                if state.0 {
-                    let _noted = state.1.show(ui, NOW_MS, true);
-                }
-            },
-            (false, noted_history()),
-        );
+fn history_shot(name: &str, size: egui::Vec2) -> egui_kittest::SnapshotResults {
+    let mut shot = Harness::builder().with_size(size).build_ui_state(
+        |ui, state: &mut (bool, History)| {
+            if state.0 {
+                let _noted = state.1.show(ui, NOW_MS, true);
+            }
+        },
+        (false, noted_history()),
+    );
     design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
     shot.run();
-    shot.snapshot("history");
+    shot.snapshot(name);
     shot.take_snapshot_results()
 }
 
@@ -1530,6 +1637,7 @@ fn overlay_board(ui: &mut Ui, board: &Board) {
             still: true,
             since: 10.0,
             lost: false,
+            recap: None,
         },
     );
 }
@@ -1580,42 +1688,40 @@ fn help_shot() -> egui_kittest::SnapshotResults {
     shot.take_snapshot_results()
 }
 
-fn settings_shot() -> egui_kittest::SnapshotResults {
-    let mut shot = Harness::builder()
-        .with_size(vec2(880.0, 2700.0))
-        .build_ui_state(
-            |ui, state: &mut (bool, Settings)| {
-                if state.0 {
-                    view::settings(
-                        ui,
-                        &mut state.1,
-                        (Quality::Rich, None, &machine()),
-                        (
-                            view::Trouble {
-                                hotkey: Some("Access is denied."),
-                                tray: Some("assets/overseer.ico: not found"),
-                            },
-                            std::path::Path::new("."),
-                            // The proxy isn't running, so the switch says
-                            // what turning it on will do.
-                            &mut {
-                                let mut offline = crate::offline::Offline::default();
-                                offline.state = Some(crate::offline::State::default());
-                                offline
-                            },
-                        ),
-                    );
-                }
-            },
-            (false, Settings::default()),
-        );
+fn settings_shot(name: &str, size: egui::Vec2) -> egui_kittest::SnapshotResults {
+    let mut shot = Harness::builder().with_size(size).build_ui_state(
+        |ui, state: &mut (bool, Settings)| {
+            if state.0 {
+                view::settings(
+                    ui,
+                    &mut state.1,
+                    (Quality::Rich, None, &machine()),
+                    (
+                        view::Trouble {
+                            hotkey: Some("Access is denied."),
+                            tray: Some("assets/overseer.ico: not found"),
+                        },
+                        std::path::Path::new("."),
+                        // The proxy isn't running, so the switch says
+                        // what turning it on will do.
+                        &mut {
+                            let mut offline = crate::offline::Offline::default();
+                            offline.state = Some(crate::offline::State::default());
+                            offline
+                        },
+                    ),
+                );
+            }
+        },
+        (false, Settings::default()),
+    );
     design::fonts::install_fonts(&shot.ctx);
     shot.ctx.set_style_of(egui::Theme::Dark, design::style());
     shot.run();
     shot.state_mut().0 = true;
     shot.run();
     shot.run();
-    shot.snapshot("settings");
+    shot.snapshot(name);
     shot.take_snapshot_results()
 }
 

@@ -375,13 +375,16 @@ impl Overseer {
         )
     }
 
-    /// How long until the open History asks for its games again. Nothing
-    /// finishes during a match, and the lobby needs the requests.
+    /// How long until your games are asked for again, for History or for the
+    /// board while you wait. Nothing finishes during a match, and the lobby
+    /// needs the requests.
     fn history_due(&self) -> Option<std::time::Duration> {
-        if self.screen != Screen::History || playing(self.board.state.as_deref()) {
-            return None;
+        match self.screen {
+            _ if playing(self.board.state.as_deref()) => None,
+            Screen::History => self.history.asks_again(),
+            Screen::Board => self.history.asks_for_board(),
+            Screen::Settings | Screen::Lineups | Screen::Help => None,
         }
-        self.history.asks_again()
     }
 
     fn chrome(&mut self, ctx: &egui::Context, pressed: header::Chrome) {
@@ -497,6 +500,9 @@ impl Overseer {
                 let asked = serde_json::json!({ "kind": art.0.label(), "name": art.1 });
                 self.art_asks.push((self.bridge.ask("art", asked), art));
             }
+            if self.screen == Screen::Board {
+                let _others = self.history.not_mine(me(&self.board));
+            }
             if let Some(left) = self.history_due() {
                 if left.is_zero() {
                     self.history.ask(&self.bridge, true, me(&self.board));
@@ -577,7 +583,7 @@ fn board_waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + 'static + use<>
 }
 
 #[cfg(test)]
-pub(crate) fn snapshot_empty(ui: &mut Ui, shown: &Board) {
+pub(crate) fn snapshot_empty(ui: &mut Ui, shown: &Board, recap: &crate::recap::Recap<'_>) {
     let board = Board {
         waiting: Some("game".to_owned()),
         you: shown.you.clone(),
@@ -587,9 +593,14 @@ pub(crate) fn snapshot_empty(ui: &mut Ui, shown: &Board) {
         ui,
         (&overseer_core::Status::Live, &board),
         None,
-        motion::EFFICIENT,
+        (motion::EFFICIENT, recap),
         Some(false),
     );
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_in_lobby(board: &Board) -> bool {
+    feed::in_lobby(board)
 }
 
 #[cfg(test)]
@@ -677,6 +688,34 @@ mod tests {
         assert_eq!(app.history_due(), None);
         app.board.state = Some("MENUS".to_owned());
         assert!(app.history_due().is_some());
+        app.screen = super::Screen::Board;
+        assert_eq!(app.history_due(), None, "the board has them already");
+        app.history.lobby_up(true);
+        assert!(app.history_due().is_some_and(|left| !left.is_zero()));
+        app.board.state = Some("INGAME".to_owned());
+        assert_eq!(app.history_due(), None);
+    }
+
+    #[test]
+    fn a_past_game_opens_in_history() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut app = super::testing(
+            &super::Board::default(),
+            0,
+            &crate::settings::Settings::default(),
+        );
+        app.history = crate::shot::an_evening();
+        let mut harness = drawn(app, 1200.0);
+        let game = "Lotus, Competitive, Victory, 13 to 8, +12 RR, open it in History";
+        harness.get_by_label(game).focus();
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        for _frame in 0..30 {
+            harness.step();
+        }
+        let app = harness.state().as_ref().expect("the app is up");
+        assert_eq!(app.screen, super::Screen::History);
+        assert!(app.history.is_open("more-4"));
     }
 
     #[test]

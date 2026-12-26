@@ -34,6 +34,40 @@ pub(crate) fn double_rule(painter: &egui::Painter, x: std::ops::RangeInclusive<f
     );
 }
 
+/// A section's name with the double line after it, and `right` at the end of
+/// the line.
+pub(crate) fn heading(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    right: &str,
+    points: f32,
+) -> Rect {
+    let middle = rect.center().y;
+    let drawn = overseer_ui::text::caps_text(
+        painter,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        text,
+        Face::Heavy.at(points),
+        colour::TEXT_STRONG,
+    );
+    let mut end = rect.right();
+    if !right.is_empty() {
+        let said = overseer_ui::text::caps_text(
+            painter,
+            pos2(end, middle + 1.0),
+            Align2::RIGHT_CENTER,
+            right,
+            label(),
+            colour::TEXT_DIM,
+        );
+        end = said.left() - space::MD;
+    }
+    double_rule(painter, drawn.right() + space::MD..=end, middle + 1.0);
+    drawn
+}
+
 pub(crate) fn slant(rect: Rect, lead: bool, tail: bool, fill: Color32) -> Shape {
     Shape::convex_polygon(slanted(rect, lead, tail), fill, egui::Stroke::NONE)
 }
@@ -188,7 +222,7 @@ pub(crate) fn figure(painter: &egui::Painter, player: &Player, square: Rect, rim
     }
 }
 
-fn paint_face(
+pub(crate) fn paint_face(
     painter: &egui::Painter,
     face: &egui::TextureHandle,
     rect: Rect,

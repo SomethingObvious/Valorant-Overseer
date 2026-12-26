@@ -496,6 +496,7 @@ mod tests {
                     still: true,
                     since: 10.0,
                     lost: false,
+                    recap: None,
                 };
                 drew = draw(ui, &scene).drew;
             });

@@ -100,6 +100,25 @@ fn light_said(word: &str, why: &str) -> String {
 }
 
 pub(crate) fn backdrop(painter: &egui::Painter, rect: Rect, map: Option<&str>) {
+    band(
+        painter,
+        rect,
+        map,
+        150,
+        &[(0.0, 215), (0.5, 90), (1.0, 140)],
+    );
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::VOID));
+}
+
+/// A map's art lit to `light`, under a ramp that is as dark as `shade` says at
+/// each share of the width.
+pub(crate) fn band(
+    painter: &egui::Painter,
+    rect: Rect,
+    map: Option<&str>,
+    light: u8,
+    shade: &[(f32, u8)],
+) {
     painter.rect_filled(rect, 0, colour::BG_RAISED);
     if let Some(strip) = map.and_then(|m| art::map(painter.ctx(), m)) {
         let texture = strip.size_vec2();
@@ -110,31 +129,27 @@ pub(crate) fn backdrop(painter: &egui::Painter, rect: Rect, map: Option<&str>) {
         mesh.add_rect_with_uv(
             rect,
             Rect::from_min_max(pos2(0.0, top), pos2(1.0, top + band)),
-            Color32::from_gray(150),
+            Color32::from_gray(light),
         );
         painter.add(Shape::mesh(mesh));
     }
     let mut ramp = Mesh::default();
-    for (x, y, alpha) in [
-        (rect.left(), rect.top(), 215_u8),
-        (rect.center().x, rect.top(), 90),
-        (rect.center().x, rect.bottom(), 90),
-        (rect.left(), rect.bottom(), 215),
-        (rect.right(), rect.top(), 140),
-        (rect.right(), rect.bottom(), 140),
-    ] {
-        ramp.vertices.push(Vertex {
-            pos: pos2(x, y),
-            uv: egui::epaint::WHITE_UV,
-            color: colour::BG.gamma_multiply_u8(alpha),
-        });
+    for (across, alpha) in shade {
+        let x = rect.width().mul_add(*across, rect.left());
+        for y in [rect.top(), rect.bottom()] {
+            ramp.vertices.push(Vertex {
+                pos: pos2(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: colour::BG.gamma_multiply_u8(*alpha),
+            });
+        }
     }
-    ramp.add_triangle(0, 1, 2);
-    ramp.add_triangle(0, 2, 3);
-    ramp.add_triangle(1, 4, 5);
-    ramp.add_triangle(1, 5, 2);
+    for at in 1..shade.len() as u32 {
+        let from = 2 * (at - 1);
+        ramp.add_triangle(from, from + 1, from + 3);
+        ramp.add_triangle(from, from + 3, from + 2);
+    }
     painter.add(Shape::mesh(ramp));
-    painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::VOID));
 }
 
 /// The map's name, or Overseer's. Returns where it ends and the bottom of its capitals.

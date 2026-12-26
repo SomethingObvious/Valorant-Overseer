@@ -1,23 +1,22 @@
 use std::os::windows::process::CommandExt as _;
 
-use egui::{Align2, ScrollArea, Sense, Ui, pos2, vec2};
+use egui::{Align2, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 
-#[cfg(test)]
-use crate::board;
-use crate::board::COLUMNS;
-use crate::board::grid::Column;
+use crate::app;
+use crate::board::grid::{Column, Grid};
+use crate::board::{self, COLUMNS, paint};
 use crate::controls;
 use crate::hotkey;
 use crate::lineups::{COLOURS, SIZES, SPEEDS, speed_name, swatch};
 use crate::offline::{Look, Offline};
 use crate::overlay::Corner;
+#[cfg(test)]
+use crate::panel;
 use crate::settings::{Discord, MapTurn, Quality, Settings, Showing};
 #[cfg(test)]
 use crate::sort::Sort;
 #[cfg(test)]
-use crate::{app, panel};
-#[cfg(test)]
-use egui::{CentralPanel, Panel};
+use egui::CentralPanel;
 #[cfg(test)]
 use overseer_core::Board;
 use overseer_ui::fonts::Face;
@@ -30,6 +29,10 @@ pub(crate) struct Trouble<'a> {
     pub(crate) tray: Option<&'a str>,
 }
 
+/// The width with room for the list of sections beside the settings.
+const LISTED: f32 = 800.0;
+const LIST: f32 = 176.0;
+
 pub(crate) fn settings(
     ui: &mut Ui,
     settings: &mut Settings,
@@ -38,58 +41,41 @@ pub(crate) fn settings(
 ) -> bool {
     let mut changed = false;
     let still = quality == Quality::Efficient;
+    let window = ui.available_width();
+    let listed = window >= LISTED;
+    let open = open_section(ui.ctx());
+    if listed {
+        Panel::left("settings-list")
+            .exact_size(LIST)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(colour::BG_RAISED.gamma_multiply(0.6)))
+            .show(ui, list);
+    }
     ScrollArea::vertical()
         .id_salt("settings")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(space::LG);
-            title(ui, "Settings", "Press Esc or the gear to go back.");
-            jumps(ui);
+            if listed {
+                // The first section's own space above it would leave a gap.
+                ui.add_space(space::LG - space::XXL);
+            } else {
+                ui.add_space(space::LG);
+                title(ui, "Settings", LEAVE);
+                jumps(ui);
+            }
+            forget_passed(ui);
+
+            changed |= columns(ui, settings, window, still);
+            changed |= tags(ui, settings, still);
+            changed |= layout(ui, settings, still);
 
             offline_chat(ui, offline, still);
             changed |= discord(ui, settings, still);
-            changed |= columns(ui, settings, still);
-            changed |= tags(ui, settings, still);
-
-            section(ui, "Layout", "How the main window is arranged.");
-            if switch(
-                ui,
-                "Detail Panel",
-                "Show the selected player's details on the right",
-                settings.panel,
-                false,
-                still,
-            ) {
-                settings.panel = !settings.panel;
-                changed = true;
-            }
-            if switch(
-                ui,
-                "Enemies First",
-                "List the enemy team above your team",
-                settings.enemies_first,
-                false,
-                still,
-            ) {
-                settings.enemies_first = !settings.enemies_first;
-                changed = true;
-            }
-            if switch(
-                ui,
-                "Minimize in Matches",
-                "Minimize this window when agent select ends, so closing a browser takes you back to the game",
-                settings.minimize_in_matches,
-                false,
-                still,
-            ) {
-                settings.minimize_in_matches = !settings.minimize_in_matches;
-                changed = true;
-            }
-
             changed |= overlay(ui, settings, trouble, still);
 
             changed |= clips(ui, settings, still);
 
+            tray(ui, trouble.tray.is_some());
             changed |= your_pc(ui, settings, machine, still);
             changed |= effort(ui, settings, quality, why);
             changed |= updates(ui, settings, still);
@@ -97,6 +83,40 @@ pub(crate) fn settings(
             uninstall(ui, root);
             ui.add_space(space::XXL);
         });
+    // The list is drawn before the sections say which of them is at the top.
+    if listed && open_section(ui.ctx()) != open {
+        ui.ctx().request_repaint();
+    }
+    changed
+}
+
+const LEAVE: &str = "Press Esc or the gear to go back.";
+
+fn layout(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
+    let mut changed = false;
+    section(ui, "Layout", "How the main window is arranged.");
+    for (name, about, on) in [
+        (
+            "Detail Panel",
+            "Show the selected player's details on the right",
+            &mut settings.panel,
+        ),
+        (
+            "Enemies First",
+            "List the enemy team above your team",
+            &mut settings.enemies_first,
+        ),
+        (
+            "Minimize in Matches",
+            "Minimize this window when agent select ends, so closing a browser takes you back to the game",
+            &mut settings.minimize_in_matches,
+        ),
+    ] {
+        if switch(ui, name, about, *on, false, still) {
+            *on = !*on;
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -528,26 +548,244 @@ fn keys(ui: &mut Ui) {
     }
 }
 
-fn columns(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
-    section(
+fn columns(ui: &mut Ui, settings: &mut Settings, window: f32, still: bool) -> bool {
+    let on = COLUMNS
+        .iter()
+        .filter(|c| !settings.hidden_columns.iter().any(|h| h == c.head))
+        .count();
+    section_with(
         ui,
         "Columns",
-        "Choose which stats show on each player's row.",
+        &format!("{on} on"),
+        "Click a stat to show or hide it. This is how a row looks with your choices.",
     );
+    preview(ui, settings, window);
     let changed = if ui.available_width() < TWO_ABREAST {
         switches(ui, &COLUMNS, settings, still)
     } else {
         let (first, second) = COLUMNS.split_at(COLUMNS.len().div_ceil(2));
         let mut changed = false;
-        ui.columns(2, |side| {
-            if let [left, right] = side {
-                changed |= switches(left, first, settings, still);
-                changed |= switches(right, second, settings, still);
-            }
+        // Scoped, so the chips under this keep their own spacing.
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.columns(2, |side| {
+                if let [left, right] = side {
+                    changed |= switches(left, first, settings, still);
+                    changed |= switches(right, second, settings, still);
+                }
+            });
         });
         changed
     };
+    section(
+        ui,
+        "Games Counted",
+        "How many games each row's numbers come from, and how long they're kept.",
+    );
     changed | games_read(ui, settings) | party_kept(ui, settings)
+}
+
+/// The columns the board drops in a window this wide.
+fn dropped(settings: &Settings, window: f32) -> Vec<&'static str> {
+    let panel = settings.panel && window >= app::COMPACT;
+    let panel = if panel {
+        app::split::panel_width(window, settings.panel_width)
+    } else {
+        0.0
+    };
+    let room = board::GUTTER.mul_add(-2.0, (window - panel).min(board::full_width()));
+    Grid::new(
+        room,
+        board::identity(room < board::NARROW),
+        &settings.hidden_columns,
+    )
+    .dropped
+}
+
+/// What the row under Columns says about the choices.
+fn fits(dropped: &[&str], panel: bool) -> String {
+    let named = match dropped {
+        [] => return "Everything you chose fits at this width.".to_owned(),
+        [one] => (*one).to_owned(),
+        [one, two] => format!("{one} and {two}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    };
+    let or = if panel {
+        " or the detail panel is off"
+    } else {
+        ""
+    };
+    format!("{named} won't fit until the window is wider{or}.")
+}
+
+/// What a column of the row under Columns shows.
+#[derive(Clone, Copy)]
+enum Sample {
+    Words(&'static str, f32, egui::Color32),
+    Rank(&'static str, u32),
+    Last(&'static str),
+}
+
+/// An invented player on the row under Columns.
+fn sample(head: &str) -> Sample {
+    let words = |text| Sample::Words(text, size::BODY + 1.0, colour::TEXT);
+    match head {
+        "rank" => Sample::Rank("Gold 2", 13),
+        "peak" => Sample::Rank("Gold 3", 14),
+        "k/d" => Sample::Words("0.94", size::DISPLAY, colour::TEXT_STRONG),
+        "games" => words("20"),
+        "hs" => words("17%"),
+        "win" => words("48%"),
+        "lvl" => words("118"),
+        "met" => Sample::Words("2x", size::BODY + 1.0, colour::INFO),
+        "map" => words("58%"),
+        "rr" => words("12"),
+        _ => Sample::Last("WLWWL"),
+    }
+}
+
+const PREVIEW: f32 = 92.0;
+const PIP: f32 = 7.0;
+const EMBLEM: f32 = 20.0;
+
+/// A row with the stats that are on, those the board has no room for dimmed,
+/// and what that means in words.
+fn preview(ui: &mut Ui, settings: &Settings, window: f32) {
+    let dropped = dropped(settings, window);
+    let (outer, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), PREVIEW), Sense::hover());
+    let rect = outer.shrink2(vec2(space::XL, space::SM));
+    let said = fits(&dropped, settings.panel && window >= app::COMPACT);
+    let shown: Vec<&Column> = COLUMNS
+        .iter()
+        .filter(|c| !settings.hidden_columns.iter().any(|h| h == c.head))
+        .collect();
+    response.widget_info(|| {
+        let names: Vec<&str> = shown.iter().map(|c| c.label).collect();
+        let said = format!("A row shows {}", names.join(", "));
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said)
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        painter.rect(
+            rect,
+            0,
+            colour::VOID,
+            egui::Stroke::new(1.0, colour::LINE),
+            egui::StrokeKind::Inside,
+        );
+        let row = Rect::from_min_max(
+            pos2(rect.left() + space::MD, rect.top() + space::XXL),
+            rect.max - vec2(space::MD, space::MD),
+        );
+        painter.rect_filled(row, 0, colour::BG_RAISED);
+        let face = Rect::from_min_size(row.min, vec2(row.height() * 1.8, row.height()));
+        let yoru = overseer_core::Player {
+            agent: Some("Yoru".to_owned()),
+            ..overseer_core::Player::default()
+        };
+        paint::crop(&painter, &yoru, face);
+        let left = face.right() + space::LG;
+        for (down, text, points, tint) in [
+            (-8.0, "Lessless", size::TITLE, colour::TEXT_STRONG),
+            (9.0, "Yoru", size::LABEL, colour::TEXT_FAINT),
+        ] {
+            let at = pos2(left, row.center().y + down);
+            let font = Face::Display.at(points);
+            caps_at(&painter, at, Align2::LEFT_CENTER, text, font, tint);
+        }
+        let from = left + caps_width(&painter, "Lessless", Face::Display.at(size::TITLE));
+        cells(
+            &painter,
+            Rect::from_min_max(pos2(from + space::LG, row.top()), row.max),
+            (rect.top() + space::LG + 1.0, &shown),
+            &dropped,
+        );
+    }
+    note(ui, &said);
+}
+
+/// The stats across `area` with their names at `heads`, spread to fill it. A
+/// rank loses its name before a column is left out.
+fn cells(painter: &egui::Painter, area: Rect, (heads, shown): (f32, &[&Column]), dropped: &[&str]) {
+    let label = |c: &Column| {
+        if c.head == "last 5" {
+            "Last 5"
+        } else {
+            c.label
+        }
+    };
+    let font = |points: f32| Face::Number.at(points);
+    let wide = |c: &Column, named: bool| {
+        let value = match sample(c.head) {
+            Sample::Words(text, points, _) => caps_width(painter, text, font(points)),
+            Sample::Rank(name, _) if named => {
+                EMBLEM + space::SM + caps_width(painter, name, font(size::BODY))
+            }
+            Sample::Rank(..) => EMBLEM,
+            Sample::Last(form) => (PIP + 2.0) * form.len() as f32,
+        };
+        value.max(caps_width(painter, label(c), paint::label()))
+    };
+    let sum = |shown: &[&Column], named: bool| {
+        shown
+            .iter()
+            .map(|c| wide(c, named) + space::MD)
+            .sum::<f32>()
+    };
+    let mut shown = shown.to_vec();
+    let named = sum(&shown, true) <= area.width();
+    if sum(&shown, named) > area.width() {
+        shown.retain(|c| !dropped.contains(&c.label));
+    }
+    let spare = (area.width() - sum(&shown, named)) / shown.len().max(1) as f32;
+    let spare = space::MD + spare.clamp(0.0, space::XXL * 2.0);
+    let mut x = area.left();
+    for column in shown {
+        let whole = wide(column, named);
+        let middle = x + f32::midpoint(whole, spare);
+        let mut painter = painter.clone();
+        if dropped.contains(&column.label) {
+            painter.multiply_opacity(0.35);
+        }
+        caps_at(
+            &painter,
+            pos2(middle, heads),
+            Align2::CENTER_CENTER,
+            label(column),
+            paint::label(),
+            colour::TEXT_FAINT,
+        );
+        let at = pos2(middle, area.center().y);
+        let named = named.then_some(whole);
+        value(&painter, sample(column.head), at, named);
+        x += whole + spare;
+    }
+}
+
+/// One stat centred on `at`. A rank has its name beside it when `named` says
+/// how wide the two are together.
+fn value(painter: &egui::Painter, sample: Sample, at: egui::Pos2, named: Option<f32>) {
+    match sample {
+        Sample::Words(text, points, tint) => {
+            let font = Face::Number.at(points);
+            caps_at(painter, at, Align2::CENTER_CENTER, text, font, tint);
+        }
+        Sample::Rank(name, tier) => {
+            let left = named.map_or(at.x, |whole| at.x - (whole - EMBLEM) / 2.0);
+            paint::emblem(painter, tier, pos2(left, at.y), EMBLEM, 0.0);
+            if named.is_some() {
+                let at = pos2(left + EMBLEM / 2.0 + space::SM, at.y);
+                let font = Face::Number.at(size::BODY);
+                caps_at(painter, at, Align2::LEFT_CENTER, name, font, colour::TEXT);
+            }
+        }
+        Sample::Last(form) => {
+            let form: Vec<String> = form.chars().map(String::from).collect();
+            let left = at.x - (PIP + 2.0) * form.len() as f32 / 2.0;
+            paint::pips(painter, &form, pos2(left, at.y), PIP, colour::ENEMY);
+        }
+    }
 }
 
 fn tags(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
@@ -747,7 +985,7 @@ fn party_kept(ui: &mut Ui, settings: &mut Settings) -> bool {
     picked.is_some()
 }
 
-const TWO_ABREAST: f32 = 760.0;
+const TWO_ABREAST: f32 = 660.0;
 
 fn switches(ui: &mut Ui, columns: &[Column], settings: &mut Settings, still: bool) -> bool {
     let mut changed = false;
@@ -797,8 +1035,6 @@ fn overlay(ui: &mut Ui, settings: &mut Settings, trouble: Trouble<'_>, still: bo
         }
     }
     overlay_key(ui, &settings.overlay.key.label(), trouble.hotkey);
-
-    tray(ui, trouble.tray.is_some());
     changed
 }
 
@@ -1192,6 +1428,106 @@ pub(crate) fn open_at(ctx: &egui::Context, name: &str) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(JUMP), name.to_owned()));
 }
 
+/// A section's name under its group, which says the rest of it.
+fn short(name: &str) -> &str {
+    name.trim_start_matches("Lineup ")
+}
+
+const AT: &str = "settings-at";
+const PICKED: &str = "settings-picked";
+
+/// The section that is open: the one picked in the list, until the settings
+/// are scrolled, and then the last one to pass the top.
+// Picked ones near the end can't reach the top, so where the scrolling
+// stopped would light another.
+fn open_section(ctx: &egui::Context) -> String {
+    let read = |id: &str| ctx.data(|d| d.get_temp::<String>(egui::Id::new(id)));
+    read(PICKED)
+        .or_else(|| read(AT))
+        .unwrap_or_else(|| "Columns".to_owned())
+}
+
+/// Starts the count of passed sections over, and lets go of the picked one
+/// once the wheel or a drag moves the page.
+fn forget_passed(ui: &Ui) {
+    let moved = ui.input(|i| {
+        i.smooth_scroll_delta().y != 0.0
+            || (i.pointer.primary_down() && i.pointer.is_decidedly_dragging())
+    });
+    ui.ctx().data_mut(|d| {
+        d.remove::<String>(egui::Id::new(AT));
+        if moved {
+            d.remove::<String>(egui::Id::new(PICKED));
+        }
+    });
+}
+
+fn list(ui: &mut Ui) {
+    let all = ui.max_rect();
+    ui.painter()
+        .vline(all.right() - 0.5, all.y_range(), (1.0, colour::LINE));
+    ScrollArea::vertical()
+        .id_salt("settings-list")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(space::LG);
+            title(ui, "Settings", LEAVE);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let open = open_section(ui.ctx());
+            for (group, names) in SECTIONS {
+                ui.add_space(space::LG);
+                let (rect, _response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), space::XL), Sense::hover());
+                caps_at(
+                    ui.painter(),
+                    pos2(rect.left() + space::XL, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    group,
+                    Face::Display.at(size::LABEL),
+                    colour::TEXT_FAINT,
+                );
+                for &name in names {
+                    if listed(ui, name, name == open) {
+                        open_at(ui.ctx(), name);
+                        let picked = egui::Id::new(PICKED);
+                        ui.data_mut(|d| d.insert_temp(picked, name.to_owned()));
+                    }
+                }
+            }
+            ui.add_space(space::LG);
+        });
+}
+
+fn listed(ui: &mut Ui, name: &str, open: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, open, name)
+    });
+    if ui.is_rect_visible(rect) {
+        let plate = rect.shrink2(vec2(space::MD, 0.0));
+        if open || response.hovered() {
+            let fill = if open {
+                colour::TEXT_STRONG
+            } else {
+                colour::BG_HOVER
+            };
+            ui.painter().add(paint::slant(plate, true, true, fill));
+        }
+        caps_at(
+            ui.painter(),
+            pos2(plate.left() + space::LG, rect.center().y),
+            Align2::LEFT_CENTER,
+            short(name),
+            Face::Display.at(size::BODY + 1.0),
+            if open { colour::BG } else { colour::TEXT },
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 fn jumps(ui: &mut Ui) {
     ui.add_space(space::SM);
     egui::Frame::NONE
@@ -1213,7 +1549,7 @@ fn jumps(ui: &mut Ui) {
                     ui.horizontal_wrapped(|ui| {
                         ui.set_min_height(space::ROW - space::SM);
                         for &name in names {
-                            if controls::chip(ui, name, false).clicked() {
+                            if controls::chip(ui, short(name), false).clicked() {
                                 open_at(ui.ctx(), name);
                             }
                         }
@@ -1224,6 +1560,12 @@ fn jumps(ui: &mut Ui) {
 }
 
 fn section(ui: &mut Ui, text: &str, about: &str) {
+    section_with(ui, text, "", about);
+}
+
+/// A section's heading with `right` at the end of its line, and what it is
+/// under that.
+fn section_with(ui: &mut Ui, text: &str, right: &str, about: &str) {
     ui.add_space(space::XXL);
     let (rect, _response) =
         ui.allocate_exact_size(vec2(ui.available_width(), space::ROW), Sense::hover());
@@ -1233,50 +1575,24 @@ fn section(ui: &mut Ui, text: &str, about: &str) {
         ui.ctx()
             .data_mut(|d| d.remove::<String>(egui::Id::new(JUMP)));
     }
-    let painter = ui.painter().clone();
-    let drawn = caps_text(
-        &painter,
-        pos2(rect.left() + space::XL, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        Face::Heavy.at(17.0),
-        colour::TEXT_STRONG,
+    let known = SECTIONS.iter().any(|(_, names)| names.contains(&text));
+    if known && rect.top() <= space::XXL.mul_add(2.0, ui.clip_rect().top()) {
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(AT), text.to_owned()));
+    }
+    let inside = rect.shrink2(vec2(space::XL, 0.0));
+    let _name = paint::heading(ui.painter(), inside, text, right, 19.0);
+    let about = ui.painter().layout(
+        about.to_owned(),
+        Face::Body.at(size::LABEL + 1.0),
+        colour::TEXT_DIM,
+        inside.width().max(120.0),
     );
-    let font = Face::Body.at(size::MICRO + 1.0);
-    let beside = painter.layout_no_wrap(about.to_owned(), font.clone(), colour::TEXT_FAINT);
-    let mut end = drawn.right();
-    if end + space::LG + beside.size().x <= rect.right() - space::XL {
-        let at = pos2(
-            end + space::LG,
-            rect.center().y + 1.0 - beside.size().y / 2.0,
-        );
-        end = at.x + beside.size().x;
-        painter.galley(at, beside, colour::TEXT_FAINT);
-    } else {
-        // No room beside the name, so it goes under it.
-        let under = painter.layout(
-            about.to_owned(),
-            font,
-            colour::TEXT_FAINT,
-            2.0f32.mul_add(-space::XL, rect.width()).max(120.0),
-        );
-        let (below, _response) = ui.allocate_exact_size(
-            vec2(rect.width(), under.size().y + space::SM),
-            Sense::hover(),
-        );
-        painter.galley(
-            pos2(below.left() + space::XL, below.top()),
-            under,
-            colour::TEXT_FAINT,
-        );
-    }
-    if end + space::MD < rect.right() - space::XL {
-        painter.hline(
-            end + space::MD..=rect.right() - space::XL,
-            rect.center().y + 1.0,
-            (1.0, colour::LINE),
-        );
-    }
+    let (under, _response) = ui.allocate_exact_size(
+        vec2(rect.width(), about.size().y + space::SM),
+        Sense::hover(),
+    );
+    ui.painter()
+        .galley(pos2(inside.left(), under.top()), about, colour::TEXT_DIM);
 }
 
 /// One switch, true when clicked. `one_of` draws it as one choice among
@@ -1385,6 +1701,7 @@ pub(crate) struct Shown<'a> {
     pub(crate) sort: &'a Sort,
     pub(crate) notes: &'a mut crate::notes::Notes,
     pub(crate) career: &'a crate::career::Career,
+    pub(crate) recap: &'a crate::recap::Recap<'a>,
 }
 
 #[cfg(test)]
@@ -1431,6 +1748,7 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
         sort,
         notes,
         career,
+        recap,
     } = shown;
     let width = ui.available_width();
     app::snapshot_chrome(ui, board, 12, settings);
@@ -1447,7 +1765,7 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
                 [colour::BG, colour::VOID],
             ));
             if board.players.is_empty() {
-                app::snapshot_empty(ui, board);
+                app::snapshot_empty(ui, board, recap);
                 return;
             }
             if settings.welcome == crate::settings::Welcome::Due {
@@ -1474,6 +1792,8 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
                     still: false,
                     since: 10.0,
                     lost: false,
+                    recap: (app::snapshot_in_lobby(board) && !recap.games.is_empty())
+                        .then_some(recap),
                 },
             );
         });
@@ -1483,7 +1803,24 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
 mod tests {
     use std::path::Path;
 
-    use super::{cannot_uninstall, uninstall_line, uninstaller};
+    use super::{cannot_uninstall, dropped, fits, uninstall_line, uninstaller};
+
+    #[test]
+    fn the_sample_row_says_what_a_window_has_no_room_for() {
+        let mut settings = crate::settings::Settings::default();
+        let wide = crate::board::full_width();
+        settings.panel = false;
+        assert!(dropped(&settings, wide).is_empty());
+        assert_eq!(fits(&[], false), "Everything you chose fits at this width.");
+        let narrow = dropped(&settings, 700.0);
+        assert!(!narrow.is_empty(), "a narrow board fits them all");
+        settings.panel = true;
+        assert!(dropped(&settings, wide).len() > dropped(&settings, wide + 400.0).len());
+        assert_eq!(
+            fits(&["HS", "Map", "RR"], true),
+            "HS, Map, and RR won't fit until the window is wider or the detail panel is off."
+        );
+    }
 
     #[test]
     fn a_folder_without_the_uninstaller_says_so() {

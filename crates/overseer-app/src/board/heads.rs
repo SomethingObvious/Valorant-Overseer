@@ -84,7 +84,7 @@ pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str, place: Pl
     clicked
 }
 
-fn plate(painter: &egui::Painter, rect: Rect, fill: Color32) {
+pub(crate) fn plate(painter: &egui::Painter, rect: Rect, fill: Color32) {
     let at = |x: f32, y: f32| {
         pos2(
             rect.width().mul_add(x, rect.left()),
@@ -227,13 +227,25 @@ fn averages(
     let Some(stats) = board.stats(team) else {
         return;
     };
-    let value_font = Face::Heavy.at(17.0);
-    let mut x = right;
-    for (name, value) in [
+    let values = [
         ("Win", stats.win_rate.map(|v| format!("{v:.0}%"))),
         ("K/D", stats.kd.map(|v| format!("{v:.2}"))),
         ("Avg", stats.rank.clone()),
-    ] {
+    ];
+    plate_figures(painter, values, (limit, right), y);
+}
+
+/// A plate's figures from its right end, the first one last to go when they
+/// would pass `limit`.
+pub(crate) fn plate_figures(
+    painter: &egui::Painter,
+    values: [(&str, Option<String>); 3],
+    (limit, right): (f32, f32),
+    y: f32,
+) {
+    let value_font = Face::Heavy.at(17.0);
+    let mut x = right;
+    for (name, value) in values {
         let Some(value) = value else { continue };
         let needs = overseer_ui::text::caps_width(painter, &value, value_font.clone())
             + overseer_ui::text::caps_width(painter, name, paint::label())

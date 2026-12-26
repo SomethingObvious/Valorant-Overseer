@@ -31,6 +31,7 @@ fn harness() -> Harness<'static, bool> {
                             sort: &Sort::default(),
                             notes: &mut crate::notes::Notes::default(),
                             career: &crate::career::Career::default(),
+                            recap: &crate::history::History::default().recap(true, 0),
                         },
                     );
                 }
@@ -92,6 +93,7 @@ fn a_full_board_stays_inside_its_shape_budget() {
                 sort: &Sort::default(),
                 notes: &mut crate::notes::Notes::default(),
                 career: &crate::career::Career::default(),
+                recap: &crate::history::History::default().recap(true, 0),
             },
         );
     });
@@ -142,6 +144,7 @@ fn the_overlay_is_as_tall_as_it_was_placed_for() {
                     still: true,
                     since: 10.0,
                     lost: false,
+                    recap: None,
                 },
             )
             .drew;

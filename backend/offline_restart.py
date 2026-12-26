@@ -81,8 +81,8 @@ def _open(proxy: Proxy, path: str) -> dict[str, Any]:
         return _refused(f"Couldn't start the Riot Client: {e}")
     return {
         "ok": True,
-        "message": "Starting VALORANT with Appear Offline. Sign in as usual, and your friends "
-        f"will see you as {proxy.relay.look}.",
+        "message": "The Riot Client is opening with Appear Offline. Sign in as usual, and press "
+        f"Play if VALORANT doesn't start. Your friends will see you as {proxy.relay.look}.",
     }
 
 

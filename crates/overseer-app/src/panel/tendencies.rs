@@ -4,40 +4,61 @@ use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
 use overseer_core::Player;
 use overseer_ui::fonts::Face;
 use overseer_ui::text::caps_text;
-use overseer_ui::{art, colour, size, space};
+use overseer_ui::{art, colour, motion, size, space};
 
 use super::bell::{BELL_SPAN, Bell, NORMAL_SHAPE, bell};
 use super::ladder::figure_ladder;
 use super::{caps_line, heading, line, subheading, toggle};
+use crate::settings::TendencySettings;
 
-pub(super) fn brief(ui: &mut Ui, player: &Player) {
+pub(super) fn brief(ui: &mut Ui, player: &Player, shown: &TendencySettings) {
     let Some(read) = player.tendencies.as_ref() else {
         return;
     };
+    if shown.hides_all() {
+        return;
+    }
     heading(ui, read.title.as_deref().unwrap_or("Tendencies"));
-    if let Some(tag) = &read.tag {
-        habit(ui, tag, size::TITLE);
-        ui.add_space(space::MD);
-    }
-    for found in &read.habits {
-        habit(ui, found, size::BODY);
-        if let Some(suggest) = said(found.suggest.as_deref()) {
-            line(ui, suggest, colour::TEXT, size::LABEL);
+    let tag = read.tag.as_ref().filter(|_| shown.shows("pace"));
+    let habits = shown.pick_habits(&read.habits);
+    let main = read.main.as_ref().filter(|_| shown.shows("main"));
+    let buy = read.buy.as_ref().filter(|_| shown.shows("buy"));
+    let style = read.style.as_ref().filter(|_| shown.shows("separation"));
+    let has_any =
+        tag.is_some() || !habits.is_empty() || main.is_some() || buy.is_some() || style.is_some();
+    let empty =
+        said(read.empty.as_deref()).or_else(|| (!has_any).then_some("No matching tendencies."));
+    let ready = has_any;
+    let id = ui.id().with((
+        "tendencies-in",
+        player.puuid.as_deref().unwrap_or(""),
+        ready,
+    ));
+    motion::glide(ui, id, 0.0, motion::RISE * 0.6, |ui| {
+        if let Some(tag) = tag {
+            habit(ui, tag, size::TITLE);
+            ui.add_space(space::MD);
         }
-        ui.add_space(space::MD);
-    }
-    if let Some(main) = &read.main {
-        finding(ui, main, colour::TEXT_STRONG, size::BODY);
-    }
-    if let Some(found) = &read.buy {
-        buy(ui, found);
-    }
-    if let Some(style) = &read.style {
-        finding(ui, style, colour::TEXT, size::LABEL);
-    }
-    if let Some(empty) = said(read.empty.as_deref()) {
-        line(ui, empty, colour::TEXT_DIM, size::LABEL);
-    }
+        for found in habits {
+            habit(ui, found, size::BODY);
+            if let Some(suggest) = said(found.suggest.as_deref()) {
+                line(ui, suggest, colour::TEXT, size::LABEL);
+            }
+            ui.add_space(space::MD);
+        }
+        if let Some(main) = main {
+            finding(ui, main, colour::TEXT_STRONG, size::BODY);
+        }
+        if let Some(found) = buy {
+            super::tendencies::buy(ui, found);
+        }
+        if let Some(style) = style {
+            finding(ui, style, colour::TEXT, size::LABEL);
+        }
+        if let Some(empty) = empty {
+            line(ui, empty, colour::TEXT_DIM, size::LABEL);
+        }
+    });
     if !player.brief.is_empty() {
         let id = ui
             .id()

@@ -47,6 +47,10 @@ PRIORITY = {
     "forward": 2,
     "separation": 2,
     "plant_rate": 2,
+    "casts_c": 2,
+    "casts_q": 2,
+    "casts_e": 2,
+    "casts_x": 2,
     "force_rate": 1,
 }
 THEME = {
@@ -60,6 +64,10 @@ THEME = {
     "forward": "forward",
     "separation": "spacing",
     "plant_rate": "spike",
+    "casts_c": "utility",
+    "casts_q": "utility",
+    "casts_e": "utility",
+    "casts_x": "ultimate",
     "force_rate": "buy",
 }
 SHOWN = {
@@ -88,6 +96,20 @@ SHOWN = {
     ("death_t", 1): "Dies later in the round",
     ("kill_dist_mean", 1): "Gun kills from further than peers",
     ("kill_dist_mean", -1): "Gun kills from closer than peers",
+    ("casts_c", 1): "Uses {ability} more than peers",
+    ("casts_c", -1): "Uses {ability} less than peers",
+    ("casts_q", 1): "Uses {ability} more than peers",
+    ("casts_q", -1): "Uses {ability} less than peers",
+    ("casts_e", 1): "Uses {ability} more than peers",
+    ("casts_e", -1): "Uses {ability} less than peers",
+    ("casts_x", 1): "Uses {ability} more than peers",
+    ("casts_x", -1): "Holds {ability} longer than peers",
+}
+_CAST_FALLBACK = {
+    "casts_c": "C ability",
+    "casts_q": "Q ability",
+    "casts_e": "E ability",
+    "casts_x": "ultimate",
 }
 PISTOL_GUNS = frozenset(gun.lower() for gun in SIDEARMS)
 MAX_SHOWN = 2
@@ -179,8 +201,11 @@ def _shield_priority(kind: str, shield: dict[str, Any]) -> int:
 def _show_behaviour(row: dict[str, Any], map_name: str) -> None:
     """Write a habit's words for the panel."""
     read = row["read"]
-    row["shown"] = SHOWN[(read_key(read), 1 if float(row["z"]) > 0 else -1)].format(
-        side=read_side(read) or "", weapon=weapon_word(read[len("carry_") :])
+    key = read_key(read)
+    row["shown"] = SHOWN[(key, 1 if float(row["z"]) > 0 else -1)].format(
+        side=read_side(read) or "",
+        weapon=weapon_word(read[len("carry_") :]),
+        ability=str(row.get("ability") or _CAST_FALLBACK.get(key, "")),
     )
     if row["kind"] == "tendency" and row.get("peers") is not None:
         row["figure"] = _against_peers(row)
@@ -263,6 +288,8 @@ def _headline(row: dict[str, Any], map_name: str) -> tuple[str, str]:
     if read == "party":
         together = round(float(row["value"]) * row["count"])
         return f"Queued with others: {together}/{count_of(row['count'], 'games')}", ""
+    if row.get("ability"):
+        return f"{row['ability']} casts", _against_peers(row)
     return label_of(read), _against_peers(row)
 
 

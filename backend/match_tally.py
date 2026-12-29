@@ -239,6 +239,8 @@ def tally(details: list[dict[str, Any]], puuid: str) -> dict[str, Any] | None:
         return None
     return {
         "kd": _kd(kills, deaths),
+        "kills": kills,
+        "deaths": deaths,
         "hs": hs_pct((heads, shots)),
         "agents": agents,
         "form": form,
@@ -307,6 +309,7 @@ def _check_tally() -> None:
         )
     )
     check((total["kd"], total["hs"], total["form"]) == (1.5, 15, ["W", "L"]), total)
+    check((total["kills"], total["deaths"]) == (30, 20), total)
     check(list(total["maps"].values()) == [[1, 2]], total["maps"])
     check(tally([game(won=True, kills=1, deaths=0, heads=0, body=0)], "nobody") is None)
     drawn = game(won=False, kills=1, deaths=1, heads=0, body=0)
@@ -315,6 +318,7 @@ def _check_tally() -> None:
     drawn["roundResults"][0]["playerStats"][0]["damage"] = None
     total = present(tally([drawn], "me"))
     check((total["form"], total["maps"], total["kd"]) == (["D"], {}, 0.0), total)
+    check((total["kills"], total["deaths"]) == (0, 0), total)
 
 
 if __name__ == "__main__":

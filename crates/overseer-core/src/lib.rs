@@ -15,6 +15,6 @@ pub use board::{
     WeaponSkin,
 };
 pub use bridge::{Bridge, Event, Status};
-pub use games::{Game, Line, Recent, Usual};
+pub use games::{AbilityCasts, Game, Line, Recent, Usual};
 pub use lineups::{Ability, Atlas, Clip, Drawing, Kit, Lineup, Plan, Tools};
 pub use profile::{CareerMatch, CoPlayer, Profile};

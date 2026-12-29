@@ -180,6 +180,28 @@ pub mod motion {
         })
         .inner
     }
+
+    /// Draws `add` fading in and rising by `rise` points without adding a
+    /// layout scope, so resting spacing stays unchanged.
+    pub fn glide<R>(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        delay: f32,
+        rise: f32,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let t = enter(ui.ctx(), id, delay);
+        let prev = ui.opacity();
+        if t < 1.0 {
+            ui.set_opacity(prev * t);
+            ui.add_space(rise * (1.0 - t));
+        }
+        let out = add(ui);
+        if t < 1.0 {
+            ui.set_opacity(prev);
+        }
+        out
+    }
 }
 
 /// Colour by the job it does.

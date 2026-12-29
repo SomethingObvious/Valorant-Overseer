@@ -99,13 +99,21 @@ def _compose(p: dict[str, Any], lobby: _Lobby, reads: list[Any], *, ready: bool)
         round_kind = "after_lost_pistol"
 
     puuid = str(p.get("puuid") or "")
+    # "Unknown" is one valorant-api doesn't list yet.
+    agent = "" if p.get("agent") in (None, "Unknown") else str(p["agent"])
     brief = p["brief"] = (
-        lines_for(puuid, reads, lobby.map, teammate=teammate, on_side=side, round_kind=round_kind)
+        lines_for(
+            puuid,
+            reads,
+            lobby.map,
+            teammate=teammate,
+            on_side=side,
+            round_kind=round_kind,
+            agent=agent,
+        )
         if puuid
         else []
     )
-    # "Unknown" is one valorant-api doesn't list yet.
-    agent = "" if p.get("agent") in (None, "Unknown") else str(p["agent"])
     scope = _scope(brief, agent)
     counted = [r.get("agent") for r in reads if r]
     ctx = None

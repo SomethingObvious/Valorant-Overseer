@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
-use overseer_core::{Bridge, Game, Line, Player, Recent, Usual};
+use overseer_core::{AbilityCasts, Bridge, Game, Line, Player, Recent, Usual};
 use overseer_ui::fonts::Face;
 use overseer_ui::text::{caps_text, caps_width};
-use overseer_ui::{colour, motion, size, space};
+use overseer_ui::{art, colour, motion, size, space};
 
 use crate::board::{self, Side, paint};
 use crate::career::{ASK_AGAIN, FRESH};
@@ -15,6 +15,9 @@ use crate::{controls, header, view};
 
 /// How many games History asks for, which is the most Riot gives at once.
 pub(crate) const GAMES: u32 = 20;
+
+/// How long to wait after a match ends before asking Riot for its scoreboard.
+const AFTER_MATCH: Duration = Duration::from_secs(15);
 
 const STRIP: f32 = 64.0;
 const EDGE: f32 = 18.0;
@@ -35,7 +38,7 @@ struct Column {
     low: bool,
 }
 
-const COLUMNS: [Column; 9] = [
+const COLUMNS: [Column; 10] = [
     Column {
         head: "K",
         width: 34.0,
@@ -99,7 +102,19 @@ const COLUMNS: [Column; 9] = [
         unit: Unit::Whole,
         low: false,
     },
+    Column {
+        head: "UTIL",
+        width: 44.0,
+        value: util_total,
+        unit: Unit::Whole,
+        low: false,
+    },
 ];
+
+fn util_total(line: &Line) -> Option<f64> {
+    line.casts
+        .map(|casts| f64::from(casts.into_iter().sum::<u32>()))
+}
 
 fn whole(n: Option<u32>) -> Option<f64> {
     n.map(f64::from)
@@ -112,6 +127,7 @@ enum Past {
     Asking {
         id: u64,
         kept: Option<Kept>,
+        saved_only: bool,
     },
     Have(Kept),
     Refused {
@@ -183,8 +199,18 @@ impl History {
             return;
         }
         let kept = std::mem::take(&mut self.past).into_kept();
-        let id = bridge.ask("history", serde_json::json!({ "count": GAMES }));
-        self.past = Past::Asking { id, kept };
+        let saved_only = kept.is_none();
+        let params = if saved_only {
+            serde_json::json!({ "count": GAMES, "saved": true, "puuid": me })
+        } else {
+            serde_json::json!({ "count": GAMES })
+        };
+        let id = bridge.ask("history", params);
+        self.past = Past::Asking {
+            id,
+            kept,
+            saved_only,
+        };
     }
 
     /// Drops the games of an account other than `me`. True when yours should be asked for.
@@ -192,11 +218,13 @@ impl History {
         let Some(me) = me.filter(|me| self.whose.as_deref() != Some(me)) else {
             return false;
         };
+        let same = self.past.shown().and_then(|games| games.puuid.as_deref()) == Some(me);
         // Asked for before anybody was known, saved games are a guess at whose to show.
-        let guessed = match &self.past {
-            Past::Asking { .. } => true,
-            past => past.shown().is_some_and(|games| games.saved_at.is_some()),
-        };
+        let guessed = !same
+            && match &self.past {
+                Past::Asking { .. } => true,
+                past => past.shown().is_some_and(|games| games.saved_at.is_some()),
+            };
         let others = self.whose.replace(me.to_owned()).is_some() || guessed;
         if others {
             self.past = Past::Idle;
@@ -215,18 +243,32 @@ impl History {
             serde_json::from_value::<Recent>(value)
                 .map_err(|_| "Your games came back in a shape this version can't read. Updating Overseer usually fixes this.".to_owned())
         });
-        let kept = std::mem::take(&mut self.past).into_kept();
-        self.asks = self.asks.saturating_sub(1);
+        let (kept, saved_only) = match std::mem::take(&mut self.past) {
+            Past::Asking {
+                kept, saved_only, ..
+            } => (kept, saved_only),
+            other => (other.into_kept(), false),
+        };
         self.past = match read {
             Ok(games) => {
+                let quick = saved_only && games.saved_at.is_some();
+                if !quick {
+                    self.asks = self.asks.saturating_sub(1);
+                }
                 let newest = |of: &Recent| of.games.first().and_then(|g| g.match_id.clone());
-                if kept.as_ref().map(|(old, _)| newest(old)) != Some(newest(&games)) {
+                if !quick && kept.as_ref().map(|(old, _)| newest(old)) != Some(newest(&games)) {
                     self.asks = 0;
                 }
-                let mut wait = lasts(&games, kept.as_ref().map(|(old, _)| &**old));
-                if self.asks > 0 {
-                    wait = wait.min(ASK_AGAIN);
-                }
+                let wait = if quick {
+                    self.asks = self.asks.max(1);
+                    Duration::ZERO
+                } else {
+                    let mut wait = lasts(&games, kept.as_ref().map(|(old, _)| &**old));
+                    if self.asks > 0 {
+                        wait = wait.min(ASK_AGAIN);
+                    }
+                    wait
+                };
                 let due = Instant::now() + wait;
                 if kept.is_none()
                     && self.open.is_empty()
@@ -236,11 +278,14 @@ impl History {
                 }
                 Past::Have((Box::new(games), due))
             }
-            Err(why) => Past::Refused {
-                why,
-                kept,
-                at: Instant::now(),
-            },
+            Err(why) => {
+                self.asks = self.asks.saturating_sub(1);
+                Past::Refused {
+                    why,
+                    kept,
+                    at: Instant::now(),
+                }
+            }
         };
     }
 
@@ -269,7 +314,7 @@ impl History {
     pub(crate) fn lobby_up(&mut self, played: bool) {
         self.asks = if played { 3 } else { 1 };
         if let Past::Have((_, due)) = &mut self.past {
-            *due = Instant::now() + if played { ASK_AGAIN } else { Duration::ZERO };
+            *due = Instant::now() + if played { AFTER_MATCH } else { Duration::ZERO };
         }
     }
 
@@ -305,7 +350,11 @@ impl History {
     #[cfg(test)]
     pub(crate) fn loading() -> Self {
         Self {
-            past: Past::Asking { id: 0, kept: None },
+            past: Past::Asking {
+                id: 0,
+                kept: None,
+                saved_only: false,
+            },
             ..Self::default()
         }
     }
@@ -363,6 +412,10 @@ impl History {
                 "Couldn't load newer games, so these are the ones from before. {why}"
             )),
             Past::Idle => None,
+            Past::Asking {
+                kept: Some((games, _)),
+                ..
+            } if games.saved_at.is_some() => None,
             Past::Have((games, _))
             | Past::Asking {
                 kept: Some((games, _)),
@@ -458,6 +511,7 @@ fn strip(
     folding(ui, egui::Id::new(("history-fold", id)), is_open, |ui| {
         motion::arrive(ui, egui::Id::new(("history-open", id)), 0.0, |ui| {
             against(ui, game);
+            abilities(ui, game);
             let done = note(ui, game, notes);
             scoreboard(ui, game);
             done
@@ -705,13 +759,324 @@ fn against(ui: &mut Ui, game: &Game) {
     };
     let gap = if beside { space::XXL } else { space::LG };
     let column = (rect.right() - space::LG - from + gap) / measures.len().max(1) as f32;
+    let match_id = game.match_id.as_deref().unwrap_or("");
     for (at, measure) in measures.iter().enumerate() {
         let area = Rect::from_min_size(
             pos2(column.mul_add(at as f32, from), y),
             vec2(column - gap, COMPARED),
         );
-        compared(painter, area, measure);
+        let grow = motion::enter(
+            ui.ctx(),
+            egui::Id::new(("history-bar", match_id, at)),
+            0.03f32.mul_add(at as f32, 0.04),
+        );
+        compared(painter, area, measure, grow);
     }
+}
+
+const ABILITY_ROW: f32 = 52.0;
+
+fn abilities(ui: &mut Ui, game: &Game) {
+    let Some(list) = game.abilities.as_deref().filter(|a| !a.is_empty()) else {
+        return;
+    };
+    let total: u32 = list.iter().filter_map(|a| a.casts).sum();
+    let has_peers = list.iter().any(|a| a.peers.is_some());
+    let has_rate = list.iter().any(|a| a.per_round.is_some());
+    let subtitle = ability_summary(total, game.rounds.filter(|_| has_rate), has_peers);
+
+    let wide = 2.0f32.mul_add(-space::XL, ui.available_width());
+    let beside = wide >= AGAINST_WIDE;
+    let rows = list.len().div_ceil(2);
+    let tall = if beside {
+        ABILITY_ROW + space::XXL
+    } else {
+        let grid = (ABILITY_ROW + space::MD).mul_add(rows as f32, -space::MD);
+        space::LG + 26.0 + grid + space::LG
+    };
+    let (outer, _response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
+    let rect = outer.shrink2(vec2(space::XL, 0.0));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter().clone();
+    let (left, right) = (rect.left() + space::LG, rect.right() - space::LG);
+    if game.usual.is_some() {
+        painter.hline(left..=right, rect.top(), (1.0, colour::LINE));
+    }
+    abilities_head(&painter, rect, &subtitle, beside);
+    let match_id = game.match_id.as_deref().unwrap_or("");
+    for (at, ability) in list.iter().enumerate() {
+        let area = ability_slot(rect, beside, at, list.len());
+        let grow = motion::enter(
+            ui.ctx(),
+            egui::Id::new(("history-ability-bar", match_id, at)),
+            0.035f32.mul_add(at as f32, 0.05),
+        );
+        ability_cell(
+            ui,
+            &painter,
+            area,
+            ability,
+            (ui.id().with(("ability", match_id, at)), grow),
+        );
+    }
+}
+
+fn abilities_head(painter: &egui::Painter, rect: Rect, subtitle: &str, beside: bool) {
+    let (left, right) = (rect.left() + space::LG, rect.right() - space::LG);
+    let (head_y, sub_at, sub_align) = if beside {
+        (
+            rect.center().y - 10.0,
+            pos2(left, rect.center().y + 10.0),
+            Align2::LEFT_CENTER,
+        )
+    } else {
+        let y = rect.top() + space::LG + 8.0;
+        (y, pos2(right, y), Align2::RIGHT_CENTER)
+    };
+    let _head = caps_text(
+        painter,
+        pos2(left, head_y),
+        Align2::LEFT_CENTER,
+        "Abilities",
+        Face::Heavy.at(16.0),
+        colour::TEXT_STRONG,
+    );
+    painter.text(
+        sub_at,
+        sub_align,
+        subtitle,
+        Face::Body.at(size::LABEL + 1.0),
+        colour::TEXT_DIM,
+    );
+}
+
+fn ability_slot(rect: Rect, beside: bool, at: usize, count: usize) -> Rect {
+    let right = rect.right() - space::LG;
+    if beside {
+        let from = rect.left() + VERDICT + space::LG;
+        let gap = space::XXL;
+        let column = (right - from + gap) / count.max(1) as f32;
+        return Rect::from_min_size(
+            pos2(
+                column.mul_add(at as f32, from),
+                rect.center().y - ABILITY_ROW / 2.0,
+            ),
+            vec2(column - gap, ABILITY_ROW),
+        );
+    }
+    let left = rect.left() + space::LG;
+    let gap = space::LG;
+    let column = f32::midpoint(right - left, gap);
+    let grid_top = rect.top() + space::LG + 26.0;
+    let row = at.div_euclid(2) as f32;
+    let col = at.rem_euclid(2) as f32;
+    Rect::from_min_size(
+        pos2(
+            column.mul_add(col, left),
+            (ABILITY_ROW + space::MD).mul_add(row, grid_top),
+        ),
+        vec2(column - gap, ABILITY_ROW),
+    )
+}
+
+fn ability_summary(total: u32, rounds: Option<u32>, has_peers: bool) -> String {
+    let casts = if total == 1 {
+        "1 cast".to_owned()
+    } else {
+        format!("{total} casts")
+    };
+    let Some(rounds) = rounds.filter(|&r| r > 1) else {
+        return casts;
+    };
+    let rate = f64::from(total) / f64::from(rounds);
+    if has_peers {
+        format!("{casts}  \u{b7}  {rate:.1}/rd vs peers")
+    } else {
+        format!("{casts}  \u{b7}  {rate:.1}/rd")
+    }
+}
+
+fn ability_cell(
+    ui: &Ui,
+    painter: &egui::Painter,
+    area: Rect,
+    ability: &AbilityCasts,
+    (id, grow): (egui::Id, f32),
+) {
+    ability_head(ui, painter, area, ability);
+    let num_y = area.top() + 29.0;
+    let count = ability
+        .casts
+        .map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let _count = caps_text(
+        painter,
+        pos2(area.left(), num_y),
+        Align2::LEFT_CENTER,
+        &count,
+        Face::Heavy.at(size::DISPLAY),
+        colour::TEXT_STRONG,
+    );
+    if let Some(rate) = ability.per_round {
+        let tint = ability
+            .peers
+            .map_or(colour::TEXT_DIM, |avg| ability_tint(rate, avg));
+        let _rate = caps_text(
+            painter,
+            pos2(area.right(), num_y + 1.0),
+            Align2::RIGHT_CENTER,
+            &format!("{rate:.2}/rd"),
+            Face::Display.at(size::BODY),
+            tint,
+        );
+    }
+    if let (Some(rate), Some(avg)) = (ability.per_round, ability.peers) {
+        ability_bar(painter, area, (rate, avg), grow);
+    }
+    let hit = ui.interact(area, id, Sense::hover());
+    hit.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, ability_tip(ability))
+    });
+    if hit.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+        board::tip::say_under(
+            ui.ctx(),
+            ui.id().with("ability-card"),
+            area,
+            &ability_tip(ability),
+        );
+    }
+}
+
+fn ability_head(ui: &Ui, painter: &egui::Painter, area: Rect, ability: &AbilityCasts) {
+    let head_y = area.top() + 8.0;
+    let icon = ability
+        .icon
+        .as_deref()
+        .and_then(|path| art::file_near(ui.ctx(), path, 16.0));
+    if let Some(tex) = icon {
+        let icon_rect = Rect::from_min_size(pos2(area.left(), head_y - 7.5), vec2(15.0, 15.0));
+        painter.image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            colour::TEXT,
+        );
+    } else {
+        let badge = Rect::from_min_size(pos2(area.left(), head_y - 7.0), vec2(15.0, 14.0));
+        painter.rect_filled(badge, 0, colour::BG_INSET);
+        let _key = caps_text(
+            painter,
+            badge.center(),
+            Align2::CENTER_CENTER,
+            &ability.key,
+            Face::Display.at(size::MICRO),
+            colour::TEXT_DIM,
+        );
+    }
+    let name_x = area.left() + 15.0 + space::SM;
+    let label = ability
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ability.key);
+    let label_font = paint::label();
+    let shown = board::fit(
+        painter,
+        label,
+        &label_font,
+        (area.right() - name_x).max(0.0),
+    );
+    let _name = caps_text(
+        painter,
+        pos2(name_x, head_y),
+        Align2::LEFT_CENTER,
+        &shown,
+        label_font,
+        colour::TEXT_FAINT,
+    );
+}
+
+fn ability_bar(painter: &egui::Painter, area: Rect, (rate, avg): (f64, f64), grow: f32) {
+    let track = Rect::from_min_max(pos2(area.left(), area.bottom() - 6.0), area.max);
+    painter.rect_filled(track, 0, colour::BG_INSET);
+    let middle = track.center().x;
+    let end = (track.width() / 2.0).mul_add(ability_reach(rate, avg) * grow, middle);
+    let run = Rect::from_x_y_ranges(middle.min(end)..=middle.max(end), track.y_range());
+    painter.rect_filled(run, 0, ability_tint(rate, avg));
+    painter.rect_filled(
+        Rect::from_center_size(track.center(), vec2(2.0, 10.0)),
+        0,
+        colour::TEXT_STRONG,
+    );
+}
+
+/// How far a peer-comparison bar runs from its middle; half off peer average fills it.
+fn ability_reach(rate: f64, peers: f64) -> f32 {
+    ((rate - peers) / peers.max(0.05) * 2.0).clamp(-1.0, 1.0) as f32
+}
+
+fn ability_tint(rate: f64, peers: f64) -> Color32 {
+    if ((rate - peers) / peers.max(0.05)).abs() < 0.12 {
+        colour::TEXT_DIM
+    } else {
+        colour::INFO
+    }
+}
+
+fn ability_tip(ability: &AbilityCasts) -> String {
+    let head = ability
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || ability.key.clone(),
+            |name| format!("{name} ({})", ability.key),
+        );
+    let mut parts = Vec::new();
+    if let Some(casts) = ability.casts {
+        let unit = if casts == 1 { "cast" } else { "casts" };
+        parts.push(format!("{casts} {unit}"));
+    }
+    if let Some(rate) = ability.per_round {
+        parts.push(format!("{rate:.2}/rd"));
+    }
+    if let Some(avg) = ability.peers {
+        parts.push(format!("peers avg {avg:.2}/rd"));
+    }
+    if parts.is_empty() {
+        head
+    } else {
+        format!("{head}\n{}", parts.join("  \u{b7}  "))
+    }
+}
+
+fn casts_tip(casts: [u32; 4], names: Option<&[String; 4]>, rounds: Option<u32>) -> String {
+    const KEYS: [&str; 4] = ["C", "Q", "E", "X"];
+    let rows: Vec<String> = KEYS
+        .into_iter()
+        .zip(casts)
+        .enumerate()
+        .map(|(i, (key, count))| {
+            let label = names
+                .and_then(|n| n.get(i))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| key.to_owned(), |name| format!("{key} {name}"));
+            rounds.map_or_else(
+                || format!("{label}: {count}"),
+                |r| {
+                    format!(
+                        "{label}: {count} ({:.2}/rd)",
+                        f64::from(count) / f64::from(r)
+                    )
+                },
+            )
+        })
+        .collect();
+    rows.join("\n")
 }
 
 /// One of your figures in a game, and what you usually get.
@@ -768,23 +1133,31 @@ impl Measure {
         self.unit.write(self.now)
     }
 
-    /// Which side of your usual it's on, with a little either way as level.
-    fn way(&self) -> Option<std::cmp::Ordering> {
-        let gap = self.now - self.usual?;
-        Some(if gap.abs() < self.unit.even() {
-            std::cmp::Ordering::Equal
+    fn direction(gap: &str) -> std::cmp::Ordering {
+        if gap.starts_with('+') {
+            std::cmp::Ordering::Greater
+        } else if gap.starts_with('-') {
+            std::cmp::Ordering::Less
         } else {
-            gap.total_cmp(&0.0)
-        })
+            std::cmp::Ordering::Equal
+        }
+    }
+
+    /// Which side of your usual the shown difference sits on.
+    fn way(&self) -> Option<std::cmp::Ordering> {
+        Some(Self::direction(
+            &self.unit.write_gap(self.now - self.usual?),
+        ))
     }
 
     pub(crate) fn gap(&self) -> Option<(String, Color32)> {
-        let tint = match self.way()? {
+        let gap = self.unit.write_gap(self.now - self.usual?);
+        let tint = match Self::direction(&gap) {
             std::cmp::Ordering::Greater => colour::ALLY,
             std::cmp::Ordering::Equal => colour::TEXT_DIM,
             std::cmp::Ordering::Less => colour::BAD,
         };
-        Some((self.unit.write_gap(self.now - self.usual?), tint))
+        Some((gap, tint))
     }
 
     pub(crate) fn spoken(&self) -> String {
@@ -886,18 +1259,11 @@ impl Unit {
             format!("+{size}")
         }
     }
-
-    const fn even(self) -> f64 {
-        match self {
-            Self::Ratio => 0.05,
-            Self::Whole | Self::Share => 2.0,
-        }
-    }
 }
 
 const COMPARED: f32 = 46.0;
 
-fn compared(painter: &egui::Painter, area: Rect, measure: &Measure) {
+fn compared(painter: &egui::Painter, area: Rect, measure: &Measure, grow: f32) {
     let inline = area.width() >= 140.0;
     let numbers = area.top() + 26.0;
     let label = if inline { numbers } else { area.top() + 6.0 };
@@ -935,7 +1301,7 @@ fn compared(painter: &egui::Painter, area: Rect, measure: &Measure) {
     let track = Rect::from_min_max(pos2(area.left(), area.bottom() - 6.0), area.max);
     painter.rect_filled(track, 0, colour::BG_INSET);
     let middle = track.center().x;
-    let reach = (track.width() / 2.0).mul_add(measure.reach(), middle);
+    let reach = (track.width() / 2.0).mul_add(measure.reach() * grow, middle);
     let run = Rect::from_x_y_ranges(middle.min(reach)..=middle.max(reach), track.y_range());
     let tint = measure.gap().map_or(colour::TEXT_DIM, |(_, tint)| tint);
     painter.rect_filled(run, 0, tint);
@@ -1287,15 +1653,25 @@ fn scoreboard(ui: &mut Ui, game: &Game) {
         } else {
             ("Blue Team", "Red Team")
         };
-        block(ui, (first, colour::ALLY, Side::Ally), &ours, fitted);
-        block(ui, (second, colour::ENEMY, Side::Enemy), &theirs, fitted);
+        block(
+            ui,
+            (first, colour::ALLY, Side::Ally),
+            &ours,
+            (fitted, game.rounds),
+        );
+        block(
+            ui,
+            (second, colour::ENEMY, Side::Enemy),
+            &theirs,
+            (fitted, game.rounds),
+        );
     } else {
         let everybody: Vec<&Line> = game.players.iter().collect();
         block(
             ui,
             ("The Lobby", colour::ENEMY, Side::Enemy),
             &everybody,
-            fitted,
+            (fitted, game.rounds),
         );
     }
 }
@@ -1371,7 +1747,7 @@ fn block(
     ui: &mut Ui,
     (title, tint, side): (&str, Color32, Side),
     players: &[&Line],
-    fitted: Fitted,
+    (fitted, rounds): (Fitted, Option<u32>),
 ) {
     ui.add_space(space::SM);
     let (outer, _response) =
@@ -1397,7 +1773,7 @@ fn block(
     for (n, player) in players.iter().enumerate() {
         let id = ui.id().with(("history-line", n, title));
         motion::arrive(ui, id, motion::stagger(n, players.len()), |ui| {
-            line(ui, player, (side, &best), fitted);
+            line(ui, player, (side, &best), (fitted, rounds));
         });
     }
     ui.add_space(space::MD);
@@ -1460,7 +1836,12 @@ fn best(column: &Column, players: &[&Line]) -> Option<f64> {
     (low < high).then_some(if column.low { low } else { high })
 }
 
-fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted: Fitted) {
+fn line(
+    ui: &mut Ui,
+    player: &Line,
+    (side, best): (Side, &[Option<f64>]),
+    (fitted, rounds): (Fitted, Option<u32>),
+) {
     let (outer, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     response.widget_info(|| {
         let said = [
@@ -1477,7 +1858,7 @@ fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
     let ground = if player.is_subject {
         colour::BG_SELECTED
     } else {
@@ -1486,7 +1867,7 @@ fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted
     painter.rect_filled(rect, 0, ground);
     let face = stand_in(player);
     paint::crop(
-        painter,
+        &painter,
         &face,
         Rect::from_min_size(rect.min, vec2(CROP, ROW)),
     );
@@ -1497,9 +1878,9 @@ fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted
         let value = (column.value)(player);
         let text = value.map_or_else(|| "-".to_owned(), |n| column.unit.write(n));
         // The same numbers at both ends of the comparison, so equal is exact.
-        let _cell = if value.is_some() && value == *best {
+        let drawn = if value.is_some() && value == *best {
             caps_text(
-                painter,
+                &painter,
                 pos2(x, middle),
                 Align2::RIGHT_CENTER,
                 &text,
@@ -1512,15 +1893,22 @@ fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted
             } else {
                 colour::TEXT
             };
-            paint::numeral(painter, &text, pos2(x, middle), &numbers, tint)
+            paint::numeral(&painter, &text, pos2(x, middle), &numbers, tint)
         };
+        if column.head == "UTIL" {
+            let cell = Rect::from_min_max(
+                pos2(x - fitted.of(column), rect.top()),
+                pos2(x, rect.bottom()),
+            );
+            util_hover(ui, player, (cell, drawn), rounds);
+        }
         x -= fitted.of(column);
     }
     if fitted.standing > 0.0 {
-        standing(painter, player, pos2(x, middle), fitted);
+        standing(&painter, player, pos2(x, middle), fitted);
     }
     name(
-        painter,
+        &painter,
         &face,
         (
             rect.left() + CROP + space::LG,
@@ -1529,6 +1917,19 @@ fn line(ui: &mut Ui, player: &Line, (side, best): (Side, &[Option<f64>]), fitted
         middle,
         player.is_subject,
     );
+}
+
+fn util_hover(ui: &Ui, player: &Line, (cell, drawn): (Rect, Rect), rounds: Option<u32>) {
+    let Some(casts) = player.casts else {
+        return;
+    };
+    let hit = ui.interact(cell, ui.id().with("util-cell"), Sense::hover());
+    if hit.hovered() {
+        board::tip::mark_hovered(ui.ctx(), ui.layer_id(), drawn);
+        let per_round = rounds.filter(|&r| r > 1 && player.acs.is_some());
+        let said = casts_tip(casts, player.ability_names.as_ref(), per_round);
+        board::tip::say_under(ui.ctx(), ui.id().with("util-card"), cell, &said);
+    }
 }
 
 /// Their rank, their peak and times met, up to where the figures begin.
@@ -1814,7 +2215,11 @@ mod tests {
     #[test]
     fn a_lost_connection_stops_the_loading_words() {
         let mut history = History {
-            past: Past::Asking { id: 1, kept: None },
+            past: Past::Asking {
+                id: 1,
+                kept: None,
+                saved_only: false,
+            },
             ..History::default()
         };
         history.reconnected();
@@ -1854,7 +2259,11 @@ mod tests {
     #[test]
     fn the_first_load_says_so() {
         let history = History {
-            past: Past::Asking { id: 1, kept: None },
+            past: Past::Asking {
+                id: 1,
+                kept: None,
+                saved_only: false,
+            },
             ..History::default()
         };
         assert_eq!(
@@ -1934,10 +2343,15 @@ mod tests {
             "All 5 stats above your average",
         );
         is(
+            said(1.0, 150.0, 120.0, 10.0, 73.4),
+            "All 5 stats above your average",
+        );
+        is(
             said(3.0, 250.0, 160.0, 20.0, 75.0),
             "3 of 5 stats below your average",
         );
         is(said(2.0, 201.0, 139.0, 20.0, 75.0), "About your average");
+        is(said(2.0, 200.3, 139.7, 20.0, 75.0), "About your average");
         assert_eq!(verdict(&measures(&you, None)), None, "nothing to compare");
     }
 
@@ -1962,7 +2376,11 @@ mod tests {
         assert_eq!(history.asks_for_board(), None);
         let again = |history: &mut History, id: &str| {
             let kept = std::mem::take(&mut history.past).into_kept();
-            history.past = Past::Asking { id: 1, kept };
+            history.past = Past::Asking {
+                id: 1,
+                kept,
+                saved_only: false,
+            };
             history.answered(Ok(games(id)));
             history.asks_for_board().is_some()
         };
@@ -1990,7 +2408,11 @@ mod tests {
         let mut wait = |games: usize| {
             let games = vec![serde_json::json!({}); games];
             let kept = std::mem::take(&mut history.past).into_kept();
-            history.past = Past::Asking { id: 1, kept };
+            history.past = Past::Asking {
+                id: 1,
+                kept,
+                saved_only: false,
+            };
             history.answered(Ok(serde_json::json!({ "games": games, "partial": true })));
             history.asks_again().is_some_and(|left| left <= ASK_AGAIN)
         };
@@ -2007,7 +2429,11 @@ mod tests {
         assert!(history.open.contains("a"), "the newest opens at first");
         history.open.clear();
         let kept = std::mem::take(&mut history.past).into_kept();
-        history.past = Past::Asking { id: 1, kept };
+        history.past = Past::Asking {
+            id: 1,
+            kept,
+            saved_only: false,
+        };
         history.answered(Ok(games()));
         assert!(history.open.is_empty());
     }
@@ -2038,6 +2464,99 @@ mod tests {
             assert!(fitted.standing == 0.0 || width > 700, "{width} wide");
         }
         assert!(fitting(1200.0).standing > 0.0);
+        assert_eq!(fitting(1200.0).columns.len(), 10);
+    }
+
+    #[test]
+    fn ability_totals_and_tooltips_format_every_slot() {
+        let line = overseer_core::Line {
+            casts: Some([10, 12, 34, 4]),
+            ..overseer_core::Line::default()
+        };
+        assert_eq!(super::util_total(&line), Some(60.0));
+        let names = [
+            "Stim Beacon".to_owned(),
+            "Incendiary".to_owned(),
+            "Sky Smoke".to_owned(),
+            "Orbital Strike".to_owned(),
+        ];
+        let with_rate = super::casts_tip([10, 12, 34, 4], Some(&names), Some(24));
+        assert!(with_rate.contains("E Sky Smoke: 34 (1.42/rd)"));
+        assert!(with_rate.contains("X Orbital Strike: 4 (0.17/rd)"));
+        let raw = super::casts_tip([1, 2, 3, 0], None, None);
+        assert_eq!(raw, "C: 1\nQ: 2\nE: 3\nX: 0");
+        assert!((super::ability_reach(1.5, 1.0) - 1.0).abs() < 1e-6);
+        assert!((super::ability_reach(0.5, 1.0) + 1.0).abs() < 1e-6);
+        assert!(super::ability_reach(1.0, 1.0).abs() < 1e-6);
+        let empty = overseer_core::AbilityCasts {
+            key: "Q".to_owned(),
+            ..overseer_core::AbilityCasts::default()
+        };
+        assert_eq!(super::ability_tip(&empty), "Q");
+    }
+
+    #[test]
+    fn abilities_and_legacy_games_render_cleanly_at_wide_and_narrow_sizes() {
+        let recent = serde_json::json!({
+            "games": [
+                {
+                    "matchId": "g-with",
+                    "map": "Ascent",
+                    "mode": "Swiftplay",
+                    "rounds": 8,
+                    "yourTeam": "Blue",
+                    "abilities": [
+                        {"key": "C", "name": "Stim Beacon", "casts": 1, "perRound": 0.12},
+                        {"key": "Q", "name": "Incendiary", "casts": 4, "perRound": 0.50},
+                        {"key": "E", "name": "Sky Smoke", "casts": 16, "perRound": 2.00},
+                        {"key": "X", "name": "Orbital Strike", "casts": 1, "perRound": 0.12}
+                    ],
+                    "players": [
+                        {
+                            "name": "Me#1", "team": "Blue", "agent": "Brimstone",
+                            "kills": 8, "deaths": 4, "assists": 5, "acs": 250,
+                            "casts": [1, 4, 16, 1],
+                            "abilityNames": ["Stim Beacon", "Incendiary", "Sky Smoke", "Orbital Strike"],
+                            "isSubject": true
+                        },
+                        {
+                            "name": "Them#1", "team": "Red", "agent": "Jett",
+                            "kills": 5, "deaths": 8, "assists": 1, "acs": 150,
+                            "casts": null
+                        }
+                    ]
+                },
+                {
+                    "matchId": "g-legacy",
+                    "map": "Bind",
+                    "mode": "Deathmatch",
+                    "abilities": null,
+                    "players": [{"name": "Me#1", "kills": 20, "deaths": 15, "isSubject": true}]
+                }
+            ]
+        });
+        for width in [520.0, 1200.0] {
+            let mut history = History::showing(recent.clone());
+            history.open.insert("g-legacy".to_owned());
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(width, 860.0))
+                .build_ui_state(
+                    |ui, state: &mut (bool, History)| {
+                        if state.0 {
+                            let _noted = state.1.show(ui, 1_790_000_000_000, true);
+                        }
+                    },
+                    (false, history),
+                );
+            overseer_ui::fonts::install_fonts(&harness.ctx);
+            harness.state_mut().0 = true;
+            harness.run();
+            // Hover across both the abilities band and the UTIL scoreboard column.
+            harness.hover_at(egui::pos2(width - 40.0, 150.0));
+            harness.run();
+            harness.hover_at(egui::pos2(width - 40.0, 310.0));
+            harness.run();
+        }
     }
 
     #[test]
@@ -2049,6 +2568,7 @@ mod tests {
         history.past = Past::Asking {
             id: 1,
             kept: Some(games),
+            saved_only: false,
         };
         history.answered(Err("Riot is down.".to_owned()));
         assert!(matches!(history.past, Past::Refused { kept: Some(_), .. }));
@@ -2109,5 +2629,53 @@ mod tests {
             h.state_mut().0 = true;
         });
         assert!(folded, "folded while writing");
+    }
+
+    #[test]
+    fn saved_warmup_shows_at_once_and_follows_with_live_without_flicker() {
+        let mut history = History {
+            past: Past::Asking {
+                id: 1,
+                kept: None,
+                saved_only: true,
+            },
+            ..History::default()
+        };
+        let saved = serde_json::json!({
+            "puuid": "me",
+            "games": [{ "matchId": "m1" }],
+            "savedAt": 5.0,
+        });
+        history.answered(Ok(saved));
+        assert!(history.is_open("m1"), "saved game shows at once");
+        assert_eq!(
+            history.asks_for_board(),
+            Some(std::time::Duration::ZERO),
+            "immediately follows with a live refresh"
+        );
+        assert!(
+            !history.not_mine(Some("me")),
+            "matching puuid keeps saved games on screen"
+        );
+        // While the live refresh is in flight, no offline warning flashes.
+        let kept = std::mem::take(&mut history.past).into_kept();
+        history.past = Past::Asking {
+            id: 2,
+            kept,
+            saved_only: false,
+        };
+        assert_eq!(history.status(true, 0), None);
+        // Live answer settles the board; post-match asks sooner than ASK_AGAIN.
+        history.answered(Ok(serde_json::json!({
+            "puuid": "me",
+            "games": [{ "matchId": "m1" }],
+        })));
+        assert_eq!(history.asks_for_board(), None);
+        history.lobby_up(true);
+        assert!(
+            history
+                .asks_for_board()
+                .is_some_and(|wait| wait <= super::AFTER_MATCH && wait < ASK_AGAIN)
+        );
     }
 }

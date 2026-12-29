@@ -362,6 +362,8 @@ pub struct ShieldWorth {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TendencyFinding {
+    /// Which tendency read produced this finding, for filtering in Settings.
+    pub read: Option<String>,
     /// The words: the habit, the pace word, or the callout.
     pub headline: Option<String>,
     /// The figures behind it, in a sentence.

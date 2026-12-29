@@ -149,17 +149,23 @@ fn last_match(
 ) -> Option<String> {
     let painter = ui.painter().clone();
     let game = newest(recap);
+    let ctx = ui.ctx();
+    let key = game.and_then(|g| g.match_id.as_deref()).unwrap_or("");
+    let head_t = motion::enter(ctx, egui::Id::new(("recap-head", key)), 0.0);
+    let mut head_paint = painter.clone();
+    head_paint.multiply_opacity(head_t);
+    let head_lift = (motion::RISE * 0.6) * (1.0 - head_t);
     let when = game
         .and_then(|g| g.started_at)
         .map_or_else(String::new, |at| history::ago(recap.now_ms, at));
-    let head = Rect::from_min_size(area.min, vec2(area.width(), HEAD));
-    paint::heading(&painter, head, "Last Match", &when, 17.0);
+    let head = Rect::from_min_size(area.min + vec2(0.0, head_lift), vec2(area.width(), HEAD));
+    paint::heading(&head_paint, head, "Last Match", &when, 17.0);
     let verdict = words.text().to_owned();
     let below = head.bottom() + space::LG;
     let under = below + words.size().y;
     let over = averaged(recap);
     if let Some(over) = &over {
-        painter.text(
+        head_paint.text(
             pos2(area.left(), under + OVER),
             Align2::LEFT_BOTTOM,
             over,
@@ -168,13 +174,9 @@ fn last_match(
         );
     }
     let figures = under + over.as_ref().map_or(0.0, |_| OVER) + space::MD;
-    painter.galley(pos2(area.left(), below), words, colour::TEXT_DIM);
+    head_paint.galley(pos2(area.left(), below), words, colour::TEXT_DIM);
     let measures = measured(recap);
-    let column = area.width() / measures.len().max(1) as f32;
-    for (at, measure) in measures.iter().enumerate() {
-        let left = column.mul_add(at as f32, area.left());
-        stacked(&painter, pos2(left, figures), measure);
-    }
+    draw_measures(ctx, &painter, (area, figures), &measures, key);
     let spoken = ui.interact(
         area.with_max_y(area.top() + last),
         ui.id().with("recap-match"),
@@ -190,11 +192,51 @@ fn last_match(
         );
         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said)
     });
+    draw_strips(ui, &painter, (area, last), (recap.games, strips), key)
+}
+
+fn draw_measures(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    (area, figures): (Rect, f32),
+    measures: &[Measure],
+    key: &str,
+) {
+    let column = area.width() / measures.len().max(1) as f32;
+    for (at, measure) in measures.iter().enumerate() {
+        let t = motion::enter(
+            ctx,
+            egui::Id::new(("recap-stat", key, at)),
+            0.025f32.mul_add(at as f32, 0.03),
+        );
+        let mut tile = painter.clone();
+        tile.multiply_opacity(t);
+        let left = column.mul_add(at as f32, area.left());
+        let y = (motion::RISE * 0.6).mul_add(1.0 - t, figures);
+        stacked(&tile, pos2(left, y), measure);
+    }
+}
+
+fn draw_strips(
+    ui: &Ui,
+    painter: &egui::Painter,
+    (area, last): (Rect, f32),
+    (games, strips): (&[Game], usize),
+    key: &str,
+) -> Option<String> {
     let mut clicked = None;
-    for (at, game) in recap.games.iter().take(strips).enumerate() {
-        let top = (STRIP + space::MD).mul_add(at as f32, area.top() + last + space::XL);
+    for (at, game) in games.iter().take(strips).enumerate() {
+        let t = motion::enter(
+            ui.ctx(),
+            egui::Id::new(("recap-strip", key, at)),
+            0.05f32.mul_add(at as f32, 0.07),
+        );
+        let mut row_paint = painter.clone();
+        row_paint.multiply_opacity(t);
+        let base = (STRIP + space::MD).mul_add(at as f32, area.top() + last + space::XL);
+        let top = (motion::RISE * 0.8).mul_add(1.0 - t, base);
         let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), STRIP));
-        if strip(ui, &painter, rect, game) {
+        if strip(ui, &row_paint, rect, game, at) {
             clicked.clone_from(&game.match_id);
         }
     }
@@ -224,8 +266,8 @@ fn stacked(painter: &egui::Painter, at: egui::Pos2, measure: &Measure) {
     }
 }
 
-fn strip(ui: &Ui, painter: &egui::Painter, rect: Rect, game: &Game) -> bool {
-    let id = ui.id().with(("recap-game", rect.top() as i32));
+fn strip(ui: &Ui, painter: &egui::Painter, rect: Rect, game: &Game, at: usize) -> bool {
+    let id = ui.id().with(("recap-game", game.match_id.as_deref(), at));
     let hit = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -369,16 +411,26 @@ fn sitting(board: &Board, games: &[Game], now_ms: i64) -> Sitting {
     out
 }
 
-fn session(ui: &Ui, recap: &Recap<'_>, board: &Board, area: Rect) {
-    let painter = ui.painter();
+fn session(ui: &Ui, recap: &Recap<'_>, board: &Board, raw_area: Rect) {
+    let key = newest(recap)
+        .and_then(|g| g.match_id.as_deref())
+        .unwrap_or("");
+    let t = motion::enter(ui.ctx(), egui::Id::new(("recap-session", key)), 0.04);
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(t);
+    let lift = (motion::RISE * 0.6) * (1.0 - t);
+    let area = raw_area.translate(vec2(0.0, lift));
     let sat = sitting(board, recap.games, recap.now_ms);
     let title = if sat.over { "Last Session" } else { "Session" };
     let won = format!("{} of {} won", sat.won, sat.moves.len());
     let none = sat.moves.is_empty();
     let head = Rect::from_min_size(area.min, vec2(area.width(), HEAD));
-    paint::heading(painter, head, title, if none { "" } else { &won }, 17.0);
+    paint::heading(&painter, head, title, if none { "" } else { &won }, 17.0);
     let climb = climbing(board, recap.games);
-    let slab = Rect::from_min_max(pos2(area.left(), area.bottom() - CLIMB), area.max);
+    let slab = Rect::from_min_max(
+        pos2(raw_area.left(), raw_area.bottom() - CLIMB),
+        raw_area.max,
+    );
     let big = Rect::from_min_size(
         pos2(area.left(), head.bottom() + space::MD),
         vec2(area.width(), NET),
@@ -392,16 +444,21 @@ fn session(ui: &Ui, recap: &Recap<'_>, board: &Board, area: Rect) {
             colour::TEXT_DIM,
         );
     } else {
-        net(painter, big, &sat);
+        net(&painter, big, &sat);
         bars(
-            painter,
+            &painter,
             Rect::from_min_max(big.left_bottom(), pos2(area.right(), big.bottom() + BARS)),
             &sat.moves,
+            key,
         );
     }
     let (first, second) = climb.as_ref().map(Climb::words).unwrap_or_default();
     if climb.is_some() {
-        rung(painter, slab, recap, (&first, &second));
+        let rung_t = motion::enter(ui.ctx(), egui::Id::new(("recap-rung", key)), 0.10);
+        let mut rung_paint = ui.painter().clone();
+        rung_paint.multiply_opacity(rung_t);
+        let rung_slab = slab.translate(vec2(0.0, (motion::RISE * 0.6) * (1.0 - rung_t)));
+        rung(&rung_paint, rung_slab, recap, (&first, &second));
     }
     let spoken = ui.interact(area, ui.id().with("recap-session"), Sense::hover());
     spoken.widget_info(|| {
@@ -449,19 +506,33 @@ fn net(painter: &egui::Painter, area: Rect, sat: &Sitting) {
 /// The narrowest a game's bar and its RR get.
 const CELL: f32 = 36.0;
 
-fn bars(painter: &egui::Painter, area: Rect, moves: &[i64]) {
+fn bars(painter: &egui::Painter, area: Rect, moves: &[i64], key: &str) {
     let fit = (area.width() / CELL).max(1.0) as usize;
     let shown = moves
         .get(moves.len().saturating_sub(fit)..)
         .unwrap_or(moves);
     let cell = (area.width() / shown.len().max(1) as f32).min(88.0);
+    let ctx = painter.ctx();
     for (at, &rr) in shown.iter().enumerate() {
+        let grow = motion::enter(
+            ctx,
+            egui::Id::new(("recap-bar", key, at)),
+            0.025f32.mul_add(at as f32, 0.06),
+        );
         let left = cell.mul_add(at as f32, area.left());
+        let mut ink = painter.clone();
+        ink.multiply_opacity(grow);
+        let scaled = rr.clamp(-30, 30) as f32 * grow;
+        let tall = if rr < 0 {
+            scaled.min(-f32::MIN_POSITIVE)
+        } else {
+            scaled
+        };
         let bar = move_bar(
-            painter,
+            &ink,
             (left + space::SM, cell - space::MD),
             area.center().y,
-            (rr.clamp(-30, 30) as f32, tinted(rr, colour::ENEMY)),
+            (tall, tinted(rr, colour::ENEMY)),
         );
         let (y, align) = if rr < 0 {
             (bar.bottom() + space::SM, Align2::CENTER_TOP)
@@ -469,7 +540,7 @@ fn bars(painter: &egui::Painter, area: Rect, moves: &[i64]) {
             (bar.top() - space::SM, Align2::CENTER_BOTTOM)
         };
         let _rr = caps_text(
-            painter,
+            &ink,
             pos2(bar.center().x, y),
             align,
             &panel::signed(rr),
@@ -641,8 +712,10 @@ fn rung(painter: &egui::Painter, slab: Rect, recap: &Recap<'_>, (first, second):
 
 #[cfg(test)]
 mod tests {
-    use super::{Climb, climb, rank_name, sitting, standing};
+    use super::{Climb, Recap, climb, draw, rank_name, sitting, standing};
+    use egui::{Rect, pos2, vec2};
     use overseer_core::{Board, Game, Player, Saved};
+    use overseer_ui::motion;
 
     fn game(hours_ago: i64, rr: Option<i64>) -> Game {
         Game {
@@ -721,5 +794,40 @@ mod tests {
         assert_eq!(standing(&saved(2.0), &games), Some((14, 40)));
         assert_eq!(standing(&saved(2.0), &[]), Some((20, 5)));
         assert_eq!(standing(&Board::default(), &[]), None);
+    }
+
+    #[test]
+    fn recap_animates_smoothly_across_frames_when_motion_is_live() {
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        ctx.set_style_of(egui::Theme::Dark, overseer_ui::style());
+        let games = [game(1, Some(20)), game(2, Some(-15))];
+        let recap = Recap {
+            games: &games,
+            said: None,
+            now_ms: 0,
+        };
+        let board = Board::default();
+        let mut progress = Vec::new();
+        for time in [0.0, 0.12, 0.60] {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
+                ..egui::RawInput::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                motion::set_still(ui.ctx(), false);
+                let _drew = draw(ui, &recap, &board, 600.0);
+                progress.push(motion::enter(
+                    ui.ctx(),
+                    egui::Id::new(("recap-head", "")),
+                    0.0,
+                ));
+            });
+            out.textures_delta.clear();
+        }
+        assert!(progress.first().is_some_and(|&t| t <= 0.01));
+        assert!(progress.get(1).is_some_and(|&t| t > 0.1 && t < 0.99));
+        assert!(progress.get(2).is_some_and(|&t| (t - 1.0).abs() < 1e-4));
     }
 }

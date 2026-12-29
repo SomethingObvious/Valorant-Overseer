@@ -529,10 +529,15 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
                 count = int(params.get("count") or 10)
             except (TypeError, ValueError):
                 count = 10
+            if params.get("saved") and client.source_pref != "demo":
+                hint = str(params.get("puuid") or "").strip() or None
+                kept = past_games.saved(hint, count)
+                if kept is not None:
+                    return kept
             owner = _current_puuid()
             if owner:
                 try:
-                    games = past_games.recent(LocalAuth(), owner, count)
+                    games = past_games.recent(LocalAuth(), owner, count, wait_peaks=False)
                 except Exception as e:
                     # Riot didn't answer, which offline is the usual case.
                     # The saved games stand in, and say how old they are.
@@ -737,6 +742,15 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     _refused = handle_data_request("lineup_save", {"lineup": {"map": "Ascent"}})
     check(_refused == {"error": "A lineup needs a title and an agent."}, _refused)
     check(len(_games) == 7 and _games[0]["score"] and _games[0]["rrDelta"], _games[0])
+    with (
+        mock.patch.object(client, "source_pref", "auto"),
+        mock.patch(f"{__name__}._current_puuid", side_effect=AssertionError("called Riot")),
+        mock.patch.object(
+            past_games, "saved", return_value={"games": [{"matchId": "k"}], "savedAt": 1.0}
+        ),
+    ):
+        _fast = handle_data_request("history", {"count": 5, "saved": True, "puuid": "me"})
+        check(_fast["games"] == [{"matchId": "k"}] and _fast["savedAt"] == 1.0, _fast)
 
     _cached = {
         "state": "MENUS",

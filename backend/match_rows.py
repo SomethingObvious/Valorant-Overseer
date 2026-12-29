@@ -31,7 +31,7 @@ _KEPT_META = ("names", "loadouts", "loadouts_for", "parties")
 _LAST_SAVE = {"text": ""}
 # Raised whenever a saved row or match_reads.match_reads changes shape or meaning, so a match
 # saved by another version is read again.
-_RULES = 3
+_RULES = 4
 
 _log = console_logger("reveal")
 

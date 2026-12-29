@@ -34,6 +34,12 @@ if TYPE_CHECKING:
 # which is what they held, not what they could have afforded.
 KINDS = ("pistol", "after_lost_pistol", "low", "mid", "full")
 HITS = ("headshots", "bodyshots", "legshots")
+CAST_SLOTS = (
+    ("casts_c", "grenadeCasts"),
+    ("casts_q", "ability1Casts"),
+    ("casts_e", "ability2Casts"),
+    ("casts_x", "ultimateCasts"),
+)
 # A round's damage total is not one life's for these agents: Riot counts
 # damage they shrug off without a recorded death (Phoenix and KAY/O
 # ultimates, shots on Omen's ultimate, Iso's shield and duel), damage dealt to
@@ -383,6 +389,13 @@ def match_reads(
         reader.read(played)
     if total := sum(reader.hits.values()):
         reader.add("hs_pct", float(reader.hits["headshots"]), float(total))
+    played_rounds = len(rounds) + int(md.get("_uneven") or 0)
+    casts = (me.get("stats") or {}).get("abilityCasts")
+    if reader.rounds > 0 and played_rounds > 0 and isinstance(casts, dict):
+        for read, rkey in CAST_SLOTS:
+            val = casts.get(rkey)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                reader.add(read, float(val), float(played_rounds))
     party = me.get("partyId")
     parties = Counter(str(p.get("partyId")) for p in players if p.get("partyId"))
     return {
@@ -598,8 +611,18 @@ def _check_reads() -> None:
     )
     check("none" not in reads["buys"]["pistol"], "no false no-gun")
     md["roundResults"][0]["playerStats"][0]["economy"] = {"weapon": "gun-1"}
+    md["players"][0]["stats"]["abilityCasts"] = {
+        "grenadeCasts": 2,
+        "ability1Casts": 1,
+        "ability2Casts": 4,
+        "ultimateCasts": 0,
+    }
     reads = _read_of(md)
     check(reads["buys"]["pistol"]["rounds"] == 1, "pistol without loadout value")
+    check(reads["sums"]["casts_c"] == [2.0, 2.0], reads["sums"].get("casts_c"))
+    check(reads["sums"]["casts_q"] == [1.0, 2.0], reads["sums"].get("casts_q"))
+    check(reads["sums"]["casts_e"] == [4.0, 2.0], reads["sums"].get("casts_e"))
+    check(reads["sums"]["casts_x"] == [0.0, 2.0], reads["sums"].get("casts_x"))
 
 
 def _check_second_rounds() -> None:

@@ -254,29 +254,42 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
     touched.sorted = grid.sorted(scene.sort);
     let sorted = touched.sorted.clone();
     let mut shown = 0;
+    let phase = (
+        scene.board.state.as_deref(),
+        scene.board.match_id.as_deref(),
+    );
     // The column heads go over the first block drawn. In agent select the
     // enemy block is empty, so that is your own five.
     let mut headed = false;
+    let mut blocks = 0usize;
     for (side, team) in order {
         let players = roster(scene.board, team, &sorted);
         if players.is_empty() {
             continue;
         }
+        let delay = (blocks as f32) * 0.06;
+        blocks += 1;
         shown += players.len();
         ui.push_id(team, |ui| {
-            if heads::team(ui, scene.board, *side, team, scene.place) {
+            let plate_id = ui.id().with(("board-plate", phase, team));
+            if motion::glide(ui, plate_id, delay, motion::RISE * 0.6, |ui| {
+                heads::team(ui, scene.board, *side, team, scene.place)
+            }) {
                 touched.worth = Some((*team).to_owned());
             }
             if !headed {
                 headed = true;
-                if let Some(head) = heads::columns(ui, &grid, scene.sort) {
+                let head_id = ui.id().with(("board-heads", phase));
+                if let Some(head) = motion::glide(ui, head_id, delay, motion::RISE * 0.5, |ui| {
+                    heads::columns(ui, &grid, scene.sort)
+                }) {
                     touched.heading = Some(head);
                 }
             }
             block(
                 ui,
                 scene,
-                (*side, team, narrow, moved),
+                (*side, team, narrow, moved, delay),
                 &players,
                 &grid,
                 touched,
@@ -287,7 +300,10 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
     if shown == 0 {
         return;
     }
-    ladder::draw(ui, scene.board, order);
+    let ladder_id = ui.id().with(("board-ladder", phase));
+    motion::glide(ui, ladder_id, 0.14, motion::RISE * 0.6, |ui| {
+        ladder::draw(ui, scene.board, order);
+    });
     foot::notice(ui, scene.board);
     let room = ui.clip_rect().bottom() - ui.cursor().top() - space::MD;
     let drew = scene
@@ -335,7 +351,7 @@ pub(crate) fn identity(narrow: bool) -> f32 {
 fn block(
     ui: &mut Ui,
     scene: &Scene<'_>,
-    (side, team, narrow, moved): (Side, &str, bool, bool),
+    (side, team, narrow, moved, base_delay): (Side, &str, bool, bool, f32),
     players: &[&overseer_core::Player],
     grid: &grid::Grid,
     touched: &mut Touched,
@@ -350,9 +366,13 @@ fn block(
     } else {
         motion::eased(((scene.since - COUNT_DELAY) / COUNT).clamp(0.0, 1.0))
     };
+    let phase = (
+        scene.board.state.as_deref(),
+        scene.board.match_id.as_deref(),
+    );
     let top = ui.cursor().top();
     let mut placed = Vec::with_capacity(players.len());
-    for player in players {
+    for (idx, player) in players.iter().enumerate() {
         let id = player.puuid.as_deref();
         let look = Look {
             side,
@@ -365,7 +385,12 @@ fn block(
             still: scene.still,
             board: scene.board,
         };
-        let response = rows::row(ui, player, grid, &look);
+        let fallback = if id.is_none() { idx } else { 0 };
+        let row_id = ui.id().with(("board-row", phase, id, fallback));
+        let delay = motion::stagger(idx, players.len()).mul_add(0.75, base_delay);
+        let response = motion::glide(ui, row_id, delay, motion::RISE * 0.4, |ui| {
+            rows::row(ui, player, grid, &look)
+        });
         placed.push(response.rect);
         if look.selected && moved {
             response.scroll_to_me(None);

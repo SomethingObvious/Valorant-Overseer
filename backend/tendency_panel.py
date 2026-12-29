@@ -33,7 +33,18 @@ HABIT_READS = (
     "open_death_rate",
     "death_t",
     "kill_dist_mean",
+    "casts_c",
+    "casts_q",
+    "casts_e",
+    "casts_x",
 )
+_BASIC_UTIL = frozenset({"casts_c", "casts_q", "casts_e"})
+_CAST_SLOT = {
+    "casts_c": ("C", "C ability"),
+    "casts_q": ("Q", "Q ability"),
+    "casts_e": ("E", "E ability"),
+    "casts_x": ("X", "ultimate"),
+}
 MAX_HABITS = 3
 PCT_WORDS = {
     "open_all": (
@@ -65,6 +76,13 @@ PCT_WORDS = {
     "open_death_rate": (
         "Dies first more than {p} of peers on {side}",
         "Dies first less than {p} of peers on {side}",
+    ),
+    **dict.fromkeys(
+        _CAST_SLOT,
+        (
+            "Uses {ability} more than {p} of peers",
+            "Uses {ability} less than {p} of peers",
+        ),
     ),
 }
 TAG_HI, TAG_LO = 0.75, 0.25
@@ -123,6 +141,21 @@ HABIT_WORDS = {
         "Tends to die first on {side}",
         "Tends not to die first on {side}",
     ),
+    **dict.fromkeys(
+        _BASIC_UTIL,
+        (
+            "Uses {ability} heavily",
+            "Rarely uses {ability}",
+            "Tends to use {ability} more",
+            "Tends to use {ability} less",
+        ),
+    ),
+    "casts_x": (
+        "Uses {ability} often",
+        "Holds {ability}",
+        "Tends to use {ability} often",
+        "Tends to hold {ability}",
+    ),
 }
 HABIT_STRONG, HABIT_MILD = 0.75, 0.6
 AXIS_ENDS = {
@@ -135,6 +168,8 @@ AXIS_ENDS = {
     "separation": ("with team", "apart"),
     "open_kill_rate": ("fewer", "more first bloods"),
     "open_death_rate": ("fewer", "more first deaths"),
+    **dict.fromkeys(_BASIC_UTIL, ("less util", "more util")),
+    "casts_x": ("holds ult", "uses ult"),
 }
 PACE_ENDS = ("passive", "aggressive")
 HABIT_TAGS = {
@@ -148,6 +183,8 @@ HABIT_TAGS = {
     "separation": ("plays apart", "plays close"),
     "open_kill_rate": ("first bloods", "few first bloods"),
     "open_death_rate": ("dies first", "rarely dies first"),
+    **dict.fromkeys(_BASIC_UTIL, ("heavy util", "light util")),
+    "casts_x": ("frequent ult", "holds ult"),
 }
 HABIT_TAG_MEANS = "Past three in four players on the same agent at the same rank."
 BLOCK_LABEL = {
@@ -194,20 +231,25 @@ def _curve_figures(row: dict[str, Any]) -> dict[str, str]:
     return {"low": low, "high": high, "own": figure_of(read, float(row["value"]))}
 
 
+def _ability_name(row: dict[str, Any], key: str) -> str:
+    return str(row.get("ability") or "") if key in _CAST_SLOT else ""
+
+
 def _habit_line(row: dict[str, Any], *, other: bool, is_self: bool) -> dict[str, Any]:
     read, key = row["read"], read_key(row["read"])
     z = float(row.get("z") or 0.0)
     side = read_side(read) or ""
+    ability = _ability_name(row, key) or (_CAST_SLOT[key][1] if key in _CAST_SLOT else "")
     beyond = _beyond(row)
     share = f"{beyond:.0%}"
     n, positive = int(row["contributing"]), int(row.get("positive") or 0)
     same = positive if z > 0 else n - positive
     forms4 = HABIT_WORDS.get(key, (label_of(read),) * 4)
     strong = beyond >= HABIT_STRONG
-    words = forms4[(0 if strong else 2) + (0 if z > 0 else 1)].format(side=side)
+    words = forms4[(0 if strong else 2) + (0 if z > 0 else 1)].format(side=side, ability=ability)
     forms = PCT_WORDS.get(key)
     evidence = (
-        forms[0 if z > 0 else 1].format(p=share, side=side)
+        forms[0 if z > 0 else 1].format(p=share, side=side, ability=ability)
         if forms
         else f"{share} of peers {'below' if z > 0 else 'above'}"
     )
@@ -219,6 +261,7 @@ def _habit_line(row: dict[str, Any], *, other: bool, is_self: bool) -> dict[str,
         evidence += f" · {same}/{n} games"
     suggest = str(row.get("suggest") or "") if row.get("flag") and not other and not is_self else ""
     return {
+        "read": key,
         "word": HABIT_TAGS.get(key, ("", ""))[0 if z > 0 else 1] if strong else "",
         "headline": words,
         "evidence": evidence,
@@ -325,9 +368,13 @@ def _habits(rows: list[dict[str, Any]], side: str | None, *, is_self: bool) -> l
         other = bool(side and own and own != side)
         picks.append((not row.get("flag"), other, -abs(float(row.get("z") or 0.0)), row))
     picks.sort(key=lambda p: (p[0], p[1], p[2]))
-    return [
-        _habit_line(row, other=other, is_self=is_self) for _, other, _, row in picks[:MAX_HABITS]
-    ]
+    chosen: list[dict[str, Any]] = []
+    for _, other, _, row in picks:
+        key = read_key(row["read"])
+        if key in _BASIC_UTIL and not _ability_name(row, key):
+            continue
+        chosen.append(_habit_line(row, other=other, is_self=is_self))
+    return chosen
 
 
 def _block(row: dict[str, Any], family: str) -> dict[str, Any]:
@@ -447,8 +494,19 @@ def tendencies(
 
 def card_tags(card: dict[str, Any]) -> list[dict[str, str]]:
     """Return a row tag for each strong read in a Tendencies section, once per word."""
+    habits: list[dict[str, Any]] = []
+    has_util = False
+    for found in card.get("habits") or []:
+        if len(habits) >= MAX_HABITS:
+            break
+        key = str((found or {}).get("read") or "")
+        if key in _BASIC_UTIL:
+            if has_util:
+                continue
+            has_util = True
+        habits.append(found)
     out: list[dict[str, str]] = []
-    for found in [card.get("tag"), *(card.get("habits") or [])]:
+    for found in [card.get("tag"), *habits]:
         word = str((found or {}).get("word") or "")
         if word and all(t["tag"] != word for t in out):
             evidence = str(found.get("evidence") or "") if found else ""
@@ -470,7 +528,43 @@ def _self_check() -> None:
     check(all(t["kind"] == "Tendency" and t["why"] and t["means"] for t in tagged), tagged)
     check(card_tags({"tag": None, "habits": []}) == [])
     check(_beyond({"pct": 0.0, "z": -3.0}) == 1.0, "0 is the lowest, not the middle")
-    print("tendency_panel self-check OK (row tags, the lowest peer)")
+    util_rows = [
+        {
+            "kind": "tendency",
+            "read": slot,
+            "persisted": True,
+            "flag": True,
+            "z": z,
+            "pct": pct,
+            "pos": z,
+            "contributing": 10,
+            "positive": 9,
+            "value": 1.2,
+            "peers": 0.8,
+            "sd": 0.2,
+            "band": "silver-gold",
+            **({"ability": name} if name else {}),
+        }
+        for slot, z, pct, name in (
+            ("casts_e", 1.8, 0.91, "Recon Bolt"),
+            ("casts_c", 1.1, 0.82, "Owl Drone"),
+            ("casts_x", -1.4, 0.14, "Hunter's Fury"),
+        )
+    ]
+    shown = _habits(util_rows, None, is_self=False)
+    check(
+        [h["headline"] for h in shown]
+        == ["Uses Recon Bolt heavily", "Holds Hunter's Fury", "Uses Owl Drone heavily"],
+        shown,
+    )
+    check([h["read"] for h in shown] == ["casts_e", "casts_x", "casts_c"], shown)
+    check(
+        [t["tag"] for t in card_tags({"tag": None, "habits": shown})] == ["heavy util", "holds ult"]
+    )
+    unnamed = [{k: v for k, v in row.items() if k != "ability"} for row in util_rows]
+    generic = _habits(unnamed, None, is_self=False)
+    check([h["headline"] for h in generic] == ["Holds ultimate"], generic)
+    print("tendency_panel self-check OK (row tags, the lowest peer, ability habits)")
 
 
 if __name__ == "__main__":

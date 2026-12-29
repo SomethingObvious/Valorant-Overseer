@@ -10,6 +10,8 @@ use crate::board::number;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Recent {
+    /// Account these games belong to, when known.
+    pub puuid: Option<String>,
     /// One per match.
     pub games: Vec<Game>,
     /// How many were asked for, which can be more than exist.
@@ -38,6 +40,9 @@ pub struct Game {
     /// How long it ran, in milliseconds.
     #[serde(deserialize_with = "number::signed")]
     pub length_ms: Option<i64>,
+    /// Rounds played in the match, when the mode has rounds.
+    #[serde(deserialize_with = "number::whole")]
+    pub rounds: Option<u32>,
     /// Your rounds, then theirs. Absent in a deathmatch.
     pub score: Option<[u32; 2]>,
     /// Victory, Defeat or Draw, from your side.
@@ -63,6 +68,27 @@ pub struct Game {
     /// What you usually do in this mode, to set your line against. Absent
     /// with too few earlier games to say.
     pub usual: Option<Usual>,
+    /// Your ability casts in this match, in C, Q, E, and X order, when Riot listed them.
+    pub abilities: Option<Vec<AbilityCasts>>,
+}
+
+/// One of your abilities in a match, how often you cast it, and what peers average.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AbilityCasts {
+    /// Keybind slot: C, Q, E, or X.
+    pub key: String,
+    /// Ability name, when valorant-api listed it.
+    pub name: Option<String>,
+    /// Path to a cached ability icon on disk, when already downloaded.
+    pub icon: Option<String>,
+    /// Total casts in the match.
+    #[serde(deserialize_with = "number::whole")]
+    pub casts: Option<u32>,
+    /// Casts per round, absent in one-round modes.
+    pub per_round: Option<f64>,
+    /// Competitive peers' average casts per round on this agent and rank band.
+    pub peers: Option<f64>,
 }
 
 /// Your averages over the games of one mode that came before a match.
@@ -118,6 +144,10 @@ pub struct Line {
     /// Rounds they got the first kill of.
     #[serde(deserialize_with = "number::whole")]
     pub first_bloods: Option<u32>,
+    /// Ability casts in C, Q, E, and X order, when Riot listed them.
+    pub casts: Option<[u32; 4]>,
+    /// Ability names in C, Q, E, and X order, when valorant-api listed them.
+    pub ability_names: Option<[String; 4]>,
     /// Their rank in that game, as a tier.
     #[serde(deserialize_with = "number::whole")]
     pub tier: Option<u32>,
@@ -134,4 +164,50 @@ pub struct Line {
     pub met: Option<u32>,
     /// Whether this is you.
     pub is_subject: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Recent;
+
+    #[test]
+    fn abilities_and_casts_deserialize_with_full_or_missing_fields() {
+        let raw = serde_json::json!({
+            "games": [
+                {
+                    "matchId": "m1",
+                    "rounds": 24,
+                    "abilities": [
+                        {"key": "C", "name": "Cloudburst", "icon": "C:/a.png", "casts": 15.0, "perRound": 0.65, "peers": 0.55},
+                        {"key": "X", "name": null, "icon": null, "casts": 3, "perRound": 0.13, "peers": null}
+                    ],
+                    "players": [
+                        {"name": "A#1", "casts": [15, 3, 31, 3], "abilityNames": ["Cloudburst", "Updraft", "Tailwind", "Blade Storm"]},
+                        {"name": "B#2", "casts": null}
+                    ]
+                },
+                {
+                    "matchId": "legacy",
+                    "abilities": null,
+                    "players": [{"name": "Old#1"}]
+                }
+            ]
+        });
+        let parsed: Recent = serde_json::from_value(raw).unwrap();
+        let first = parsed.games.first().unwrap();
+        assert_eq!(first.rounds, Some(24));
+        let abs = first.abilities.as_deref().unwrap();
+        assert_eq!(abs.len(), 2);
+        assert_eq!(abs.first().and_then(|a| a.casts), Some(15));
+        assert_eq!(abs.first().and_then(|a| a.peers), Some(0.55));
+        assert_eq!(abs.get(1).and_then(|a| a.peers), None);
+        assert_eq!(
+            first.players.first().and_then(|p| p.casts),
+            Some([15, 3, 31, 3])
+        );
+        assert_eq!(first.players.get(1).and_then(|p| p.casts), None);
+        let legacy = parsed.games.get(1).unwrap();
+        assert!(legacy.abilities.is_none());
+        assert_eq!(legacy.players.first().and_then(|p| p.casts), None);
+    }
 }

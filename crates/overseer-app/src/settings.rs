@@ -188,6 +188,7 @@ pub(crate) struct Settings {
     pub(crate) updates: UpdateSettings,
     pub(crate) welcome: Welcome,
     pub(crate) tags: TagSettings,
+    pub(crate) tendencies: TendencySettings,
 }
 
 pub(crate) const TAG_KINDS: [(&str, &[&str]); 10] = [
@@ -227,6 +228,10 @@ pub(crate) const TAG_KINDS: [(&str, &[&str]); 10] = [
             "plays close",
             "plants",
             "rarely plants",
+            "heavy util",
+            "light util",
+            "frequent ult",
+            "holds ult",
         ],
     ),
     ("Form", &["hot", "cold"]),
@@ -345,6 +350,154 @@ impl TagSettings {
     }
 }
 
+/// How many habits the Tendencies section shows below pace; 0 means all.
+pub(crate) const TENDENCY_LIMITS: [u8; 4] = [2, 3, 5, 0];
+
+/// One tendency category with its `(read_key, chip_label)` entries.
+pub(crate) type TendencyGroup = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// Tendency reads grouped by category, each entry as `(read_key, chip_label)`.
+pub(crate) const TENDENCY_GROUPS: [TendencyGroup; 5] = [
+    (
+        "Pace & Timing",
+        &[
+            ("pace", "overall pace"),
+            ("first_lethal_attack", "attack timing"),
+            ("first_lethal_defense", "defense timing"),
+            ("death_t", "death timing"),
+        ],
+    ),
+    (
+        "Opening Fights",
+        &[
+            ("open_all", "first fights"),
+            ("open_kill_rate", "first bloods"),
+            ("open_death_rate", "first deaths"),
+        ],
+    ),
+    (
+        "Combat & Position",
+        &[
+            ("kill_dist_mean", "fight range"),
+            ("separation", "team spacing"),
+            ("plant_rate", "spike plants"),
+        ],
+    ),
+    (
+        "Utility & Ult",
+        &[
+            ("casts_c", "c ability"),
+            ("casts_q", "q ability"),
+            ("casts_e", "e ability"),
+            ("casts_x", "ultimate"),
+        ],
+    ),
+    (
+        "Buys & Gear",
+        &[("main", "standout gear"), ("buy", "round buys")],
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct TendencySettings {
+    pub(crate) limit: u8,
+    pub(crate) hidden_groups: Vec<String>,
+    pub(crate) hidden: Vec<String>,
+}
+
+impl Default for TendencySettings {
+    fn default() -> Self {
+        Self {
+            limit: 3,
+            hidden_groups: Vec::new(),
+            hidden: Vec::new(),
+        }
+    }
+}
+
+impl TendencySettings {
+    pub(crate) fn hides_group(&self, group: &str) -> bool {
+        self.hidden_groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(group))
+    }
+
+    pub(crate) fn hides_item(&self, key: &str) -> bool {
+        self.hidden.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+
+    pub(crate) fn shows(&self, key: &str) -> bool {
+        let group = TENDENCY_GROUPS
+            .iter()
+            .find(|(_, items)| items.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)))
+            .map(|(name, _)| *name);
+        !group.is_some_and(|g| self.hides_group(g)) && !self.hides_item(key)
+    }
+
+    pub(crate) fn hides_all(&self) -> bool {
+        TENDENCY_GROUPS.iter().all(|(group, items)| {
+            self.hides_group(group) || items.iter().all(|(k, _)| self.hides_item(k))
+        })
+    }
+
+    pub(crate) fn show_all(&mut self) {
+        self.hidden_groups.clear();
+        self.hidden.clear();
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.hidden_groups.clear();
+        self.hidden = TENDENCY_GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(k, _)| (*k).to_owned()))
+            .collect();
+    }
+
+    /// Filters habits by the user's chosen categories and reads, up to `limit`.
+    pub(crate) fn pick_habits<'a>(
+        &self,
+        habits: &'a [overseer_core::TendencyFinding],
+    ) -> Vec<&'a overseer_core::TendencyFinding> {
+        let is_basic_util = |h: &overseer_core::TendencyFinding| {
+            matches!(h.read.as_deref(), Some("casts_c" | "casts_q" | "casts_e"))
+        };
+        let allowed: Vec<&overseer_core::TendencyFinding> = habits
+            .iter()
+            .filter(|h| h.read.as_deref().is_none_or(|r| self.shows(r)))
+            .collect();
+        if self.limit == 0 {
+            return allowed;
+        }
+        let cap = usize::from(self.limit);
+        let mut kept: Vec<usize> = Vec::with_capacity(cap.min(allowed.len()));
+        let mut extras: Vec<usize> = Vec::new();
+        let mut has_util = false;
+        for (at, habit) in allowed.iter().enumerate() {
+            if is_basic_util(habit) {
+                if has_util {
+                    extras.push(at);
+                    continue;
+                }
+                has_util = true;
+            }
+            if kept.len() < cap {
+                kept.push(at);
+            }
+        }
+        for at in extras {
+            if kept.len() >= cap {
+                break;
+            }
+            kept.push(at);
+        }
+        kept.sort_unstable();
+        kept.into_iter()
+            .filter_map(|at| allowed.get(at).copied())
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UpdateSettings {
@@ -458,6 +611,7 @@ impl Default for Settings {
             updates: UpdateSettings::default(),
             welcome: Welcome::Due,
             tags: TagSettings::default(),
+            tendencies: TendencySettings::default(),
         }
     }
 }
@@ -517,7 +671,9 @@ fn changed_over(
                 continue;
             }
             let merged = match (fields.remove(&key), used, value) {
-                (Some(read), _, value) if key == "tags" => changed_over(used, read, value),
+                (Some(read), _, value) if key == "tags" || key == "tendencies" => {
+                    changed_over(used, read, value)
+                }
                 (
                     Some(serde_json::Value::Array(mut read)),
                     serde_json::Value::Array(used),
@@ -775,7 +931,10 @@ pub(crate) fn write_whole(file: &Path, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Quality, Settings, kept_off, load, load_again, save, write_whole};
+    use super::{
+        Quality, Settings, TagSettings, TendencySettings, kept_off, load, load_again, save,
+        write_whole,
+    };
 
     #[test]
     fn a_failed_write_keeps_the_old_file() {
@@ -1018,5 +1177,53 @@ mod tests {
         assert_eq!(written.get("corner"), Some(&serde_json::json!("top-left")));
         assert_eq!(written.get("clip_speed"), Some(&serde_json::json!(2.0)));
         assert!(written.get("lineups").is_none(), "no nesting in the file");
+    }
+
+    #[test]
+    fn tendency_settings_filters_by_category_item_and_limit() {
+        let finding = |read: &str| overseer_core::TendencyFinding {
+            read: Some(read.to_owned()),
+            headline: Some(read.to_owned()),
+            ..overseer_core::TendencyFinding::default()
+        };
+        let list = [
+            finding("casts_e"),
+            finding("casts_c"),
+            finding("open_all"),
+            finding("kill_dist_mean"),
+            finding("casts_x"),
+        ];
+        let mut cfg = TendencySettings::default();
+        assert!(!cfg.hides_all());
+        // Default limit 3 keeps one basic ability before filling with other reads.
+        let picked: Vec<_> = cfg
+            .pick_habits(&list)
+            .into_iter()
+            .filter_map(|h| h.read.as_deref())
+            .collect();
+        assert_eq!(picked, ["casts_e", "open_all", "kill_dist_mean"]);
+
+        // Hiding a whole category drops its items and lets remaining reads step up.
+        TagSettings::flip(&mut cfg.hidden_groups, "Opening Fights");
+        TagSettings::flip(&mut cfg.hidden_groups, "Combat & Position");
+        let util_only: Vec<_> = cfg
+            .pick_habits(&list)
+            .into_iter()
+            .filter_map(|h| h.read.as_deref())
+            .collect();
+        assert_eq!(util_only, ["casts_e", "casts_c", "casts_x"]);
+
+        // Manual item toggle hides one specific ability while keeping the rest.
+        TagSettings::flip(&mut cfg.hidden, "casts_c");
+        assert!(!cfg.shows("casts_c"));
+        assert!(cfg.shows("casts_e"));
+
+        // Clear all hides every read while Show all brings everything back.
+        cfg.clear_all();
+        assert!(cfg.hides_all());
+        assert!(cfg.pick_habits(&list).is_empty());
+        cfg.show_all();
+        cfg.limit = 0;
+        assert_eq!(cfg.pick_habits(&list).len(), list.len());
     }
 }

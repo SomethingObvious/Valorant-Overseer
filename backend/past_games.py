@@ -7,16 +7,20 @@ import contextlib
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import batched, count, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import atlas
 import encounter_log
 import history
 import overseerlog
+import peers
 import requests
+import valapi
 from agents import resolve_agent
 from board import ONE_ROUND_MODES
 from common.check import check, present
@@ -44,12 +48,15 @@ _PAGE = 20
 _DIR = Path(data_path("games"))
 _YOU = data_path("you.json")
 _ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="past-games")
+_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="past-games")
+_PEAKS_LOCK = threading.Lock()
 
 
 # Raised whenever a figure on the scoreboard is counted another way, so the
 # ones saved before get counted again.
-_RULES = 5
+_RULES = 6
+_CAST_KEYS = ("grenadeCasts", "ability1Casts", "ability2Casts", "ultimateCasts")
+_CAST_SLOTS = (("C", "casts_c"), ("Q", "casts_q"), ("E", "casts_e"), ("X", "casts_x"))
 
 
 class _UnsentError(Exception):
@@ -85,6 +92,18 @@ def _listed(auth: Any, puuid: str, count: int) -> tuple[list[tuple[str, Any]], b
 
 def _agent(agent_id: Any) -> str | None:
     return (resolve_agent(str(agent_id or "")) or {}).get("name")
+
+
+def _casts(raw: Any) -> list[int] | None:
+    if not isinstance(raw, dict):
+        return None
+    parsed = [
+        int(v)
+        if isinstance(v := raw.get(k), (int, float)) and not isinstance(v, bool) and v >= 0
+        else None
+        for k in _CAST_KEYS
+    ]
+    return [v or 0 for v in parsed] if any(v is not None for v in parsed) else None
 
 
 def scoreboard(md: dict[str, Any]) -> dict[str, Any] | None:
@@ -124,6 +143,7 @@ def scoreboard(md: dict[str, Any]) -> dict[str, Any] | None:
                 "hsPct": hs_pct(shots.get(sub, (0, 0))),
                 "kast": more.get("kastPct"),
                 "firstBloods": more.get("firstBloods"),
+                "casts": None if queue.lower() == "deathmatch" else _casts(st.get("abilityCasts")),
                 "tier": int(p.get("competitiveTier") or 0),
                 "level": int(p.get("accountLevel") or 0) or None,
             }
@@ -149,6 +169,40 @@ def scoreboard(md: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _ability_names(line: dict[str, Any], agent: str | None) -> dict[str, Any]:
+    if not isinstance(line.get("casts"), list) or not agent:
+        return {}
+    names = valapi.ability_names(agent)
+    return {"abilityNames": [names.get(k, "") for k in "CQEX"]} if names else {}
+
+
+def _abilities(me: dict[str, Any] | None, rounds: int, mode: Any) -> list[dict[str, Any]] | None:
+    if not me or not isinstance(casts := me.get("casts"), list) or len(casts) != 4:
+        return None
+    agent = str(me.get("agent") or "") or None
+    names = valapi.ability_names(agent)
+    tier = me.get("tier") if mode == "Competitive" else None
+    peer_cell = (
+        peers.cell(peers.norms()["tendencies"], agent, peers.band(tier)) if agent and tier else {}
+    )
+    per_round = rounds > 1 and me.get("acs") is not None
+    out: list[dict[str, Any]] = []
+    for used, (key, read) in zip(casts, _CAST_SLOTS, strict=True):
+        name = names.get(key)
+        stat = peer_cell.get(read)
+        out.append(
+            {
+                "key": key,
+                "name": name,
+                "icon": atlas.ability_icon(agent, key, name),
+                "casts": int(used),
+                "perRound": round(int(used) / rounds, 2) if per_round else None,
+                "peers": round(float(stat[0]), 2) if stat else None,
+            }
+        )
+    return out
+
+
 def view(board: dict[str, Any], puuid: str, rated: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Return a scoreboard as `puuid` saw it: their side, the score from it, and their RR."""
     game = dict(board)
@@ -160,12 +214,18 @@ def view(board: dict[str, Any], puuid: str, rated: dict[str, dict[str, Any]]) ->
         {
             **p,
             **_ranked(p),
-            "agent": p.get("agent") or _agent(p.get("agentId")),
+            "agent": agent,
+            **_ability_names(p, agent),
             "isSubject": p.get("puuid") == puuid,
         }
         for p in board["players"]
+        for agent in (p.get("agent") or _agent(p.get("agentId")),)
     ]
-    mine = next((p.get("team") for p in game["players"] if p["isSubject"]), None)
+    me = next((p for p in game["players"] if p["isSubject"]), None)
+    abilities = _abilities(me, int(board.get("rounds") or 0), game.get("mode"))
+    if abilities is not None:
+        game["abilities"] = abilities
+    mine = me.get("team") if me else None
     teams = board.get("teams") or []
     ours = next((t for t in teams if t["id"] == mine), None)
     theirs = next((t for t in teams if t["id"] != mine), None)
@@ -440,7 +500,7 @@ def usual(game: dict[str, Any], boards: list[dict[str, Any]], puuid: str) -> dic
     }
 
 
-def _newest(count: int, puuid: str | None) -> list[dict[str, Any]]:
+def _newest(count: int, puuid: str | None, *, recount: bool = True) -> list[dict[str, Any]]:
     # Return the newest `count` saved games, only those `puuid` was in when it's given.
     files = sorted(_DIR.glob("*.json"), key=file_time, reverse=True)
     found: list[dict[str, Any]] = []
@@ -454,7 +514,8 @@ def _newest(count: int, puuid: str | None) -> list[dict[str, Any]]:
             continue
         if not isinstance(b, dict) or not b.get("players") or not b.get("matchId"):
             continue
-        b = _recounted(b, kept_detail)
+        if recount:
+            b = _recounted(b, kept_detail)
         if puuid is None or any(p.get("puuid") == puuid for p in b["players"]):
             found.append(b)
     return found
@@ -521,6 +582,10 @@ def _recounted(kept: dict[str, Any], read: Callable[[str], Any]) -> dict[str, An
         md = read(str(kept["matchId"]))
         fresh = scoreboard(md) if isinstance(md, dict) else None
         if not fresh:
+            # Riot explicitly said this match is gone, so stop re-asking on every open.
+            if said_no(md):
+                kept["rules"] = _RULES
+                _write(kept)
             return kept
         # The names and the peaks were looked up after the game.
         had = {p.get("puuid"): p for p in kept["players"]}
@@ -552,9 +617,29 @@ def _just_played(began: Any) -> bool:
     return isinstance(began, (int, float)) and abs(time.time() - began / 1000) < 2 * 3600
 
 
-def recent(auth: Any, puuid: str, count: int) -> dict[str, Any]:
+def _refresh_rr(auth: Any) -> None:
+    try:
+        history.refresh(auth)
+    except Exception as e:
+        LOG.warning("rr refresh for the history screen failed: %r", e)
+
+
+def _fill_peaks(auth: Any, boards: list[dict[str, Any]]) -> None:
+    if not _PEAKS_LOCK.acquire(blocking=False):
+        return
+    try:
+        _peaks(auth, boards)
+    except Exception as e:
+        LOG.warning("filling in the history's peaks failed: %r", e)
+    finally:
+        _PEAKS_LOCK.release()
+
+
+def recent(auth: Any, puuid: str, count: int, *, wait_peaks: bool = True) -> dict[str, Any]:
     """Your newest `count` matches, newest first. `partial` says some of `asked` didn't come."""
     count = max(1, min(MOST, count))
+    # Overlap RR backfill with match listing and detail fetches.
+    rr_task = _POOL.submit(_refresh_rr, auth)
     listed, throttled = _listed(auth, puuid, count)
     listed = [(i, began) for i, began in listed if _ID.match(i)]
     unsent: list[str] = []
@@ -563,10 +648,6 @@ def recent(auth: Any, puuid: str, count: int) -> dict[str, Any]:
         board is None and _just_played(began)
         for (_, began), board in zip(listed, boards, strict=True)
     )
-    try:
-        history.refresh(auth)
-    except Exception as e:
-        LOG.warning("rr refresh for the history screen failed: %r", e)
     found = [b for b in boards if b]
     if unsent and not found:
         msg = "none of the games came"
@@ -575,13 +656,20 @@ def recent(auth: Any, puuid: str, count: int) -> dict[str, Any]:
         _filled(found, auth)
     except Exception as e:
         LOG.warning("filling in the history's names and ranks failed: %r", e)
-    try:
-        _peaks(auth, found)
-    except Exception as e:
-        LOG.warning("filling in the history's peaks failed: %r", e)
+    if wait_peaks:
+        try:
+            _peaks(auth, found)
+        except Exception as e:
+            LOG.warning("filling in the history's peaks failed: %r", e)
+    rr_task.result()
     rated = history.outcomes(puuid)
     games = [view(b, puuid, rated) for b in found]
-    kept = _newest(_USUAL_READ, puuid)
+    if not wait_peaks:
+        copies = [{**b, "players": [dict(p) for p in b["players"]]} for b in found]
+        threading.Thread(
+            target=_fill_peaks, args=(auth, copies), daemon=True, name="past-games-peaks"
+        ).start()
+    kept = _newest(_USUAL_READ, puuid, recount=False)
     for game in games:
         game["usual"] = usual(game, kept, puuid)
     try:
@@ -590,7 +678,11 @@ def recent(auth: Any, puuid: str, count: int) -> dict[str, Any]:
         LOG.warning("logging the history's players failed: %r", e)
     _count_met(puuid, games)
     # With the list itself cut short, how many there are isn't known.
-    out: dict[str, Any] = {"games": games, "asked": count if throttled else len(listed)}
+    out: dict[str, Any] = {
+        "puuid": puuid,
+        "games": games,
+        "asked": count if throttled else len(listed),
+    }
     if throttled or unsent or coming:
         out["partial"] = True
     return out
@@ -600,7 +692,7 @@ def saved(puuid: str | None, count: int) -> dict[str, Any] | None:
     """Your newest `count` games from the disk cache, for when Riot can't be asked."""
     count = max(1, min(MOST, count))
     puuid = puuid or str(_you().get("puuid") or "") or None
-    boards = _newest(max(count * 3, _USUAL_READ), puuid)
+    boards = _newest(max(count * 3, _USUAL_READ), puuid, recount=False)
     if not puuid:
         seen: dict[str, int] = {}
         for board in boards:
@@ -611,7 +703,7 @@ def saved(puuid: str | None, count: int) -> dict[str, Any] | None:
     if not puuid or not mine:
         return None
     mine.sort(key=lambda b: b.get("startedAt") or 0, reverse=True)
-    mine = mine[:count]
+    mine = [_recounted(b, kept_detail) for b in mine[:count]]
     try:
         _filled(mine)
     except Exception as e:
@@ -623,7 +715,7 @@ def saved(puuid: str | None, count: int) -> dict[str, Any] | None:
     _count_met(puuid, games)
     for game in games:
         game["usual"] = usual(game, boards, puuid)
-    return {"games": games, "asked": count, "savedAt": ended or None}
+    return {"puuid": puuid, "games": games, "asked": count, "savedAt": ended or None}
 
 
 @contextlib.contextmanager
@@ -654,7 +746,18 @@ def _match_of(match_id: str, *, blue_won: bool) -> dict[str, Any]:
             "gameName": "Me" if sub == "me" else "",
             "tagLine": "1",
             "characterId": "",
-            "stats": {"kills": kills, "deaths": 2, "assists": 1, "score": kills * 200},
+            "stats": {
+                "kills": kills,
+                "deaths": 2,
+                "assists": 1,
+                "score": kills * 200,
+                "abilityCasts": {
+                    "grenadeCasts": 1,
+                    "ability1Casts": 2,
+                    "ability2Casts": 3,
+                    "ultimateCasts": 0,
+                },
+            },
         }
 
     hit = {"receiver": "them", "damage": 150, "headshots": 1, "bodyshots": 3, "legshots": 0}
@@ -679,6 +782,13 @@ def _check_scoreboard() -> None:
     board = present(scoreboard(_match_of("00000000-0000-0000-0000-000000000001", blue_won=True)))
     me = next(p for p in board["players"] if p["puuid"] == "me")
     check((me["name"], me["acs"], me["hsPct"], me["adr"]) == ("Me#1", 400, 25, 150), me)
+    check(me["casts"] == [1, 2, 3, 0], me)
+    check(_casts({"grenadeCasts": -1, "ability1Casts": -1}) is None, "negative casts are absent")
+    check(_casts({"grenadeCasts": True, "ability1Casts": False}) is None, "bool casts are absent")
+    dm = _match_of("00000000-0000-0000-0000-000000000007", blue_won=True)
+    dm["matchInfo"]["queueID"] = "deathmatch"
+    dm_board = present(scoreboard(dm))
+    check(all(p["casts"] is None for p in dm_board["players"]), "deathmatch disables abilities")
 
     points = _match_of("00000000-0000-0000-0000-000000000005", blue_won=True)
     points["matchInfo"]["queueID"] = "hurm"
@@ -714,6 +824,25 @@ def _check_view() -> None:
     rated["00000000-0000-0000-0000-000000000001"]["tierBefore"] = 14
     seen = view(board, "them", rated)
     check((seen["score"], seen["result"], seen["rrDelta"]) == ([1, 2], "Defeat", -15), seen)
+    check(
+        [(a["key"], a["casts"], a["perRound"]) for a in seen["abilities"]]
+        == [("C", 1, 0.5), ("Q", 2, 1.0), ("E", 3, 1.5), ("X", 0, 0.0)],
+        seen["abilities"],
+    )
+    no_casts = {
+        **board,
+        "players": [{k: v for k, v in p.items() if k != "casts"} for p in board["players"]],
+    }
+    check("abilities" not in view(no_casts, "them", {}), "absent casts omit abilities")
+    ranked_board = {
+        **board,
+        "players": [{**p, "agent": "Brimstone", "tier": 16} for p in board["players"]],
+    }
+    ranked_seen = view(ranked_board, "me", {})
+    check(all(a["peers"] is not None for a in ranked_seen["abilities"]), ranked_seen["abilities"])
+    swift = view({**ranked_board, "mode": "Swiftplay"}, "me", {})
+    check(all(a["peers"] is None for a in swift["abilities"]), "non-comp omits peer averages")
+    check(all(a["peers"] is None for a in seen["abilities"]), "tier 0 placement omits peers")
     check((seen["rankAfter"], seen["tierBefore"], seen["rrAfter"]) == ("Gold 2", 14, 90), seen)
     check(all("rank" not in p for p in seen["players"]), "no rank where Riot gave tier 0")
     live = [{"puuid": "them", "name": "Them#NA1", "peakRankTier": 18}]
@@ -808,6 +937,9 @@ def _check_recounted(tmp: Path) -> None:
     check(counted == read_json(str(saved_as), None) and counted["rules"] == _RULES, counted)
     mine_now = next(p for p in counted["players"] if p["puuid"] == "me")
     check((mine_now["acs"], mine_now["peak"], mine_now["name"]) == (400, 21, "Found#1"))
+    write_atomic(str(saved_as), older, prefix=".game-")
+    gone = SimpleNamespace(pd_get=lambda _path, **_: {"httpStatus": 404})
+    check(present(_board(gone, _IDS[0]))["rules"] == _RULES, "404 stops re-asking forever")
     write_atomic(str(saved_as), older, prefix=".game-")
     check(present(_board(auth, _IDS[0]))["rules"] == _RULES, "Riot has it still")
 

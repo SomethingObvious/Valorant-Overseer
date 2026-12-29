@@ -878,11 +878,21 @@ fn past_games() -> serde_json::Value {
     let line = |name: &str, team: &str, agent: &str, k: u32, d: u32, a: u32, acs: u32| {
         let at = (k + a) as usize % RANKS.len();
         let peak = (at + (d as usize % 3)).min(RANKS.len() - 1);
+        let casts = if name == "Tenzei#0505" {
+            [8, 9, 56, 3]
+        } else {
+            [
+                6 + a.rem_euclid(7),
+                8 + k.rem_euclid(6),
+                18 + (k + a).rem_euclid(24),
+                1 + k.div_euclid(8),
+            ]
+        };
         serde_json::json!({
             "puuid": name, "name": name, "team": team, "agent": agent,
             "kills": k, "deaths": d, "assists": a, "acs": acs,
             "adr": (f64::from(acs) * 0.6).round(), "hsPct": 18 + k.rem_euclid(9), "kast": 64 + a.rem_euclid(30),
-            "firstBloods": k.rem_euclid(5), "isSubject": name == "Tenzei#0505",
+            "firstBloods": k.rem_euclid(5), "casts": casts, "isSubject": name == "Tenzei#0505",
             "tier": 12 + at, "rank": RANKS.get(at), "peak": 12 + peak, "peakRank": RANKS.get(peak),
             "met": (k + d) % 3,
         })
@@ -892,10 +902,16 @@ fn past_games() -> serde_json::Value {
         "games": [
             {
                 "matchId": "m1", "map": "Haven", "mode": "Competitive",
-                "startedAt": NOW_MS - 3 * 3_600_000, "lengthMs": 2_280_000,
+                "startedAt": NOW_MS - 3 * 3_600_000, "lengthMs": 2_280_000, "rounds": 24,
                 "score": [13, 11], "result": "Victory", "rrDelta": 27, "yourTeam": "Blue",
                 "rrAfter": 14, "tierAfter": 15, "rankAfter": "Platinum 1", "tierBefore": 14,
                 "usual": {"games": 20, "kd": 1.12, "acs": 214.6, "adr": 139.2, "hsPct": 23.1, "kast": 74.0},
+                "abilities": [
+                    {"key": "C", "name": "Stim Beacon", "casts": 8, "perRound": 0.33, "peers": 0.51},
+                    {"key": "Q", "name": "Incendiary", "casts": 9, "perRound": 0.38, "peers": 0.38},
+                    {"key": "E", "name": "Sky Smoke", "casts": 56, "perRound": 2.33, "peers": 1.97},
+                    {"key": "X", "name": "Orbital Strike", "casts": 3, "perRound": 0.12, "peers": 0.10},
+                ],
                 "players": [
                     line("Tenzei#0505", "Blue", "Brimstone", 21, 15, 15, 242),
                     line("Vexlyn#4AM", "Red", "Clove", 24, 17, 6, 268),

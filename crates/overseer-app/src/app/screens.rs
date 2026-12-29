@@ -46,8 +46,9 @@ impl Overseer {
                         settled = 1.0;
                     }
                 }
-                ui.multiply_opacity(0.92f32.mul_add(settled, 0.08));
-                ui.add_space(space::MD);
+                let open = motion::enter(ui.ctx(), egui::Id::new("detail-open"), 0.0);
+                ui.multiply_opacity(0.92f32.mul_add(settled, 0.08) * open);
+                ui.add_space((motion::RISE * 0.6).mul_add(1.0 - open, space::MD));
                 let showing = kept.as_ref().map_or_else(
                     || {
                         let id = self.picks.panel_showing.as_ref()?;
@@ -59,7 +60,7 @@ impl Overseer {
                 let still = self.quality() == Quality::Efficient;
                 // Lent and not taken, since a panic in here is survived and
                 // the next save would write whatever was left.
-                let seen = (board.match_id.as_deref(), still);
+                let seen = (board.match_id.as_deref(), still, &self.settings.tendencies);
                 if panel::show(ui, showing, side, &mut self.notes, &self.career, seen)
                     && !notes::save(&self.root, notes::About::Players, &self.notes)
                 {

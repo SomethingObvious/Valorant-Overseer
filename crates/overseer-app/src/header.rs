@@ -61,8 +61,21 @@ pub(crate) fn draw(ui: &mut Ui, head: &Masthead<'_>) -> (Option<Chrome>, bool) {
             open: head.open,
         },
     );
-    let start = pos2(rect.left() + space::XL + space::SM, middle);
-    let (named, base) = title(&painter, head.board, start);
+    let state_t = motion::enter(
+        ui.ctx(),
+        egui::Id::new((
+            "header-state",
+            head.board.map.as_deref(),
+            head.board.state.as_deref(),
+            head.board.side.as_deref(),
+        )),
+        0.0,
+    );
+    let mut state_paint = painter.clone();
+    state_paint.multiply_opacity(state_t);
+    let rise = (motion::RISE * 0.4) * (1.0 - state_t);
+    let start = pos2(rect.left() + space::XL + space::SM, middle + rise);
+    let (named, base) = title(&state_paint, head.board, start);
     let right = light(
         &painter,
         rect.with_max_x(buttons_at),
@@ -85,8 +98,14 @@ pub(crate) fn draw(ui: &mut Ui, head: &Masthead<'_>) -> (Option<Chrome>, bool) {
         let _why = spoken.on_hover_text(&head.light.why);
     }
     let right = reading(ui, &painter, rect, (named, right), head);
-    let left = plates(&painter, head.board, (named + space::LG, base), right);
-    score(&painter, head, rect.center().x, middle, (left, right));
+    let left = plates(&state_paint, head.board, (named + space::LG, base), right);
+    score(
+        &state_paint,
+        head,
+        rect.center().x,
+        middle + rise,
+        (left, right),
+    );
     (clicked.or(pressed), refresh)
 }
 
@@ -100,11 +119,12 @@ fn light_said(word: &str, why: &str) -> String {
 }
 
 pub(crate) fn backdrop(painter: &egui::Painter, rect: Rect, map: Option<&str>) {
+    let t = motion::enter(painter.ctx(), egui::Id::new(("header-map", map)), 0.0);
     band(
         painter,
         rect,
         map,
-        150,
+        (150.0 * t).round() as u8,
         &[(0.0, 215), (0.5, 90), (1.0, 140)],
     );
     painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::VOID));

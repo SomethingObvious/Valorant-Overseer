@@ -144,13 +144,14 @@ def refresh(auth: Any) -> None:
     if not puuid:
         return
     with _LOCK:
-        _ensure_account(puuid)
+        account = _ensure_account(puuid)
         if 0 <= time.time() - _refresh_at.get(puuid, 0) < _REFRESH_TTL:
             _save()
             return
+        known = {str(p["matchId"]) for p in account.get("points") or [] if p.get("matchId")}
         _refresh_at[puuid] = time.time()
     try:
-        updates = _competitive_updates(auth, puuid)
+        updates = _competitive_updates(auth, puuid, known)
         with _LOCK:
             account = _ensure_account(puuid)
             points = account.get("points", [])
@@ -164,7 +165,9 @@ def refresh(auth: Any) -> None:
             _refresh_at.pop(puuid, None)
 
 
-def _competitive_updates(auth: Any, puuid: str) -> list[dict[str, Any]]:
+def _competitive_updates(
+    auth: Any, puuid: str, known: set[str] | None = None
+) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for start in (0, 20):
         try:
@@ -175,7 +178,7 @@ def _competitive_updates(auth: Any, puuid: str) -> list[dict[str, Any]]:
             LOG.warning("the second page of rr updates failed, keeping the first: %r", e)
             break
         matches.extend(page)
-        if len(page) < 20:
+        if len(page) < 20 or (known and any(m.get("MatchID") in known for m in page)):
             break
     return matches
 
@@ -272,6 +275,10 @@ if __name__ == "__main__":
 
     whole = {"Matches": [placed] * 20}
     check(len(_competitive_updates(_Riot(whole, {"status": 429}), "me")) == 20, "page one is kept")
+    check(
+        len(_competitive_updates(_Riot(whole), "me", known={"p"})) == 20,
+        "overlapping page one skips the second page",
+    )
     check(_competitive_updates(_Riot({"Matches": []}), "me") == [], "no games is an answer")
     for refused in ({"status": 429}, {"Matches": None}, None):
         try:

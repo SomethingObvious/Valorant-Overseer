@@ -455,6 +455,12 @@ def history(count: int) -> dict[str, Any]:
                 "hsPct": rng.randint(10, 38),
                 "kast": rng.randint(55, 88),
                 "firstBloods": rng.randint(0, 6),
+                "casts": [
+                    rng.randint(4, 16),
+                    rng.randint(5, 18),
+                    rng.randint(12, 36),
+                    rng.randint(1, 4),
+                ],
                 "tier": rng.randint(11, 15),
             }
             for i in range(10)

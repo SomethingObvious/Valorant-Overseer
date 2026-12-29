@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import statistics
 from typing import Any
 
@@ -22,6 +23,15 @@ ONE_ROUND_MODES = {"deathmatch", "ggteam", "hurm", "snowball"}
 MODES_WITHOUT_SIDES = {*ONE_ROUND_MODES, "skirmish2v2", "abilitydraftarena"}
 
 HALF_LENGTH = {"competitive": 12, "unrated": 12, "premier": 12, "custom": 12}
+
+# Ten competitive games (~150 deaths) earn a full seat in the team K/D, and a
+# side needs ~4 games a seat (60 deaths) before its pooled K/D stands without a
+# neutral 1.00 prior. Pooling capped kills and deaths stops 1-4 game outliers
+# from skewing the side, and matches the plain mean once everyone has enough
+# games.
+_KD_FULL_DEATHS = 150.0
+_KD_FLOOR_PER_SEAT = 60.0
+_KD_FIGHTS_PER_GAME = 30.0
 
 
 def rank_figures(rank: dict[str, Any]) -> dict[str, Any]:
@@ -163,6 +173,7 @@ def assemble_player(
             if (top := resolve_agent(t["agentId"]))
         ],
         "form": intel.get("form") or [],
+        "kdTotals": intel.get("kdTotals"),
         "readQueue": intel.get("queue"),
         "streak": intel.get("streak"),
         "mapWins": intel.get("mapWins") or {},
@@ -174,16 +185,63 @@ def assemble_player(
     }
 
 
+def _player_fights(player: dict[str, Any]) -> tuple[float, float] | None:
+    if player.get("kd") is None:
+        return None
+    totals = player.get("kdTotals")
+    if (
+        isinstance(totals, (list, tuple))
+        and len(totals) == 2
+        and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in totals
+        )
+    ):
+        kills, deaths = max(0.0, float(totals[0])), max(0.0, float(totals[1]))
+        if kills == 0.0 and deaths == 0.0:
+            return None
+    else:
+        raw_kd = player["kd"]
+        if (
+            not isinstance(raw_kd, (int, float))
+            or isinstance(raw_kd, bool)
+            or not math.isfinite(raw_kd)
+        ):
+            return None
+        kd = max(0.0, float(raw_kd))
+        form = player.get("form")
+        if isinstance(form, list) and form:
+            fights = len(form) * _KD_FIGHTS_PER_GAME
+            deaths = fights / (1.0 + kd)
+            kills = fights - deaths
+        else:
+            deaths = _KD_FULL_DEATHS
+            kills = kd * deaths
+    if deaths > _KD_FULL_DEATHS:
+        scale = _KD_FULL_DEATHS / deaths
+        return kills * scale, _KD_FULL_DEATHS
+    return kills, deaths
+
+
+def _team_kd(team: list[Any]) -> float | None:
+    fights = [pair for p in team if (pair := _player_fights(p)) is not None]
+    if not fights:
+        return None
+    kills = sum(k for k, _ in fights)
+    deaths = sum(d for _, d in fights)
+    pad = max(0.0, _KD_FLOOR_PER_SEAT * len(team) - deaths)
+    return round((kills + pad) / (deaths + pad), 2)
+
+
 def _team_stats(team: list[Any]) -> dict[str, Any]:
     known = [p["rankTier"] for p in team if p.get("rankTier") is not None]
     tiers = [tier for tier in known if tier > 0]
-    kds = [p["kd"] for p in team if p.get("kd") is not None]
     rates = [p["winRate"] for p in team if p.get("winRate") is not None]
     tier = statistics.fmean(tiers) if tiers else 0
     return {
         "avgRankTier": round(tier, 2),
         "avgRank": rank_from_tier(int(tier + 0.5))["name"] if known else None,
-        "avgKd": round(statistics.fmean(kds), 2) if kds else None,
+        "avgKd": _team_kd(team),
         "avgWinRate": round(statistics.fmean(rates)) if rates else None,
         "size": len(team),
     }
@@ -247,6 +305,8 @@ def finalize(
         for team in dict.fromkeys(p["team"] for p in players)
     }
     stats = {team: _team_stats(members) for team, members in teams.items()}
+    for p in players:
+        p.pop("kdTotals", None)
     # An observer in a custom match is on a third team.
     theirs = {"Blue": "Red", "Red": "Blue"}.get(str(self_team))
     odds = None
@@ -371,6 +431,24 @@ def _check_teams() -> None:
     average = _team_stats([{"rankTier": 12}, {"rankTier": 13}])["avgRank"]
     check(average == "Gold 2", "a half went down to the even rank")
 
+    steady = [{"kd": 1.0, "kdTotals": [300, 300]}] * 4
+    check(_team_stats([*steady, {"kd": 2.5, "kdTotals": [25, 10]}])["avgKd"] == 1.02)
+    check(_team_stats([*steady, {"kd": 2.5, "kdTotals": [100, 40]}])["avgKd"] == 1.09)
+    check(_team_stats([*steady, {"kd": 10.0, "kdTotals": [10, 0]}])["avgKd"] == 1.02)
+    check(_team_stats([*steady, {"kd": 2.0, "kdTotals": [400, 200]}])["avgKd"] == 1.2)
+    check(_team_stats([{"kd": 1.2, "kdTotals": [360, 300]}] * 5)["avgKd"] == 1.2)
+    check(_team_stats([{"kd": 2.5, "kdTotals": [25, 10]}, *([{"kd": None}] * 4)])["avgKd"] == 1.05)
+    check(_team_stats([*steady, {"kd": 0.0, "kdTotals": [0, 0]}])["avgKd"] == 1.0)
+    check(_team_stats([{"kd": 0.0, "kdTotals": [0, 0]}])["avgKd"] is None)
+    check(_team_stats([])["avgKd"] is None)
+    check(_team_stats([{"kd": float("inf")}, {"kd": float("nan")}])["avgKd"] is None)
+    check(_team_stats([*steady, {"kd": 0.0, "kdTotals": [0, 150]}])["avgKd"] == 0.8)
+    # Fallback without kdTotals: form length scales thin samples, bare rows keep equal weight.
+    form_steady = [{"kd": 1.0, "form": ["W"] * 20}] * 4
+    check(_team_stats([*form_steady, {"kd": 2.5, "form": ["W"]}])["avgKd"] == 1.02)
+    check(_team_stats([*form_steady, {"kd": 10.0, "form": ["W"]}])["avgKd"] == 1.04)
+    check(_team_stats([{"kd": 1.2}, {"kd": 1.0}])["avgKd"] == 1.1)
+
 
 def _check_finalize() -> None:
     for queue, halves in (("custom", True), ("premier", True), ("", False), ("swiftplay", False)):
@@ -384,7 +462,15 @@ def _check_finalize() -> None:
             match_id="m",
         )
         check(made["fullHalves"] is halves, (queue, made["mode"]))
-    row = {"p": 1, "mapWins": {"Ascent": [2, 3]}, "team": "Blue", "rankTier": None, "level": 1}
+    row = {
+        "p": 1,
+        "mapWins": {"Ascent": [2, 3]},
+        "kd": 1.5,
+        "kdTotals": [150, 100],
+        "team": "Blue",
+        "rankTier": None,
+        "level": 1,
+    }
     lobby = finalize(
         [row],
         state="MENUS",
@@ -395,6 +481,8 @@ def _check_finalize() -> None:
         match_id="lobby",
     )
     check(lobby["players"][0]["mapWinRate"] == {"winRate": 67, "games": 3}, lobby)
+    check("kdTotals" not in lobby["players"][0], "kdTotals leaked onto the board")
+    check(lobby["teamStats"]["Blue"]["avgKd"] == 1.5, lobby["teamStats"])
 
 
 if __name__ == "__main__":

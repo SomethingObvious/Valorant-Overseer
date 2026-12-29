@@ -143,9 +143,7 @@ pub(super) fn empty(
             if !recap.games.is_empty() || recap.said.is_some() {
                 let margin = egui::Margin::symmetric(GUTTER as i8, space::XL as i8);
                 egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                    motion::arrive(ui, egui::Id::new("waiting-recap"), 0.0, |ui| {
-                        game = recap::draw(ui, recap, board, f32::INFINITY).game;
-                    });
+                    game = recap::draw(ui, recap, board, f32::INFINITY).game;
                 });
             }
             (asked, game)
@@ -200,28 +198,28 @@ fn hero(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let shade = [(0.0, 235), (0.45, 190), (0.75, 90), (1.0, 140)];
-    crate::header::band(
+    let map = game.and_then(|g| g.map.as_deref());
+    hero_art(
+        ui.ctx(),
         &painter,
         rect,
-        game.and_then(|g| g.map.as_deref()),
-        170,
-        &shade,
+        (map, card.as_ref(), who.as_ref()),
+        (board, recap, beside > 0.0),
     );
-    if let Some(card) = card {
-        portrait(&painter, rect, &card, who.as_ref());
-    }
-    you(&painter, rect, board, recap, beside > 0.0);
     painter.hline(rect.x_range(), rect.bottom() - 0.5, (1.0, colour::LINE));
 
     let since = since(ui, stage.title);
     // The words fade in again whenever they change, and the steps light up
     // in turn, so the backend and Riot coming up read as progress.
     let mut ink = painter;
-    if fade > 0.0 {
-        ink.multiply_opacity(motion::eased(since as f32 / fade));
-    }
-    let at = rect.min + vec2(GUTTER, space::XL);
+    let lift = if fade > 0.0 {
+        let t = motion::eased((since as f32 / fade).clamp(0.0, 1.0));
+        ink.multiply_opacity(t);
+        (motion::RISE * 0.6) * (1.0 - t)
+    } else {
+        0.0
+    };
+    let at = rect.min + vec2(GUTTER, space::XL + lift);
     let below = at.y + title.size().y + space::SM;
     ink.galley(at, title, colour::TEXT_STRONG);
     ink.galley(pos2(at.x, below), sentence, colour::TEXT);
@@ -232,6 +230,33 @@ fn hero(
         (words, fade, since),
     );
     offer(ui, at.x, rect.top() + under, offers)
+}
+
+fn hero_art(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    (map, card, who): (
+        Option<&str>,
+        Option<&egui::TextureHandle>,
+        Option<&overseer_core::Player>,
+    ),
+    (board, recap, room): (&Board, &Recap<'_>, bool),
+) {
+    let shade = [(0.0, 235), (0.45, 190), (0.75, 90), (1.0, 140)];
+    let map_t = motion::enter(ctx, egui::Id::new(("waiting-map", map)), 0.0);
+    crate::header::band(painter, rect, map, (170.0 * map_t).round() as u8, &shade);
+    if let Some(card) = card {
+        let agent = who.and_then(|p| p.agent.as_deref());
+        let card_t = motion::enter(ctx, egui::Id::new(("waiting-card", agent)), 0.04);
+        let mut card_paint = painter.with_clip_rect(rect);
+        card_paint.multiply_opacity(card_t);
+        let shifted = rect.translate(vec2(motion::RISE * (1.0 - card_t), 0.0));
+        portrait(&card_paint, shifted, card, who);
+        you(&card_paint, shifted, board, recap, room);
+    } else {
+        you(painter, rect, board, recap, room);
+    }
 }
 
 /// The title at the largest size that fits `words`, or the smallest.

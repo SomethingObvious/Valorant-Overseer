@@ -52,6 +52,20 @@ fn the_backends_own_answers_read() {
     );
     assert!(!sent.history.games.is_empty(), "the demo history has games");
     assert!(
+        sent.history
+            .games
+            .iter()
+            .any(|g| g.abilities.as_deref().is_some_and(|a| a.len() == 4)),
+        "the demo history carries all four ability cast rows"
+    );
+    assert!(
+        sent.history
+            .games
+            .first()
+            .is_some_and(|g| g.players.iter().all(|p| p.casts.is_some())),
+        "each player on the demo scoreboard has ability casts"
+    );
+    assert!(
         !sent.profile.matches.is_empty(),
         "the demo profile has matches"
     );

@@ -20,6 +20,10 @@ LABELS = {
     "hs_pct": "Headshot % of hits",
     "plant_rate": "Spike plants",
     "force_rate": "2,000+ gear after pistol loss",
+    "casts_c": "C ability casts",
+    "casts_q": "Q ability casts",
+    "casts_e": "E ability casts",
+    "casts_x": "Ultimate casts",
     "carry": "Rounds with {weapon}",
     "open_rate": "Opening kill/death on {side}",
     "open_kill_rate": "First bloods on {side}",
@@ -63,6 +67,7 @@ ARMOR_WORD = {
 }
 MAX_GUN_ICONS = 3
 _TIMED = ("first_lethal_attack", "first_lethal_defense", "death_t")
+CAST_READS = ("casts_c", "casts_q", "casts_e", "casts_x")
 
 
 def read_key(read: str) -> str:
@@ -118,7 +123,11 @@ def label_of(read: str) -> str:
 def bounded(read: str, value: float) -> float:
     """Keep a figure inside what its read can be."""
     value = max(value, 0.0)
-    return value if read in _TIMED or read == "kill_dist_mean" else min(value, 1.0)
+    return (
+        value
+        if read in _TIMED or read == "kill_dist_mean" or read in CAST_READS
+        else min(value, 1.0)
+    )
 
 
 def figure_of(read: str, value: float) -> str:
@@ -128,6 +137,8 @@ def figure_of(read: str, value: float) -> str:
     if read == "kill_dist_mean":
         # The game measures in centimetres, as Unreal does.
         return f"{value / 100:.0f} m"
+    if read in CAST_READS:
+        return f"{value:.2f}/rd"
     return f"{value:.0%}"
 
 
@@ -175,6 +186,8 @@ def _self_check() -> None:
     check(count_of(1, "attack rounds") == "1 attack round", "one attack round")
     check(count_of(1, UNITS["force_rate"]) == "1 round after a lost pistol", "one round")
     check(count_of(2, "rounds") == "2 rounds", "two rounds")
+    check(bounded("casts_e", 2.2) == 2.2 and bounded("casts_e", -0.5) == 0.0)
+    check(figure_of("casts_e", 1.85) == "1.85/rd" and figure_of("casts_x", 0.12) == "0.12/rd")
     print("wording self-check OK (counts)")
 
 

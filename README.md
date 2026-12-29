@@ -72,8 +72,9 @@ next rank is away.
 
 Your match history shows each game's score, your K/D/A, your ACS, and the RR
 you won or lost, with your last 20 results along the top. Open a game to see
-how it compares with your average, and the full scoreboard with ADR, headshot
-rate, KAST, and first bloods for all ten players.
+how it compares with your average, your ability casts set against peers on the
+same agent and rank, and the full scoreboard with ADR, headshot rate, KAST, and
+first bloods for all ten players.
 
 The lineup planner covers every map. Drag from where you stand to where the
 ability ends up, pick the agent and the ability, and add a clip from a YouTube

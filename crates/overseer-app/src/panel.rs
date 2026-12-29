@@ -18,6 +18,7 @@ use overseer_ui::{colour, size, space};
 use crate::board::{self, Side};
 use crate::career::{self, Career};
 use crate::notes::Notes;
+use crate::settings::TendencySettings;
 use card::{card, verdict};
 use met::met;
 use note::notes;
@@ -35,7 +36,7 @@ pub(crate) fn show(
     side: Side,
     store: &mut Notes,
     career: &Career,
-    (match_id, still): (Option<&str>, bool),
+    (match_id, still, tendencies): (Option<&str>, bool, &TendencySettings),
 ) -> bool {
     let Some(player) = player else {
         heading(ui, "No One Selected");
@@ -56,12 +57,12 @@ pub(crate) fn show(
             if two {
                 ui.columns(2, |columns| {
                     if let [left, right] = columns {
-                        save = about(left, player, side, store, (match_id, still));
+                        save = about(left, player, side, store, (match_id, still, tendencies));
                         lately(right, player, side, career);
                     }
                 });
             } else {
-                save = about(ui, player, side, store, (match_id, still));
+                save = about(ui, player, side, store, (match_id, still, tendencies));
                 lately(ui, player, side, career);
             }
             ui.add_space(space::XL);
@@ -82,7 +83,7 @@ fn about(
     player: &Player,
     side: Side,
     store: &mut Notes,
-    (match_id, still): (Option<&str>, bool),
+    (match_id, still, tendencies): (Option<&str>, bool, &TendencySettings),
 ) -> bool {
     card(ui, player);
     if !player.smurf_reasons.is_empty() {
@@ -98,7 +99,7 @@ fn about(
     form(ui, player, side);
     mains(ui, player);
     numbers(ui, player, side);
-    brief(ui, player);
+    brief(ui, player, tendencies);
     group(ui, player);
     met(ui, player);
     save

@@ -33,6 +33,7 @@ _FRESH = 3600.0
 _UNCHECKED: dict[str, float] = {}
 _ICONS = Path(jsonstore.data_path("abilities"))
 _KEYS = {"Grenade": "C", "Ability1": "Q", "Ability2": "E", "Ultimate": "X"}
+_SLOT_BY_KEY = {key: slot for slot, key in _KEYS.items()}
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lineups")
 # Held while the pictures are looked at and what changed is written down.
 _MAPS = threading.Lock()
@@ -228,6 +229,18 @@ def agents() -> list[dict[str, Any]]:
         ab.pop("_url")
         ab["icon"] = icon
     return sorted(out, key=lambda a: a["name"])
+
+
+def ability_icon(agent: str | None, key: str, name: str | None = None) -> str | None:
+    """Return a cached ability icon's path on disk, or None when it hasn't been fetched yet."""
+    if not agent or key not in _SLOT_BY_KEY:
+        return None
+    prefix = f"{lineups.slug(agent)}-{_SLOT_BY_KEY[key].lower()}"
+    if name:
+        wanted = _ICONS / f"{prefix}-{lineups.slug(name)}.png"
+        if is_whole(wanted):
+            return str(wanted)
+    return next((str(p) for p in sorted(_ICONS.glob(f"{prefix}-*.png")) if is_whole(p)), None)
 
 
 def _icon(ability: dict[str, Any]) -> str | None:

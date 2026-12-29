@@ -67,6 +67,7 @@ pub(crate) fn settings(
 
             changed |= columns(ui, settings, window, still);
             changed |= tags(ui, settings, still);
+            changed |= tendencies(ui, settings, still);
             changed |= layout(ui, settings, still);
 
             offline_chat(ui, offline, still);
@@ -877,6 +878,113 @@ fn kind_about(settings: &Settings, words: &[&str], off: bool) -> String {
     format!("{shown} of {} shown", words.len())
 }
 
+fn tendencies(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
+    section(
+        ui,
+        "Tendencies",
+        "Which habits and buys the player panel shows. Switch a category off, or pick individual reads.",
+    );
+    let mut changed = tendency_controls(ui, settings);
+    for &(group, items) in &crate::settings::TENDENCY_GROUPS {
+        let off = settings.tendencies.hides_group(group);
+        let about = tendency_about(settings, items, off);
+        if switch(ui, group, &about, !off, false, still) {
+            crate::settings::TagSettings::flip(&mut settings.tendencies.hidden_groups, group);
+            changed = true;
+        }
+        if off {
+            continue;
+        }
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: space::XL as i8,
+                right: space::XL as i8,
+                top: 0,
+                bottom: space::MD as i8,
+            })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(space::SM, space::SM);
+                    for &(key, label) in items {
+                        let on = !settings.tendencies.hides_item(key);
+                        if controls::word_chip(ui, label, on)
+                            .on_hover_text(if on {
+                                "Shown. A click hides it."
+                            } else {
+                                "Hidden. A click shows it."
+                            })
+                            .clicked()
+                        {
+                            crate::settings::TagSettings::flip(
+                                &mut settings.tendencies.hidden,
+                                key,
+                            );
+                            changed = true;
+                        }
+                    }
+                });
+            });
+    }
+    changed
+}
+
+fn tendency_controls(ui: &mut Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    let options: Vec<(f32, String)> = crate::settings::TENDENCY_LIMITS
+        .iter()
+        .map(|&n| {
+            let said = if n == 0 {
+                "All".to_owned()
+            } else {
+                n.to_string()
+            };
+            (f32::from(n), said)
+        })
+        .collect();
+    let mut picked = f32::from(settings.tendencies.limit);
+    if choice(ui, "Habits", &options, &mut picked)
+        && let Some(limit) = crate::settings::TENDENCY_LIMITS
+            .into_iter()
+            .find(|&n| (f32::from(n) - picked).abs() < 0.5)
+    {
+        settings.tendencies.limit = limit;
+        changed = true;
+    }
+    let custom =
+        !settings.tendencies.hidden_groups.is_empty() || !settings.tendencies.hidden.is_empty();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(space::XL);
+        if controls::button(ui, "Show All", controls::Tone::Plain, custom).clicked() {
+            settings.tendencies.show_all();
+            changed = true;
+        }
+        if controls::button(
+            ui,
+            "Clear All",
+            controls::Tone::Plain,
+            !settings.tendencies.hides_all(),
+        )
+        .clicked()
+        {
+            settings.tendencies.clear_all();
+            changed = true;
+        }
+    });
+    ui.add_space(space::SM);
+    changed
+}
+
+fn tendency_about(settings: &Settings, items: &[(&str, &str)], off: bool) -> String {
+    if off {
+        return "Hidden".to_owned();
+    }
+    let shown = items
+        .iter()
+        .filter(|(k, _)| !settings.tendencies.hides_item(k))
+        .count();
+    format!("{shown} of {} shown", items.len())
+}
+
 const MOVER: f32 = 24.0;
 
 fn mover(ui: &mut Ui, up: bool, can: bool, kind: &str) -> bool {
@@ -1404,7 +1512,7 @@ pub(crate) fn title(ui: &mut Ui, text: &str, about: &str) {
 }
 
 const SECTIONS: [(&str, &[&str]); 4] = [
-    ("Board", &["Columns", "Tags", "Layout"]),
+    ("Board", &["Columns", "Tags", "Tendencies", "Layout"]),
     ("In Game", &["Offline Chat", "Discord", "Overlay"]),
     ("Lineups", &["Lineup Clips", "Lineup Maps"]),
     (
@@ -1735,7 +1843,14 @@ fn beside(
             let player = selected
                 .and_then(|id| board.players.iter().find(|p| p.name.as_deref() == Some(id)));
             let side = player.map_or(board::Side::Enemy, |p| board::side_of(board, p));
-            panel::show(ui, player, side, notes, career, (None, false));
+            panel::show(
+                ui,
+                player,
+                side,
+                notes,
+                career,
+                (None, false, &crate::settings::TendencySettings::default()),
+            );
         });
 }
 

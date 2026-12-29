@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from statistics import median
 from typing import Any
 
+import valapi
 from agents import resolve_agent
 from common.check import check
 from line_picks import present_lines
@@ -80,6 +81,19 @@ SUGGESTS = {
     ("carry|sniper", 1): ("Ask about a sniper drop.", "Smoke or flash before peeking long."),
     ("carry|shotgun", 1): ("Plan a close hold together.", "Clear corners from range."),
     ("carry|machine gun", 1): ("Discuss a spam angle.", "Watch for spam through smokes."),
+    **{
+        (slot, 1): ("Play off their utility.", "Bait out their utility early.")
+        for slot in ("casts_c", "casts_q", "casts_e")
+    },
+    **{
+        (slot, -1): (
+            "Ask for their utility before hitting.",
+            "Expect dry peeks with less utility.",
+        )
+        for slot in ("casts_c", "casts_q", "casts_e")
+    },
+    ("casts_x", 1): ("Play around their ultimate.", "Track their ult orbs and play around it."),
+    ("casts_x", -1): ("Remind them when their ult is up.", "They tend to hold their ult."),
 }
 AXES = {
     "pace": {
@@ -99,6 +113,8 @@ AXIS_WORDS = {
 }
 PANEL_AXES = ("spacing",)
 SECOND_LEAD, SECOND_GAP = 0.6, 0.15
+_CAST_SLOTS = {"casts_c": "C", "casts_q": "Q", "casts_e": "E", "casts_x": "X"}
+_BASIC_CASTS = frozenset({"casts_c", "casts_q", "casts_e"})
 
 
 def _suggest(read: str, z: float, *, teammate: bool) -> str:
@@ -121,6 +137,7 @@ class _Player:
     reads: list[dict[str, Any]]
     band: str | None
     teammate: bool
+    agent: str = ""
 
     def line(self, kind: str, read: str, **fields: Any) -> dict[str, Any]:
         return {
@@ -160,11 +177,16 @@ def _above(zs: list[tuple[float, float]]) -> int:
 
 
 def _tendency_text(
-    read: str, value: float, count: int, peers: float | None = None, more: str = ""
+    read: str,
+    value: float,
+    count: int,
+    peers: float | None = None,
+    more: str = "",
+    *,
+    ability: str = "",
 ) -> str:
-    text = (
-        f"{label_of(read)}: {figure_of(read, value)} · {count_of(count, UNITS.get(read, 'rounds'))}"
-    )
+    label = f"{ability} casts" if ability else label_of(read)
+    text = f"{label}: {figure_of(read, value)} · {count_of(count, UNITS.get(read, 'rounds'))}"
     if peers is not None:
         text += f" · peers {figure_of(read, peers)}"
     return text + more
@@ -174,14 +196,30 @@ def _more(z: float, *, flag: bool) -> str:
     return f" · {'more' if z > 0 else 'less'} than peers" if flag else ""
 
 
+def _cast_scope(player: _Player, read: str) -> tuple[list[dict[str, Any]], str]:
+    """Scope cast reads to one agent so each basic slot names a single ability."""
+    scope_agent = player.agent
+    if not scope_agent:
+        counts = Counter(str(r["agent"]) for r in player.reads if r.get("agent"))
+        scope_agent = counts.most_common(1)[0][0] if counts else ""
+    on_agent = [r for r in player.reads if r.get("agent") == scope_agent] if scope_agent else []
+    ability = valapi.ability_names(scope_agent).get(_CAST_SLOTS[read], "") if scope_agent else ""
+    if read in _BASIC_CASTS:
+        return on_agent, ability
+    if len(on_agent) >= int(norms()["min_read"]) and ability:
+        return on_agent, ability
+    return player.reads, ""
+
+
 def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | None, Scores]:
     """Return a read's line over every match with it, and each match's score against peers."""
     n = norms()
     weapons = {w.lower(): str(w) for w in n["weapons"]}
+    reads, ability = _cast_scope(player, read) if read in _CAST_SLOTS else (player.reads, "")
     scores: Scores = {}
     zs: list[tuple[float, float]] = []
     num = den = peer_num = peer_den = peer_sd = 0.0
-    for r in player.reads:
+    for r in reads:
         pair = pair_of(r, read, weapons)
         if not pair or pair[1] <= 0:
             continue
@@ -198,7 +236,7 @@ def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | 
         return None, scores
     value, count, games = num / den, int(den), len(zs)
     persisted = is_ready(read, player.band, games)
-    shared = {
+    shared: dict[str, Any] = {
         "words": words,
         "value": round(value, 4),
         "count": count,
@@ -206,8 +244,10 @@ def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | 
         "positive": _above(zs),
         "persisted": persisted,
     }
+    if ability:
+        shared["ability"] = ability
     if games < int(n["min_read"]) or not persisted:
-        text = _tendency_text(read, value, count)
+        text = _tendency_text(read, value, count, ability=ability)
         return player.line("record", read, **shared, text=text), scores
     z = weighed(zs)
     flag = flagged(z, games)
@@ -227,7 +267,7 @@ def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | 
         z=round(z, 2),
         flag=flag,
         suggest=_suggest(read, z, teammate=player.teammate) if flag else "",
-        text=_tendency_text(read, value, count, mean, _more(z, flag=flag)),
+        text=_tendency_text(read, value, count, mean, _more(z, flag=flag), ability=ability),
     )
     return line, scores
 
@@ -497,6 +537,7 @@ def lines_for(
     teammate: bool,
     on_side: str | None = None,
     round_kind: str | None = None,
+    agent: str = "",
 ) -> list[dict[str, Any]]:
     """Every line the brief can say about one player from their matches, most telling first."""
     reads = [r for r in reads if r]
@@ -504,7 +545,7 @@ def lines_for(
         return []
     # Placement games carry tier 0, which is no rank at all.
     tiers = [float(r["tier"]) for r in reads if r.get("tier")]
-    player = _Player(puuid, reads, band(median(tiers)) if tiers else None, teammate)
+    player = _Player(puuid, reads, band(median(tiers)) if tiers else None, teammate, agent)
     out: list[dict[str, Any] | None] = []
     scored: dict[str, Scores] = {}
     for read, words in norms()["words"].items():
@@ -568,11 +609,78 @@ def _check_weighing() -> None:
     check(opens(placed)["band"] == "silver-gold", "placements have no rank")
 
 
+def _check_casts() -> None:
+    from unittest import mock
+
+    from common.sample_read import sample_read
+
+    casts = {
+        "casts_c": [20.0, 20.0],
+        "casts_q": [14.0, 20.0],
+        "casts_e": [34.0, 20.0],
+        "casts_x": [4.0, 20.0],
+    }
+    names = {
+        "Jett": {"C": "Cloudburst", "Q": "Updraft", "E": "Tailwind", "X": "Blade Storm"},
+        "Sova": {"C": "Owl Drone", "Q": "Shock Bolt", "E": "Recon Bolt", "X": "Hunter's Fury"},
+    }
+    jett = [sample_read(match_id=f"c{i}", agent="Jett", tier=13, sums=casts) for i in range(6)]
+    sova = [sample_read(match_id=f"s{i}", agent="Sova", tier=13, sums=casts) for i in range(6)]
+    with mock.patch.object(valapi, "ability_names", side_effect=lambda a: dict(names.get(a, {}))):
+        got = {
+            row["read"]: row
+            for row in lines_for("p0", [*jett, *sova], "Bind", teammate=False, agent="Jett")
+            if row["read"].startswith("casts_")
+        }
+        check(set(got) >= {"casts_c", "casts_q", "casts_e"}, got)
+        check(
+            got["casts_e"]["kind"] == "tendency"
+            and got["casts_e"]["contributing"] == 6
+            and got["casts_e"]["ability"] == "Tailwind"
+            and got["casts_e"]["headline"] == "Tailwind casts"
+            and "Tailwind casts:" in got["casts_e"]["text"],
+            got["casts_e"],
+        )
+        # First game on Sage never pools Jett and Sova basic abilities together.
+        sage = {
+            row["read"]: row
+            for row in lines_for("p0", [*jett, *sova], "Bind", teammate=False, agent="Sage")
+            if row["read"].startswith("casts_")
+        }
+        check(
+            not any(k in sage for k in ("casts_c", "casts_q", "casts_e")),
+            sage,
+        )
+        check(
+            sage["casts_x"]["contributing"] == 12 and "ability" not in sage["casts_x"],
+            sage["casts_x"],
+        )
+        # In lobby with no locked agent, the most-played agent supplies the ability names.
+        lobby = {
+            row["read"]: row
+            for row in lines_for("p0", [*jett, *sova[:4]], "Bind", teammate=False)
+            if row["read"].startswith("casts_")
+        }
+        check(lobby["casts_e"]["ability"] == "Tailwind", lobby["casts_e"])
+        unknown = [
+            sample_read(match_id=f"u{i}", agent="FutureAgent", tier=13, sums=casts)
+            for i in range(8)
+        ]
+        check(
+            not any(
+                row["read"].startswith("casts_") and row["kind"] == "tendency"
+                for row in lines_for("p0", unknown, "Bind", teammate=False, agent="FutureAgent")
+            ),
+            "unknown agents never compare against cross-agent cast averages",
+        )
+
+
 def _self_check() -> None:
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
     _check_buys()
     _check_weighing()
-    print("player_lines self-check OK (ties, unnamed guns, short games, placements)")
+    _check_casts()
+    print("player_lines self-check OK (ties, unnamed guns, short games, placements, casts)")
 
 
 if __name__ == "__main__":

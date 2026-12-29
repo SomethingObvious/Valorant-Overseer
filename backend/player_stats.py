@@ -136,6 +136,7 @@ def _intel(
         "reads": [read for read in reads if read],
         "topAgents": [{"agentId": a, "games": n} for a, n in total["agents"].most_common(3)],
         "form": total["form"],
+        "kdTotals": [total["kills"], total["deaths"]],
         "queue": mode_label(queues.pop()) if len(queues) == 1 else None,
         "streak": form_streak(total["form"]),
         "mapWins": total["maps"],
@@ -271,6 +272,7 @@ def _check_modes() -> None:
     riot = _History("f1", "dm1", "f3")
     read = kd_hs(riot, "me")
     check((read[0], read[2], len(present(read[3])["form"])) == (2.0, "ok", 2), read)
+    check(present(read[3])["kdTotals"] == [20, 10], read)
     check(not any(c.endswith("/dm1") for c in riot.calls), "a deathmatch's details were fetched")
     riot.games = ["dm1"]
     match_lists.LISTED.clear()

@@ -94,10 +94,11 @@ def _recent(at: dict[str, float], path: str, secs: float) -> bool:
     return then is not None and 0 <= time.time() - then < secs
 
 
-def get(path: str, shape: Callable[[Any], Any] | None = None) -> Any:
+def get(path: str, shape: Callable[[Any], Any] | None = None, *, stale_ok: bool = False) -> Any:
     """Return the `data` of valorant-api's `path`, asked for again every hour."""
     # With `shape`, what it makes of the data is kept instead. When the site is
-    # slow, an older copy is returned while the answer is on its way.
+    # slow, an older copy is returned while the answer is on its way. With
+    # `stale_ok`, a copy on disk returns right away while the refresh runs.
     if path in cache and _recent(fetched_at, path, FRESH_SECS):
         return cache[path]
     kept = _fallback(path, shape)
@@ -111,6 +112,8 @@ def get(path: str, shape: Callable[[Any], Any] | None = None) -> Any:
             asking = threading.Thread(target=_ask, args=(path, shape), daemon=True, name="valapi")
             _ASKING[path] = asking
             asking.start()
+    if stale_ok and kept:
+        return kept
     # With no copy the answer is worth waiting for, until a list has failed. A
     # board asks for several, and would wait out a site that hangs for each.
     brief = bool(kept or failed_at)
@@ -251,6 +254,38 @@ def player_card(card_id: str | None) -> str | None:
     return f"https://media.valorant-api.com/playercards/{card_id}/wideart.png"
 
 
+_ABILITY_SLOTS = {"Grenade": "C", "Ability1": "Q", "Ability2": "E", "Ultimate": "X"}
+
+
+def ability_names(agent: str | None) -> dict[str, str]:
+    """Return an agent's ability names keyed by C, Q, E, and X."""
+    if not agent:
+        return {}
+    listed = get("agents?isPlayableCharacter=true", stale_ok=True) or []
+    hit = cache.get("_ability_names")
+    if hit and hit[0] is listed:
+        table = hit[1]
+    else:
+        table = {}
+        for entry in listed:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("displayName") or "")
+            if not name:
+                continue
+            slots = {
+                _ABILITY_SLOTS[ab["slot"]]: str(ab["displayName"])
+                for ab in entry.get("abilities") or []
+                if isinstance(ab, dict)
+                and ab.get("slot") in _ABILITY_SLOTS
+                and ab.get("displayName")
+            }
+            if slots:
+                table[name.lower()] = slots
+        cache["_ability_names"] = (listed, table)
+    return dict(table.get(agent.lower()) or {})
+
+
 def map_by_url(map_url: str) -> str | None:
     """Return a map's name from its match path, for maps newer than the table in vconstants."""
     # The path's last part does too, which is what's saved for a map that
@@ -336,6 +371,25 @@ def _self_check() -> None:
     check(_titles([{}, {"uuid": "T", "titleText": "Ace"}]) == {"t": "Ace"})
     acts = [{"displayName": "ACT 1", "type": "EAresSeasonType::Act"}]
     check(_season_labels([*acts, {**acts[0], "uuid": "A"}]) == {"a": "Act 1"})
+    brim = [
+        {
+            "displayName": "Brimstone",
+            "abilities": [
+                {"slot": "Grenade", "displayName": "Stim Beacon"},
+                {"slot": "Ability1", "displayName": "Incendiary"},
+                {"slot": "Ability2", "displayName": "Sky Smoke"},
+                {"slot": "Ultimate", "displayName": "Orbital Strike"},
+                {"slot": "Passive", "displayName": "Ignored"},
+            ],
+        }
+    ]
+    with mock.patch(f"{__name__}.get", return_value=brim):
+        check(
+            ability_names("Brimstone")
+            == {"C": "Stim Beacon", "Q": "Incendiary", "E": "Sky Smoke", "X": "Orbital Strike"}
+        )
+        check(ability_names("Unknown") == {} and ability_names(None) == {})
+    cache.pop("_ability_names", None)
 
     def slow(*_: Any, **__: Any) -> Any:
         time.sleep(0.05)
@@ -375,6 +429,19 @@ def _self_check() -> None:
         with mock.patch(f"{__name__}._PATIENCE", 0.1):
             check(weapons() and weapons() == [{"name": "Vandal", "icon": "v.png"}])
         check(time.monotonic() - began < 2, "a site that hangs held up a list there's a copy of")
+        waiting = list(_ASKING.values())
+        let_go.set()
+        for asking in waiting:
+            asking.join()
+
+        # stale_ok returns a saved disk copy immediately without waiting on _PATIENCE.
+        for table in (cache, failed_at, fetched_at, _ON_DISK):
+            table.clear()
+        let_go.clear()
+        began = time.monotonic()
+        with mock.patch(f"{__name__}._PATIENCE", 5.0):
+            check(get("weapons", _by_id, stale_ok=True) is not None)
+        check(time.monotonic() - began < 1.0, "stale_ok waited on a slow network refresh")
         waiting = list(_ASKING.values())
         let_go.set()
         for asking in waiting:

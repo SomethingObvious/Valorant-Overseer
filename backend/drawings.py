@@ -67,7 +67,8 @@ def _within(raw: Any, low: float, high: float, places: int, refusal: str) -> flo
         raise LineupError(refusal) from e
 
 
-def _shape(raw: Any) -> dict[str, Any]:
+def validate_shape(raw: Any) -> dict[str, Any]:
+    """Validate and normalize one drawn shape, raising LineupError if invalid."""
     if not isinstance(raw, dict) or raw.get("kind") not in _KINDS:
         msg = "A shape is a rectangle, a circle, an oval, a cone, a triangle, text or a stroke."
         raise LineupError(msg)
@@ -123,7 +124,7 @@ def save(map_name: Any, shapes: Any) -> dict[str, Any]:
     if not isinstance(shapes, list):
         msg = "The shapes didn't come through as a list."
         raise LineupError(msg)
-    kept = {"map": str(map_name), "shapes": [_shape(s) for s in shapes]}
+    kept = {"map": str(map_name), "shapes": [validate_shape(s) for s in shapes]}
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "drawing.json"
     try:
@@ -143,6 +144,32 @@ def save(map_name: Any, shapes: Any) -> dict[str, Any]:
         msg = f"Couldn't write the shapes for {map_name}."
         raise LineupError(msg)
     return kept
+
+
+def merge(map_name: Any, shapes: Any) -> tuple[dict[str, Any], int]:
+    """Append validated `shapes` not already on `map_name`, returning the map and added count."""
+    if not isinstance(shapes, list):
+        msg = "The shapes didn't come through as a list."
+        raise LineupError(msg)
+    clean = [validate_shape(s) for s in shapes]
+    folder = lineups.folder_of(map_name)
+    path = folder / "drawing.json"
+    existing: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            kept = _drawn(path)
+        except OSError as e:
+            msg = (
+                f"Couldn't read the shapes saved for {map_name}, as another program has them open. "
+                "Close it and try again."
+            )
+            raise LineupError(msg) from e
+        if kept is not None:
+            existing = list(kept["shapes"])
+    added = [shape for shape in clean if shape not in existing]
+    if not added:
+        return {"map": str(map_name), "shapes": existing}, 0
+    return save(map_name, existing + added), len(added)
 
 
 def _check_shapes() -> None:

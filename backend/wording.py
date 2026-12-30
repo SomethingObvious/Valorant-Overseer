@@ -67,6 +67,7 @@ ARMOR_WORD = {
 }
 MAX_GUN_ICONS = 3
 _TIMED = ("first_lethal_attack", "first_lethal_defense", "death_t")
+_DISTANCES = ("kill_dist_mean", "forward", "separation")
 CAST_READS = ("casts_c", "casts_q", "casts_e", "casts_x")
 
 
@@ -122,24 +123,22 @@ def label_of(read: str) -> str:
 
 def bounded(read: str, value: float) -> float:
     """Keep a figure inside what its read can be."""
+    key = read_key(read)
     value = max(value, 0.0)
-    return (
-        value
-        if read in _TIMED or read == "kill_dist_mean" or read in CAST_READS
-        else min(value, 1.0)
-    )
+    return value if key in _TIMED or key in _DISTANCES or key in CAST_READS else min(value, 1.0)
 
 
 def figure_of(read: str, value: float) -> str:
-    """Say a read's value in its own unit."""
-    if read in _TIMED:
-        return f"{value / 1000:.0f}s"
-    if read == "kill_dist_mean":
+    """Say a read's value in its own unit, to one decimal place."""
+    key = read_key(read)
+    if key in _TIMED:
+        return f"{value / 1000:.1f}s"
+    if key in _DISTANCES:
         # The game measures in centimetres, as Unreal does.
-        return f"{value / 100:.0f} m"
-    if read in CAST_READS:
-        return f"{value:.2f}/rd"
-    return f"{value:.0%}"
+        return f"{value / 100:.1f} m"
+    if key in CAST_READS:
+        return f"{value:.1f}/rd"
+    return f"{value:.1%}"
 
 
 def gun_summary(expect: dict[str, Any], rounds: int) -> str:
@@ -187,7 +186,15 @@ def _self_check() -> None:
     check(count_of(1, UNITS["force_rate"]) == "1 round after a lost pistol", "one round")
     check(count_of(2, "rounds") == "2 rounds", "two rounds")
     check(bounded("casts_e", 2.2) == 2.2 and bounded("casts_e", -0.5) == 0.0)
-    check(figure_of("casts_e", 1.85) == "1.85/rd" and figure_of("casts_x", 0.12) == "0.12/rd")
+    check(
+        bounded("forward|defense", 3920.0) == 3920.0 and bounded("separation|attack", -5.0) == 0.0
+    )
+    check(figure_of("casts_e", 1.85) == "1.9/rd" and figure_of("casts_x", 0.12) == "0.1/rd")
+    check(
+        figure_of("carry_bulldog", 0.0023) == "0.2%"
+        and figure_of("forward|defense", 3920.0) == "39.2 m"
+    )
+    check(figure_of("first_lethal_defense", 33620.0) == "33.6s")
     print("wording self-check OK (counts)")
 
 

@@ -11,7 +11,7 @@ from typing import Any
 import valapi
 from agents import resolve_agent
 from common.check import check
-from line_picks import present_lines
+from line_picks import on_map_text, present_lines
 from match_reads import KINDS
 from peers import (
     LADDER_ENDS,
@@ -150,12 +150,28 @@ class _Player:
             **fields,
         }
 
-    def standing(self, z: float, read: str, matches: int) -> dict[str, float]:
+    def standing(
+        self,
+        z: float,
+        read: str,
+        matches: int,
+        *,
+        bounds: tuple[float, float | None] | None = None,
+    ) -> dict[str, float]:
         """Return where a mean z sits among peers, as a percentile and on the curve."""
         return {
-            "pct": stored_pct(z, read, self.band, matches),
-            "pos": round(position(z, read, self.band, matches), 3),
+            "pct": stored_pct(z, read, self.band, matches, bounds=bounds),
+            "pos": round(position(z, read, self.band, matches, bounds=bounds), 3),
         }
+
+
+def _bounds(read: str, mean: float, sd: float) -> tuple[float, float | None] | None:
+    """Return physical lower/upper bounds of `read` in z-score units."""
+    if sd <= 0:
+        return None
+    z_lo = -mean / sd
+    z_hi = (1.0 - mean) / sd if bounded(read, 2.0) <= 1.0 else None
+    return (z_lo, z_hi)
 
 
 def pair_of(
@@ -226,7 +242,7 @@ def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | 
         num += pair[0]
         den += pair[1]
         stat = cell(n["tendencies"], r.get("agent"), band(r.get("tier"))).get(read)
-        if stat:
+        if stat and stat[1] > 0:
             zs.append(((pair[0] / pair[1] - stat[0]) / stat[1], pair[1]))
             scores[str(r.get("match_id"))] = zs[-1]
             peer_num += stat[0] * pair[1]
@@ -252,15 +268,16 @@ def _tendency(player: _Player, read: str, words: str) -> tuple[dict[str, Any] | 
     z = weighed(zs)
     flag = flagged(z, games)
     mean, sd = peer_num / peer_den, peer_sd / peer_den
+    bounds = _bounds(read, mean, sd)
     ends = [
-        bounded(read, mean + z_at(p, read, player.band, games) * peer_sd / peer_den)
+        bounded(read, mean + z_at(p, read, player.band, games, bounds=bounds) * sd)
         for p in LADDER_ENDS
     ]
     line = player.line(
         "tendency",
         read,
         **shared,
-        **player.standing(z, read, games),
+        **player.standing(z, read, games, bounds=bounds),
         peers=round(mean, 4),
         sd=round(sd, 4),
         ends=[round(v, 4) for v in ends],
@@ -281,21 +298,26 @@ def _positional(
     scores: Scores = {}
     zs: list[tuple[float, float]] = []
     here: list[tuple[float, float]] = []
+    val_num = peer_num = peer_sd = total_behind = 0.0
     for r in player.reads:
         value = (r["positional"].get(side) or {}).get(fig)
         if value is None:
             continue
         key = f"{r.get('map')}|{side}|{r.get('agent')}|{band(r.get('tier'))}"
         stat = n["positional"].get(key, {}).get(fig)
-        if not stat:
+        if not stat or stat[1] <= 0:
             continue
         behind = float(r["positional_rounds"][side][fig])
         zs.append(((value - stat[0]) / stat[1], behind))
         scores[str(r.get("match_id"))] = zs[-1]
-        if r.get("map") == map_name:
+        val_num += float(value) * behind
+        peer_num += float(stat[0]) * behind
+        peer_sd += float(stat[1]) * behind
+        total_behind += behind
+        if map_name and r.get("map") == map_name:
             here.append(zs[-1])
     games = len(zs)
-    if games < int(n["min_read"]) or not is_ready(read, player.band, games):
+    if games < int(n["min_read"]) or not is_ready(read, player.band, games) or total_behind <= 0:
         return None, scores
     z = weighed(zs)
     prior = n["pool_prior"].get(read)
@@ -303,13 +325,26 @@ def _positional(
         weight = len(here) / (len(here) + float(prior))
         z = weight * weighed(here) + (1 - weight) * z
     flag = flagged(z, games)
+    mean_val = val_num / total_behind
+    peer_mean = peer_num / total_behind
+    sd = peer_sd / total_behind
+    bounds = _bounds(read, peer_mean, sd)
+    ends = [
+        bounded(read, peer_mean + z_at(p, read, player.band, games, bounds=bounds) * sd)
+        for p in LADDER_ENDS
+    ]
+    map_note = on_map_text(len(here), map_name)
     line = player.line(
         "positional",
         read,
         side=side,
         words=n["words"][fig],
+        value=round(mean_val, 4),
+        peers=round(peer_mean, 4),
+        sd=round(sd, 4),
+        ends=[round(v, 4) for v in ends],
         z=round(z, 2),
-        **player.standing(z, read, games),
+        **player.standing(z, read, games, bounds=bounds),
         count=games,
         contributing=games,
         positive=_above(zs),
@@ -317,13 +352,82 @@ def _positional(
         flag=flag,
         persisted=True,
         suggest=_suggest(fig, z, teammate=player.teammate) if flag else "",
-        text=f"{side.capitalize()}: {LABELS[fig].format(side=side)}{_more(z, flag=flag)}"
-        f" · {games} games · {len(here)} on {map_name}",
+        text=(
+            f"{side.capitalize()}: {LABELS[fig].format(side=side)}{_more(z, flag=flag)}"
+            f" · {figure_of(read, mean_val)} vs peers' {figure_of(read, peer_mean)}"
+            f" · {games} games{map_note}"
+        ),
     )
     return line, scores
 
 
-def _style(player: _Player, axis: str, scored: dict[str, Scores]) -> dict[str, Any] | None:
+def _style_figures(
+    axis: str,
+    built: list[dict[str, Any] | None],
+    key: str,
+    band_name: str | None,
+    count: int,
+) -> dict[str, Any]:
+    """Derive concrete unit figures (seconds for pace, metres for spacing) for a style bar."""
+    if axis == "pace":
+        sources = [
+            r
+            for r in built
+            if r is not None
+            and r["kind"] == "tendency"
+            and r["read"] in ("first_lethal_attack", "first_lethal_defense")
+            and r.get("sd") is not None
+        ]
+        invert = True
+    elif axis == "spacing":
+        sources = [
+            r
+            for r in built
+            if r is not None
+            and r["kind"] == "positional"
+            and r["read"] in ("separation|attack", "separation|defense")
+            and r.get("sd") is not None
+        ]
+        invert = False
+    else:
+        sources = []
+        invert = False
+    if not sources:
+        return {"ends": [round(z_at(p, key, band_name, count), 2) for p in LADDER_ENDS]}
+    unit_read = str(sources[0]["read"])
+
+    def end_val(pct: float) -> float:
+        share = 1.0 - pct if invert else pct
+        vals = [
+            float(r["peers"])
+            + z_at(
+                share,
+                r["read"],
+                r.get("band"),
+                int(r["contributing"]),
+                bounds=_bounds(r["read"], float(r["peers"]), float(r["sd"])),
+            )
+            * float(r["sd"])
+            for r in sources
+        ]
+        return bounded(unit_read, sum(vals) / len(vals))
+
+    own = sum(float(r["value"]) for r in sources) / len(sources)
+    peers = sum(float(r["peers"]) for r in sources) / len(sources)
+    return {
+        "unitRead": unit_read,
+        "displayValue": round(own, 4),
+        "peers": round(peers, 4),
+        "ends": [round(end_val(p), 4) for p in LADDER_ENDS],
+    }
+
+
+def _style(
+    player: _Player,
+    axis: str,
+    scored: dict[str, Scores],
+    built: list[dict[str, Any] | None],
+) -> dict[str, Any] | None:
     """Return a style's line, blended from the scores of the reads that make it up."""
     per: dict[str, list[float]] = {}
     whole: list[tuple[float, float]] = []
@@ -357,6 +461,7 @@ def _style(player: _Player, axis: str, scored: dict[str, Scores]) -> dict[str, A
         words=words,
         value=round(mean, 2),
         **where,
+        **_style_figures(axis, built, key, player.band, count),
         count=count,
         contributing=count,
         positive=sum(1 for v in per.values() if sum(v) / len(v) > 0),
@@ -556,7 +661,7 @@ def lines_for(
         for fig in POSITIONAL:
             line, scored[f"{fig}|{side}"] = _positional(player, fig, side, map_name)
             out.append(line)
-    out += [_style(player, axis, scored) for axis in AXES]
+    out += [_style(player, axis, scored, out) for axis in AXES]
     out += [_buy(player, kind) for kind in KINDS]
     out += [_carried(player), _agents(player), _party(player)]
     return present_lines([row for row in out if row], map_name, side=on_side, round_kind=round_kind)
@@ -675,12 +780,57 @@ def _check_casts() -> None:
         )
 
 
+def _check_ladder_units_and_bulldog() -> None:
+    from common.sample_read import sample_read
+
+    games = []
+    for i in range(20):
+        carried = {"Vandal": 19, "Bulldog": 1} if i == 0 else {"Vandal": 20}
+        games.append(
+            sample_read(
+                match_id=f"u{i}",
+                map="Ascent",
+                agent="Brimstone",
+                tier=15,
+                rounds=20,
+                carried=carried,
+                sums={"open_all": [2.0, 20.0], "first_lethal_defense": [336000.0, 10.0]},
+                positional={
+                    "defense": {"open_rate": 0.1, "forward": 3920.0, "separation": 2576.0},
+                    "attack": {"separation": 2400.0},
+                },
+                positional_rounds={
+                    "defense": {"open_rate": 10, "forward": 10, "separation": 10},
+                    "attack": {"separation": 10},
+                },
+            )
+        )
+    lines = lines_for("p0", games, "", teammate=True, agent="Brimstone")
+    by_read = {row["read"]: row for row in lines}
+    open_def = by_read["open_rate|defense"]
+    check(
+        "0 on" not in open_def["evidence"] and not open_def["evidence"].endswith(" on "), open_def
+    )
+    check(open_def["own"].endswith("%") and "." in open_def["own"], open_def)
+    check(open_def["low"].endswith("%") and open_def["high"].endswith("%"), open_def)
+    fwd = by_read["forward|defense"]
+    check(fwd["own"] == "39.2 m" and fwd["low"].endswith(" m"), fwd)
+    spacing = by_read["spacing"]
+    check(spacing["own"].endswith(" m") and spacing["low"].endswith(" m"), spacing)
+    pace = by_read["pace"]
+    check(pace["own"].endswith("s") and pace["low"].endswith("s"), pace)
+    bulldog = by_read["carry_bulldog"]
+    check(bulldog["own"] == "0.2%", bulldog)
+    check(bulldog["pct"] < 0.1, f"0.2% bulldog should sit near bottom: {bulldog}")
+
+
 def _self_check() -> None:
     check(lines_for("a", [], "Bind", teammate=True) == [], "too few")
     _check_buys()
     _check_weighing()
     _check_casts()
-    print("player_lines self-check OK (ties, unnamed guns, short games, placements, casts)")
+    _check_ladder_units_and_bulldog()
+    print("player_lines self-check OK (ties, unnamed guns, short games, placements, casts, ladder)")
 
 
 if __name__ == "__main__":

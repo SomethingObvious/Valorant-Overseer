@@ -108,6 +108,7 @@ pub(super) fn footer(ui: &mut Ui, view: &mut View) -> Option<Request> {
         };
         cancelled = controls::button(ui, cancel, Tone::Plain, busy.is_none()).clicked();
     });
+    ui.add_space(space::SM);
     // What a save of another lineup came to can come while this one's own
     // trouble is up.
     let refused = draft.refused.as_ref().map(|why| (why, true));
@@ -804,5 +805,83 @@ mod tests {
         shot.drop_at(at + egui::vec2(-60.0, 0.0));
         shot.run();
         assert_ne!(shot.state().1.from, "0:20", "the handle no longer moves");
+    }
+
+    #[test]
+    fn ready_to_save_is_bold_and_centered_with_no_secondary_line() {
+        let mut draft = super::Draft::new("Ascent", Some("Viper"));
+        draft.lineup.title = "B Main".to_owned();
+        draft.lineup.stand = Some([0.3, 0.7]);
+        draft.lineup.land = Some([0.6, 0.2]);
+        let mut view = super::View {
+            map: Some("Ascent".to_owned()),
+            mode: super::Mode::Edit(Box::new(draft)),
+            ..super::View::default()
+        };
+        let atlas = overseer_core::Atlas::default();
+        let ctx = egui::Context::default();
+        overseer_ui::fonts::install_fonts(&ctx);
+        ctx.set_style_of(egui::Theme::Dark, overseer_ui::style());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(380.0, 400.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut drawn = egui::FullOutput::default();
+        for _ in 0..2 {
+            drawn = ctx.run_ui(input.clone(), |ui| {
+                let _asked = super::super::side::show(ui, &atlas, &mut view);
+            });
+            drawn.textures_delta.clear();
+        }
+        let mut save_rect = None;
+        let mut ready_rect = None;
+        let mut ready_face = None;
+        let mut line_ys = Vec::new();
+        for clipped in &drawn.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "SAVE LINEUP" => {
+                    save_rect = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                }
+                egui::Shape::Text(text) if text.galley.text() == "Ready to save." => {
+                    ready_rect = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                    ready_face = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.font_id.family.clone());
+                }
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == overseer_ui::colour::LINE
+                        && (points[0].y - points[1].y).abs() < 0.5
+                        && points[0].y > 300.0 =>
+                {
+                    line_ys.push(points[0].y);
+                }
+                _ => {}
+            }
+        }
+        let save = save_rect.expect("Save Lineup label was not drawn");
+        let ready = ready_rect.expect("Ready to save label was not drawn");
+        assert_eq!(
+            ready_face,
+            Some(overseer_ui::fonts::Face::Bold.at(11.0).family)
+        );
+        let button_bottom = save.center().y + 12.0;
+        let button_top = save.center().y - 12.0;
+        let box_bottom = 400.0;
+        let above = ready.top() - button_bottom;
+        let below = box_bottom - ready.bottom();
+        assert!(
+            (above - below).abs() <= 1.0,
+            "Ready to save is not vertically centered: above={above:.2}, below={below:.2}"
+        );
+        assert!(
+            !line_ys.iter().any(|&y| (y - button_top).abs() < 2.0),
+            "secondary line across button tops still drawn at {line_ys:?} (button_top={button_top:.1})"
+        );
     }
 }

@@ -118,6 +118,27 @@ enum Mode {
 
 pub(crate) const ARMED: f64 = 5.0;
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FoundArchive {
+    pub(super) path: String,
+    pub(super) name: String,
+    #[serde(rename = "where")]
+    pub(super) location: String,
+    pub(super) new_lineups: usize,
+    pub(super) new_media: usize,
+    pub(super) new_drawings: usize,
+    pub(super) maps: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) enum FoundImports {
+    #[default]
+    None,
+    Browse,
+    List(Vec<FoundArchive>),
+}
+
 #[derive(Debug, Default)]
 struct View {
     map: Option<String>,
@@ -170,6 +191,9 @@ struct View {
     export: Option<Export>,
     shot: Option<Rect>,
     saved_to: Option<PathBuf>,
+    export_zip: Option<PathBuf>,
+    import_zip: Option<PathBuf>,
+    found_imports: FoundImports,
     pasting: Option<u64>,
     pasted: Option<String>,
     copy: Option<String>,
@@ -601,8 +625,38 @@ impl Lineups {
         if let Some(request) = asked {
             self.send(bridge, live, request);
         }
+        self.archives(ui, bridge, live);
         self.paste(ui, bridge, live);
         self.export(ui, root);
+    }
+
+    fn archives(&mut self, ui: &Ui, bridge: &Bridge, live: bool) {
+        if matches!(self.view.found_imports, FoundImports::Browse) {
+            self.view.found_imports = FoundImports::None;
+            if matches!(self.view.mode, Mode::Browse) {
+                let ctx = ui.ctx().clone();
+                overseer_native::pick_lineup_zip(move || ctx.request_repaint());
+            }
+        }
+        if let Some(chosen) = overseer_native::take_lineup_zip() {
+            self.view.found_imports = FoundImports::None;
+            match chosen {
+                Ok(path) => {
+                    self.view.import_zip = Some(path);
+                    self.send(bridge, live, Request::ImportZip);
+                }
+                Err(why) => self.view.said = Some((why, true)),
+            }
+        }
+        if let Some(chosen) = overseer_native::take_export_zip() {
+            match chosen {
+                Ok(path) => {
+                    self.view.export_zip = Some(path);
+                    self.send(bridge, live, Request::ExportZip);
+                }
+                Err(why) => self.view.said = Some((why, true)),
+            }
+        }
     }
 
     fn paste(&mut self, ui: &Ui, bridge: &Bridge, live: bool) {

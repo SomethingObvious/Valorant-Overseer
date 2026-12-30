@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use egui::{Align2, Color32, Panel, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use overseer_core::{Atlas, Lineup};
 use overseer_ui::fonts::Face;
@@ -8,7 +10,7 @@ use super::clip::length;
 use super::draft::Draft;
 use super::export::Export;
 use super::request::Request;
-use super::{Mode, View, form, pictures, player, sketch};
+use super::{FoundImports, Mode, View, form, pictures, player, sketch};
 use crate::controls::{self, Tone};
 
 const ROW: f32 = 46.0;
@@ -24,14 +26,14 @@ pub(super) fn show(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Reques
             .frame(
                 egui::Frame::NONE
                     .fill(colour::BG_RAISED)
-                    .inner_margin(egui::Margin::symmetric(space::XL as i8, space::LG as i8)),
+                    .inner_margin(egui::Margin {
+                        left: space::XL as i8,
+                        right: space::XL as i8,
+                        top: space::LG as i8,
+                        bottom: space::MD as i8,
+                    }),
             )
             .show(ui, |ui| {
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.max_rect().top(),
-                    (1.0, colour::LINE),
-                );
                 ui.spacing_mut().item_spacing = vec2(space::SM, space::SM);
                 asked = form::footer(ui, view);
             });
@@ -130,7 +132,7 @@ pub(super) fn words(ui: &mut Ui, text: &str, tint: Color32) {
 pub(super) fn notice(ui: &mut Ui, text: &str, tint: Color32) {
     let galley = ui.painter().layout(
         text.to_owned(),
-        Face::Body.at(size::MICRO + 1.0),
+        Face::Bold.at(size::MICRO + 1.0),
         tint,
         ui.available_width(),
     );
@@ -171,6 +173,7 @@ fn browse(ui: &mut Ui, atlas: &Atlas, view: &mut View, pinned: bool) -> Option<R
             if controls::button_wide(ui, "Add Lineup", (Tone::Primary, true), wide).clicked() {
                 view.mode = Mode::Edit(Box::new(view.draft()));
                 view.said = None;
+                view.found_imports = FoundImports::None;
             }
             draw_menu(ui, atlas, view, wide);
             exports(ui, view, wide)
@@ -179,6 +182,8 @@ fn browse(ui: &mut Ui, atlas: &Atlas, view: &mut View, pinned: bool) -> Option<R
     if !matches!(view.mode, Mode::Browse) {
         return shared;
     }
+    let shared = shared.or_else(|| archive_buttons(ui, atlas, view));
+    let shared = shared.or_else(|| found_imports(ui, view));
     if here.is_empty() {
         ui.add_space(space::MD);
         for step in [
@@ -237,6 +242,126 @@ fn no_drawing(atlas: &Atlas, view: &View) -> Option<String> {
         "Overseer can't read all of lineups/{}/drawing.json, and drawing here would lose what's in it. Close any program that has it open, or fix the file if you edited it, then open Lineups again.",
         map.to_lowercase()
     ))
+}
+
+fn archive_buttons(ui: &mut Ui, atlas: &Atlas, view: &mut View) -> Option<Request> {
+    let busy = view.pending.is_some();
+    let has_any =
+        !atlas.lineups.is_empty() || atlas.drawings.values().any(|shapes| !shapes.is_empty());
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let wide = (ui.available_width() - gap) / 2.0;
+        let asked = controls::button_wide(ui, "Import", (Tone::Plain, !busy), wide)
+            .on_hover_text("Find new lineup zips automatically, or pick a zip file")
+            .clicked()
+            .then(|| {
+                view.said = None;
+                view.found_imports = FoundImports::None;
+                Request::FindImport
+            });
+        if controls::button_wide(ui, "Export", (Tone::Plain, !busy && has_any), wide)
+            .on_hover_text("Export all lineups, clips, pictures, and drawings to a zip file")
+            .clicked()
+        {
+            view.said = None;
+            let ctx = ui.ctx().clone();
+            overseer_native::save_lineup_zip(
+                "valorant-overseer-lineups.zip".to_owned(),
+                move || {
+                    ctx.request_repaint();
+                },
+            );
+        }
+        asked
+    })
+    .inner
+}
+
+fn describe_candidate(candidate: &super::FoundArchive) -> String {
+    let mut parts = Vec::new();
+    if candidate.new_lineups > 0 {
+        let word = if candidate.new_lineups == 1 {
+            "new lineup"
+        } else {
+            "new lineups"
+        };
+        parts.push(format!("{} {word}", candidate.new_lineups));
+    }
+    if candidate.new_media > 0 {
+        parts.push(format!("{} with new media", candidate.new_media));
+    }
+    if candidate.new_drawings > 0 {
+        let word = if candidate.new_drawings == 1 {
+            "new drawing"
+        } else {
+            "new drawings"
+        };
+        parts.push(format!("{} {word}", candidate.new_drawings));
+    }
+    let summary = parts.join(", ");
+    if candidate.maps.is_empty() {
+        format!("{} ({summary})", candidate.location)
+    } else {
+        format!(
+            "{} · {summary} ({})",
+            candidate.location,
+            candidate.maps.join(", ")
+        )
+    }
+}
+
+fn found_imports(ui: &mut Ui, view: &mut View) -> Option<Request> {
+    let FoundImports::List(list) = &view.found_imports else {
+        return None;
+    };
+    let list = list.clone();
+    let busy = view.pending.is_some();
+    let mut chosen: Option<PathBuf> = None;
+    let mut browse = false;
+    let mut close = false;
+    ui.add_space(space::SM);
+    egui::Frame::NONE
+        .fill(colour::BG_INSET)
+        .stroke(egui::Stroke::new(1.0, colour::LINE))
+        .inner_margin(egui::Margin::same(space::MD as i8))
+        .show(ui, |ui| {
+            let heading = if list.len() == 1 {
+                "Found a new lineup zip"
+            } else {
+                "Found new lineup zips"
+            };
+            notice(ui, heading, colour::ALLY);
+            for item in &list {
+                ui.push_id(&item.path, |ui| {
+                    ui.add_space(space::SM);
+                    words(ui, &item.name, colour::TEXT_STRONG);
+                    words(ui, &describe_candidate(item), colour::TEXT_DIM);
+                    if controls::button(ui, "Import This", Tone::Primary, !busy).clicked() {
+                        chosen = Some(PathBuf::from(&item.path));
+                    }
+                });
+            }
+            ui.add_space(space::MD);
+            ui.horizontal(|ui| {
+                if controls::button(ui, "Choose File", Tone::Plain, !busy).clicked() {
+                    browse = true;
+                }
+                if controls::button(ui, "Cancel", Tone::Plain, true).clicked() {
+                    close = true;
+                }
+            });
+        });
+    if let Some(path) = chosen {
+        view.found_imports = FoundImports::None;
+        view.import_zip = Some(path);
+        return Some(Request::ImportZip);
+    }
+    if browse {
+        view.found_imports = FoundImports::Browse;
+    } else if close {
+        view.found_imports = FoundImports::None;
+    }
+    None
 }
 
 fn draw_menu(ui: &mut Ui, atlas: &Atlas, view: &mut View, wide: f32) {
@@ -568,8 +693,7 @@ fn details(
     let runs = clip.and_then(length).unwrap_or(form::LONGEST);
     let mut shape = idle.then_some(0.0);
     if let Some(file) = file {
-        let said = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
-        let under = !lineup.images.is_empty() || said(&lineup.notes) || said(&lineup.description);
+        let under = has_content(lineup);
         let tall = ui.ctx().content_rect().height();
         let room = if !pinned {
             0.0
@@ -639,13 +763,21 @@ fn under_clip(
             format!("The clip couldn't be cut. {why} Edit the lineup and save it to try again.");
         notice(ui, &said, colour::WARN);
     } else if quiet {
-        let hint = if clip.is_some_and(|c| c.source.is_some()) {
-            "The clip isn't cut yet. Edit the lineup and save it to cut it."
-        } else {
-            "No clip yet. Edit it to add one."
-        };
-        words(ui, hint, colour::TEXT_DIM);
+        if clip.is_some_and(|c| c.source.is_some()) {
+            words(
+                ui,
+                "The clip isn't cut yet. Edit the lineup and save it to cut it.",
+                colour::TEXT_DIM,
+            );
+        } else if !has_content(lineup) {
+            words(ui, "No clip yet. Edit it to add one.", colour::TEXT_DIM);
+        }
     }
+}
+
+fn has_content(lineup: &Lineup) -> bool {
+    let said = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.trim().is_empty());
+    !lineup.images.is_empty() || said(&lineup.notes) || said(&lineup.description)
 }
 
 fn still_lands(ui: &mut Ui, lineup: &Lineup, busy: bool) -> bool {
@@ -686,4 +818,42 @@ fn on_its_way(ui: &mut Ui) {
         galley,
         colour::TEXT_DIM,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use overseer_core::Lineup;
+
+    #[test]
+    fn no_clip_hint_hides_when_lineup_has_text_or_images() {
+        let shown_hint = |lineup: &Lineup| {
+            let mut view = super::View::default();
+            let ctx = egui::Context::default();
+            overseer_ui::fonts::install_fonts(&ctx);
+            let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::under_clip(ui, lineup, &mut view, None, (false, true));
+            });
+            drawn.textures_delta.clear();
+            drawn.shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == "No clip yet. Edit it to add one."
+                )
+            })
+        };
+        let bare = Lineup::default();
+        assert!(shown_hint(&bare));
+        assert!(!shown_hint(&Lineup {
+            notes: Some("Jump throw".to_owned()),
+            ..Lineup::default()
+        }));
+        assert!(!shown_hint(&Lineup {
+            description: Some("Aim at the corner.".to_owned()),
+            ..Lineup::default()
+        }));
+        assert!(!shown_hint(&Lineup {
+            images: vec!["shot.png".to_owned()],
+            ..Lineup::default()
+        }));
+    }
 }

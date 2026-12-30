@@ -42,6 +42,34 @@ pub(crate) enum Discord {
     On,
 }
 
+/// How each team's average K/D on the scoreboard plate is calculated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TeamKd {
+    /// Caps small-sample players by deaths so 1–4 game outliers do not skew the team.
+    #[default]
+    Weighted,
+    /// Plain unweighted mean of every player's K/D on the team.
+    Raw,
+}
+
+impl TeamKd {
+    pub(crate) const ALL: [Self; 2] = [Self::Weighted, Self::Raw];
+
+    pub(crate) const fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Weighted => (
+                "Weighted by Games",
+                "Caps small-sample players by deaths so 1 to 4 game outliers don't skew the team average",
+            ),
+            Self::Raw => (
+                "Raw Average",
+                "The old plain average of each player's K/D, regardless of how many games they played",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Pc {
@@ -181,6 +209,7 @@ pub(crate) struct Settings {
     pub(crate) games_read: u16,
     pub(crate) games_within: u16,
     pub(crate) party_kept: u16,
+    pub(crate) team_kd: TeamKd,
     pub(crate) discord: Discord,
     #[serde(flatten)]
     pub(crate) lineups: LineupSettings,
@@ -604,6 +633,7 @@ impl Default for Settings {
             games_read: 20,
             games_within: 30,
             party_kept: 14,
+            team_kd: TeamKd::Weighted,
             // Off, since Discord shows it to everyone who can see your
             // profile, and that is for you to decide.
             discord: Discord::Off,

@@ -91,7 +91,18 @@ def curve_for(read: str, band_name: str | None) -> dict[str, Any] | None:
     return dict(found) if found else None
 
 
-def percentile(z: float, read: str, band_name: str | None, matches: int) -> float:
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def percentile(
+    z: float,
+    read: str,
+    band_name: str | None,
+    matches: int,
+    *,
+    bounds: tuple[float, float | None] | None = None,
+) -> float:
     """Place a player among peers, as the share of peers whose mean sits below their mean z."""
     found = curve_for(read, band_name)
     if found:
@@ -104,14 +115,31 @@ def percentile(z: float, read: str, band_name: str | None, matches: int) -> floa
         lo, hi = q[i - 1], q[i]
         frac = (z - lo) / (hi - lo) if hi > lo else 0.0
         return (i - 1 + frac) / (len(q) - 1)
-    return 0.5 * (1 + math.erf(position(z, read, band_name, matches) / math.sqrt(2)))
+    sp = spread(read, band_name, matches)
+    raw = _norm_cdf(z / sp)
+    if bounds is not None:
+        # Non-negative reads without an empirical curve (like rare gun carry
+        # shares) cannot fall below zero; truncate the normal to physical bounds.
+        z_lo, z_hi = bounds
+        c_lo = _norm_cdf(z_lo / sp)
+        c_hi = _norm_cdf(z_hi / sp) if z_hi is not None else 1.0
+        if c_hi > c_lo + 1e-9:
+            return min(max((raw - c_lo) / (c_hi - c_lo), 0.0), 1.0)
+    return raw
 
 
-def stored_pct(z: float, read: str, band_name: str | None, matches: int) -> float:
+def stored_pct(
+    z: float,
+    read: str,
+    band_name: str | None,
+    matches: int,
+    *,
+    bounds: tuple[float, float | None] | None = None,
+) -> float:
     """Return the percentile that is shown, short of both ends."""
     # Nobody is measured past every peer there is, only past the ones sampled.
     lo, hi = LADDER_ENDS
-    return round(min(max(percentile(z, read, band_name, matches), lo), hi), 3)
+    return round(min(max(percentile(z, read, band_name, matches, bounds=bounds), lo), hi), 3)
 
 
 def weighed(scores: list[tuple[float, float]]) -> float:
@@ -119,15 +147,32 @@ def weighed(scores: list[tuple[float, float]]) -> float:
     return sum(z * behind for z, behind in scores) / sum(behind for _, behind in scores)
 
 
-def position(z: float, read: str, band_name: str | None, matches: int) -> float:
+def position(
+    z: float,
+    read: str,
+    band_name: str | None,
+    matches: int,
+    *,
+    bounds: tuple[float, float | None] | None = None,
+) -> float:
     """Place a player's mean z on the curve's scale."""
     found = curve_for(read, band_name)
     if found:
         return min(max(z, float(found["lo"])), float(found["hi"]))
+    if bounds is not None:
+        pct = min(max(percentile(z, read, band_name, matches, bounds=bounds), 1e-4), 1 - 1e-4)
+        return NormalDist().inv_cdf(pct)
     return z / spread(read, band_name, matches)
 
 
-def z_at(pct: float, read: str, band_name: str | None, matches: int) -> float:
+def z_at(
+    pct: float,
+    read: str,
+    band_name: str | None,
+    matches: int,
+    *,
+    bounds: tuple[float, float | None] | None = None,
+) -> float:
     """Return the mean z of the peer at this percentile, the inverse of `percentile`."""
     found = curve_for(read, band_name)
     if found:
@@ -135,7 +180,16 @@ def z_at(pct: float, read: str, band_name: str | None, matches: int) -> float:
         x = min(max(pct, 0.0), 1.0) * (len(q) - 1)
         i = min(int(x), len(q) - 2)
         return q[i] + (x - i) * (q[i + 1] - q[i])
-    return NormalDist().inv_cdf(min(max(pct, 1e-6), 1 - 1e-6)) * spread(read, band_name, matches)
+    sp = spread(read, band_name, matches)
+    clamped = min(max(pct, 1e-6), 1 - 1e-6)
+    if bounds is not None:
+        z_lo, z_hi = bounds
+        c_lo = _norm_cdf(z_lo / sp)
+        c_hi = _norm_cdf(z_hi / sp) if z_hi is not None else 1.0
+        if c_hi > c_lo + 1e-9:
+            target = min(max(c_lo + clamped * (c_hi - c_lo), 1e-6), 1 - 1e-6)
+            return NormalDist().inv_cdf(target) * sp
+    return NormalDist().inv_cdf(clamped) * sp
 
 
 def spread(read: str, band_name: str | None, matches: int) -> float:
@@ -219,6 +273,15 @@ def _self_check() -> None:
     for read in ("open_all", "no_such_read"):
         back = percentile(z_at(0.3, read, "silver-gold", 10), read, "silver-gold", 10)
         check(abs(back - 0.3) < 0.01, f"z_at inverts percentile for {read}: {back}")
+    # A rare carry read truncated at 0 places 0.2% near the bottom, not 35th.
+    bulldog_bounds = (-0.0172 / 0.0467, (1.0 - 0.0172) / 0.0467)
+    z_low = (0.0023 - 0.0172) / 0.0467
+    p_low = percentile(z_low, "carry_bulldog", "plat-dia", 20, bounds=bulldog_bounds)
+    check(0.01 < p_low < 0.08, f"0.2% bulldog should sit near bottom, got {p_low}")
+    pos_low = position(z_low, "carry_bulldog", "plat-dia", 20, bounds=bulldog_bounds)
+    check(pos_low < -1.4, f"bounded bell position should sit left too, got {pos_low}")
+    inv = z_at(p_low, "carry_bulldog", "plat-dia", 20, bounds=bulldog_bounds)
+    check(abs(inv - z_low) < 0.01, f"bounded z_at failed inverse: {inv} vs {z_low}")
     check(weighed([(1.0, 20.0), (8.0, 1.0)]) == 28 / 21, "a one-round game counts once")
     print("peers self-check OK (baseline, bands, curves, percentiles)")
 

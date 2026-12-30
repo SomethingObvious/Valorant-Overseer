@@ -17,6 +17,7 @@ use crate::lineups::Lineups;
 use crate::notes::{Note, Notes};
 use crate::settings::{MapTurn, Quality, Settings, Welcome};
 use crate::sort::{Direction, Sort};
+use crate::store::Store;
 use crate::{app, view};
 
 mod site;
@@ -29,6 +30,7 @@ struct Scene {
     career: Career,
     settings: Settings,
     past: History,
+    store: Store,
     ready: bool,
 }
 
@@ -45,6 +47,7 @@ impl Scene {
                 ..Settings::default()
             },
             past: History::default(),
+            store: Store::default(),
             ready: true,
         }
     }
@@ -79,6 +82,10 @@ impl Scene {
         Self { past, ..self }
     }
 
+    fn stocked(self, store: Store) -> Self {
+        Self { store, ..self }
+    }
+
     fn lived(self, career: Career) -> Self {
         Self { career, ..self }
     }
@@ -101,6 +108,7 @@ pub(crate) fn sample() -> Board {
         overseer_core::TeamStats {
             rank: Some("Gold 1".to_owned()),
             kd: Some(1.27),
+            raw_kd: Some(1.27),
             win_rate: Some(56.0),
         },
     );
@@ -109,6 +117,7 @@ pub(crate) fn sample() -> Board {
         overseer_core::TeamStats {
             rank: Some("Gold 3".to_owned()),
             kd: Some(1.11),
+            raw_kd: Some(1.11),
             win_rate: Some(49.0),
         },
     );
@@ -544,6 +553,7 @@ fn plain() -> Vec<Player> {
 }
 
 fn draw(ui: &mut Ui, scene: &mut Scene) {
+    let store = scene.store.view(NOW_MS as f64 / 1000.0);
     view::snapshot(
         ui,
         view::Shown {
@@ -554,6 +564,7 @@ fn draw(ui: &mut Ui, scene: &mut Scene) {
             notes: &mut scene.notes,
             career: &scene.career,
             recap: &scene.past.recap(true, NOW_MS),
+            store: &store,
         },
     );
 }
@@ -715,6 +726,37 @@ fn scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
             Scene::of(None).with(alone()).played(an_evening()),
         ),
     ]
+    .into_iter()
+    .chain(store_scenes())
+    .collect()
+}
+
+fn store_scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
+    vec![
+        (
+            "home-store",
+            vec2(1200.0, 1410.0),
+            home(an_evening()).stocked(live_store()),
+        ),
+        (
+            "home-store-compact",
+            vec2(520.0, 2060.0),
+            home(an_evening()).stocked(live_store()),
+        ),
+        (
+            "home-store-offline",
+            vec2(1200.0, 1020.0),
+            home(an_evening()).stocked(offline_store()),
+        ),
+        (
+            "home-lobby-store",
+            vec2(1440.0, 1320.0),
+            Scene::of(None)
+                .with(alone())
+                .played(an_evening())
+                .stocked(live_store()),
+        ),
+    ]
 }
 
 /// Waiting for the Riot Client with your row and your games kept.
@@ -748,6 +790,113 @@ fn alone() -> Board {
 pub(crate) fn an_evening() -> History {
     let hours = [(4, 12), (5, -14), (6, 17), (7, -19), (8, 14)];
     History::showing(with_more(past_games(), &hours))
+}
+
+fn asset_path(rel: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../overseer-ui/assets")
+        .join(rel)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn live_store() -> Store {
+    let now = NOW_MS as f64 / 1000.0;
+    let vandal = asset_path("guns/vandal.png");
+    let operator = asset_path("guns/operator.png");
+    let odin = asset_path("guns/odin.png");
+    let card = asset_path("default-card.png");
+    let emblem = asset_path("ranks/21.png");
+    Store::showing(serde_json::json!({
+        "puuid": "me",
+        "fetchedAt": now - 600.0,
+        "signedIn": true,
+        "wallet": { "vp": 1425, "kc": 6752 },
+        "daily": {
+            "expiresAt": now + 15_480.0,
+            "expiresShort": "Today 7 PM",
+            "expiresLong": "today at 7:00 PM",
+            "refreshedShort": "Yesterday 7 PM",
+            "refreshedLong": "yesterday at 7:00 PM",
+            "items": [
+                { "offerId": "d1", "itemId": "d1", "name": "Prime Vandal", "weapon": "Vandal", "tier": "Premium", "tierColor": "#D1548D", "price": 1775, "seen": true, "art": vandal },
+                { "offerId": "d2", "itemId": "d2", "name": "Araxys Operator", "weapon": "Operator", "tier": "Exclusive", "tierColor": "#F5955B", "price": 2175, "seen": true, "art": operator },
+                { "offerId": "d3", "itemId": "d3", "name": "BlastX Odin", "weapon": "Odin", "tier": "Exclusive", "tierColor": "#F5955B", "price": 2175, "seen": true, "art": odin },
+                { "offerId": "d4", "itemId": "d4", "name": "Kohaku & Matsuba Classic", "weapon": "Classic", "tier": "Deluxe", "tierColor": "#009587", "price": 1275, "seen": true }
+            ]
+        },
+        "accessory": {
+            "expiresAt": now + 597_600.0,
+            "expiresShort": "Tue 7 PM",
+            "expiresLong": "on Tuesday at 7:00 PM",
+            "refreshedShort": "Tue 7 PM",
+            "refreshedLong": "on Tuesday at 7:00 PM",
+            "items": [
+                { "offerId": "a1", "itemId": "a1", "kind": "Title", "name": "Bestie", "titleText": "Bestie", "price": 2500 },
+                { "offerId": "a2", "itemId": "a2", "kind": "Player Card", "name": "PortDiorama", "price": 5500, "art": card },
+                { "offerId": "a3", "itemId": "a3", "kind": "Gun Buddy", "name": "Backpack", "price": 5500, "art": emblem },
+                { "offerId": "a4", "itemId": "a4", "kind": "Spray", "name": "This is Really Not Fine", "price": 4000, "art": emblem }
+            ]
+        },
+        "nightMarket": {
+            "active": true,
+            "known": true,
+            "expiresAt": now + 964_800.0,
+            "expiresShort": "Tue 7 PM",
+            "expiresLong": "on Tuesday at 7:00 PM",
+            "items": [
+                { "offerId": "nm1", "itemId": "nm1", "name": "Reaver Vandal", "weapon": "Vandal", "tier": "Premium", "tierColor": "#D1548D", "price": 1172, "basePrice": 1775, "discountPct": 34, "seen": true, "art": vandal },
+                { "offerId": "nm2", "itemId": "nm2", "name": "Infantry Operator", "weapon": "Operator", "tier": "Select", "tierColor": "#5A9FE2", "price": 508, "basePrice": 875, "discountPct": 42, "seen": true, "art": operator },
+                { "offerId": "nm3", "itemId": "nm3", "name": "Prime Odin", "weapon": "Odin", "tier": "Premium", "tierColor": "#D1548D", "price": 1207, "basePrice": 1775, "discountPct": 32, "seen": false, "art": odin },
+                { "offerId": "nm4", "itemId": "nm4", "name": "Wasteland Sheriff", "weapon": "Sheriff", "tier": "Deluxe", "tierColor": "#009587", "price": 995, "basePrice": 1275, "discountPct": 22, "seen": false },
+                { "offerId": "nm5", "itemId": "nm5", "name": "Gaia's Vengeance Ghost", "weapon": "Ghost", "tier": "Premium", "tierColor": "#D1548D", "price": 1047, "basePrice": 1775, "discountPct": 41, "seen": false },
+                { "offerId": "nm6", "itemId": "nm6", "name": "Smite Knife", "weapon": "Melee", "tier": "Select", "tierColor": "#5A9FE2", "price": 1015, "basePrice": 1750, "discountPct": 42, "seen": false }
+            ]
+        }
+    }))
+}
+
+fn offline_store() -> Store {
+    let now = NOW_MS as f64 / 1000.0;
+    let card = asset_path("default-card.png");
+    let emblem = asset_path("ranks/21.png");
+    Store::showing(serde_json::json!({
+        "puuid": "me",
+        "fetchedAt": now - 90_000.0,
+        "signedIn": false,
+        "wallet": { "vp": 0, "kc": 6752 },
+        "daily": {
+            "expiresAt": now - 3600.0,
+            "expiresShort": "Today 7 PM",
+            "expiresLong": "today at 7:00 PM",
+            "refreshedShort": "Today 7 PM",
+            "refreshedLong": "today at 7:00 PM",
+            "items": [
+                { "offerId": "old", "itemId": "old", "name": "Old Skin", "price": 1775, "seen": true }
+            ]
+        },
+        "accessory": {
+            "expiresAt": now + 597_600.0,
+            "expiresShort": "Tue 7 PM",
+            "expiresLong": "on Tuesday at 7:00 PM",
+            "refreshedShort": "Tue 7 PM",
+            "refreshedLong": "on Tuesday at 7:00 PM",
+            "items": [
+                { "offerId": "a1", "itemId": "a1", "kind": "Title", "name": "Bestie", "titleText": "Bestie", "price": 2500 },
+                { "offerId": "a2", "itemId": "a2", "kind": "Player Card", "name": "PortDiorama", "price": 5500, "art": card },
+                { "offerId": "a3", "itemId": "a3", "kind": "Gun Buddy", "name": "Backpack", "price": 5500, "art": emblem },
+                { "offerId": "a4", "itemId": "a4", "kind": "Spray", "name": "This is Really Not Fine", "price": 4000, "art": emblem }
+            ]
+        },
+        "nightMarket": {
+            "active": false,
+            "known": true,
+            "expiresAt": now + 3600.0,
+            "expiresShort": "Tomorrow 7 PM",
+            "expiresLong": "tomorrow at 7:00 PM",
+            "items": []
+        }
+    }))
 }
 
 /// An unrated game by somebody with no rank and nothing usual to compare with.
@@ -1649,11 +1798,13 @@ fn overlay_board(ui: &mut Ui, board: &Board) {
             notes: &Notes::default(),
             hidden: &[],
             enemies_first: true,
+            team_kd: crate::settings::TeamKd::Weighted,
             place: crate::board::Place::Overlay,
             still: true,
             since: 10.0,
             lost: false,
             recap: None,
+            store: None,
         },
     );
 }

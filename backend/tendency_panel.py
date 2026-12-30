@@ -217,7 +217,11 @@ def _beyond(row: dict[str, Any]) -> float:
 
 
 def _curve_figures(row: dict[str, Any]) -> dict[str, str]:
-    if row["kind"] != "tendency" or row.get("sd") is None or row.get("peers") is None:
+    if (
+        row["kind"] not in ("tendency", "positional")
+        or row.get("sd") is None
+        or row.get("peers") is None
+    ):
         return {"low": "", "high": "", "own": ""}
     read, band_name = row["read"], row.get("band")
     shape = curve_shape(read, band_name)
@@ -253,7 +257,7 @@ def _habit_line(row: dict[str, Any], *, other: bool, is_self: bool) -> dict[str,
         if forms
         else f"{share} of peers {'below' if z > 0 else 'above'}"
     )
-    if row["kind"] == "tendency" and row.get("peers") is not None:
+    if row["kind"] in ("tendency", "positional") and row.get("peers") is not None:
         evidence += (
             f" · {figure_of(read, float(row['value']))} vs {figure_of(read, float(row['peers']))}"
         )

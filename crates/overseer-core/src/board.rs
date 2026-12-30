@@ -524,9 +524,12 @@ pub struct TeamStats {
     /// The average rank, in words.
     #[serde(rename = "avgRank")]
     pub rank: Option<String>,
-    /// The average K/D across the side.
+    /// The average K/D across the side, weighted by games played.
     #[serde(rename = "avgKd")]
     pub kd: Option<f64>,
+    /// The unweighted plain mean K/D across the side.
+    #[serde(rename = "rawAvgKd")]
+    pub raw_kd: Option<f64>,
     /// The average win rate across the side.
     #[serde(rename = "avgWinRate")]
     pub win_rate: Option<f64>,

@@ -6,12 +6,19 @@ use overseer_ui::{colour, space};
 
 use super::grid::Grid;
 use super::{Place, Side, paint};
+use crate::settings::TeamKd;
 use crate::sort::{Direction, Sort};
 
 pub(crate) const PLATE: f32 = 36.0;
 
 /// The plate over a team. True when its worth-a-look chip is clicked.
-pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str, place: Place) -> bool {
+pub(crate) fn team(
+    ui: &mut Ui,
+    board: &Board,
+    side: Side,
+    team: &str,
+    (place, team_kd): (Place, TeamKd),
+) -> bool {
     let (rect, _response) =
         ui.allocate_exact_size(vec2(ui.available_width(), PLATE), Sense::hover());
     ui.add_space(space::SM);
@@ -80,6 +87,7 @@ pub(crate) fn team(ui: &mut Ui, board: &Board, side: Side, team: &str, place: Pl
         team,
         (taken + space::LG, right),
         rect.center().y,
+        team_kd,
     );
     clicked
 }
@@ -214,6 +222,24 @@ fn economy(
     end
 }
 
+/// Plain unweighted mean of every player's K/D on `team`, used when the player
+/// picks the old raw team K/D calculation and a cached board lacks `rawAvgKd`.
+fn raw_team_kd(board: &Board, team: &str) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0u32;
+    for kd in board
+        .players
+        .iter()
+        .filter(|p| super::on(p, team))
+        .filter_map(|p| p.kd)
+        .filter(|v| v.is_finite())
+    {
+        sum += kd;
+        count = count.saturating_add(1);
+    }
+    (count > 0).then(|| (sum / f64::from(count) * 100.0).round() / 100.0)
+}
+
 /// The side's averages, right to left: the win rate, the K/D and the
 /// average rank, each measured first and dropped rather than drawn over
 /// whatever is to its left.
@@ -223,13 +249,21 @@ fn averages(
     team: &str,
     (limit, right): (f32, f32),
     y: f32,
+    team_kd: TeamKd,
 ) {
     let Some(stats) = board.stats(team) else {
         return;
     };
+    let kd = match team_kd {
+        TeamKd::Raw => stats
+            .raw_kd
+            .or_else(|| raw_team_kd(board, team))
+            .or(stats.kd),
+        TeamKd::Weighted => stats.kd,
+    };
     let values = [
         ("Win", stats.win_rate.map(|v| format!("{v:.0}%"))),
-        ("K/D", stats.kd.map(|v| format!("{v:.2}"))),
+        ("K/D", kd.map(|v| format!("{v:.2}"))),
         ("Avg", stats.rank.clone()),
     ];
     plate_figures(painter, values, (limit, right), y);
@@ -374,5 +408,32 @@ fn missing(ui: &Ui, painter: &egui::Painter, rect: Rect, dropped: &[&str]) {
     hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
     if hit.hovered() {
         super::tip::say_under(ui.ctx(), hit.id.with("card"), hit.rect, &said);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use overseer_core::{Board, Player};
+
+    #[test]
+    fn raw_team_kd_averages_every_finite_player_kd_equally() {
+        let player = |team: &str, kd: Option<f64>| Player {
+            team: Some(team.to_owned()),
+            kd,
+            ..Player::default()
+        };
+        let board = Board {
+            players: vec![
+                player("Blue", Some(1.0)),
+                player("Blue", Some(1.0)),
+                player("Blue", Some(1.0)),
+                player("Blue", Some(1.0)),
+                player("Blue", Some(2.5)),
+                player("Red", None),
+            ],
+            ..Board::default()
+        };
+        assert_eq!(super::raw_team_kd(&board, "Blue"), Some(1.3));
+        assert_eq!(super::raw_team_kd(&board, "Red"), None);
     }
 }

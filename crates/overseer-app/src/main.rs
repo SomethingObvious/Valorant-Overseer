@@ -30,6 +30,7 @@ mod recap;
 mod settings;
 mod shot;
 mod sort;
+mod store;
 mod tray;
 mod update;
 mod view;

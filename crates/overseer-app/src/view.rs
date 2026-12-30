@@ -12,7 +12,7 @@ use crate::offline::{Look, Offline};
 use crate::overlay::Corner;
 #[cfg(test)]
 use crate::panel;
-use crate::settings::{Discord, MapTurn, Quality, Settings, Showing};
+use crate::settings::{Discord, MapTurn, Quality, Settings, Showing, TeamKd};
 #[cfg(test)]
 use crate::sort::Sort;
 #[cfg(test)]
@@ -583,7 +583,7 @@ fn columns(ui: &mut Ui, settings: &mut Settings, window: f32, still: bool) -> bo
         "Games Counted",
         "How many games each row's numbers come from, and how long they're kept.",
     );
-    changed | games_read(ui, settings) | party_kept(ui, settings)
+    changed | games_read(ui, settings) | party_kept(ui, settings) | team_kd(ui, settings, still)
 }
 
 /// The columns the board drops in a window this wide.
@@ -1061,6 +1061,19 @@ fn games_read(ui: &mut Ui, settings: &mut Settings) -> bool {
         "Games each row's K/D and reads come from, and how old they can be. Every row gets 5 first, then works back to this. More is steadier but takes Riot longer.",
     );
     picked.is_some() || within.is_some()
+}
+
+fn team_kd(ui: &mut Ui, settings: &mut Settings, still: bool) -> bool {
+    let mut changed = false;
+    section(ui, "Team K/D", "How each side's average K/D is calculated.");
+    for mode in TeamKd::ALL {
+        let (name, about) = mode.label();
+        if switch(ui, name, about, settings.team_kd == mode, true, still) {
+            settings.team_kd = mode;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn party_kept(ui: &mut Ui, settings: &mut Settings) -> bool {
@@ -1810,6 +1823,7 @@ pub(crate) struct Shown<'a> {
     pub(crate) notes: &'a mut crate::notes::Notes,
     pub(crate) career: &'a crate::career::Career,
     pub(crate) recap: &'a crate::recap::Recap<'a>,
+    pub(crate) store: &'a crate::store::StoreView<'a>,
 }
 
 #[cfg(test)]
@@ -1864,6 +1878,7 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
         notes,
         career,
         recap,
+        store,
     } = shown;
     let width = ui.available_width();
     app::snapshot_chrome(ui, board, 12, settings);
@@ -1880,7 +1895,7 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
                 [colour::BG, colour::VOID],
             ));
             if board.players.is_empty() {
-                app::snapshot_empty(ui, board, recap);
+                app::snapshot_empty(ui, board, recap, store);
                 return;
             }
             if settings.welcome == crate::settings::Welcome::Due {
@@ -1903,12 +1918,14 @@ pub(crate) fn snapshot(ui: &mut Ui, shown: Shown<'_>) {
                     notes,
                     hidden: &settings.hidden_columns,
                     enemies_first: settings.enemies_first,
+                    team_kd: settings.team_kd,
                     place: board::Place::Window,
                     still: false,
                     since: 10.0,
                     lost: false,
                     recap: (app::snapshot_in_lobby(board) && !recap.games.is_empty())
                         .then_some(recap),
+                    store: app::snapshot_in_lobby(board).then_some(store),
                 },
             );
         });

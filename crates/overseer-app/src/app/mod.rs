@@ -80,6 +80,7 @@ pub(crate) struct Overseer {
     career: Career,
     history: History,
     lineups: Lineups,
+    store: crate::store::Store,
     offline: Offline,
     update: crate::update::Update,
     art_asks: Vec<(u64, overseer_ui::art::Asked)>,
@@ -224,6 +225,7 @@ impl Overseer {
             career: Career::default(),
             history: History::default(),
             lineups: Lineups::default(),
+            store: crate::store::Store::default(),
             offline: Offline::default(),
             update: crate::update::Update::default(),
             art_asks: Vec::new(),
@@ -250,6 +252,8 @@ impl Overseer {
         }
         if self.history.waiting_on(id) {
             self.history.answered(result);
+        } else if self.store.waiting_on(id) {
+            self.store.answered(id, result, feed::now_secs());
         } else if self.lineups.waiting_on(id) {
             self.lineups.answered(id, result);
         } else if self.offline.waiting_on(id) {
@@ -296,13 +300,15 @@ impl Overseer {
         }
     }
 
-    /// Lets go of every picture read from disk but the cards on the board.
+    /// Lets go of every picture read from disk but the cards on the board
+    /// and the cached store items.
     fn drop_pictures(&self, ctx: &egui::Context) {
         let cards: Vec<&str> = self
             .board
             .players
             .iter()
             .filter_map(|p| p.card_art.as_deref())
+            .chain(self.store.art_paths())
             .collect();
         overseer_ui::art::forget_files(ctx, &cards);
     }
@@ -503,6 +509,14 @@ impl Overseer {
             if self.screen == Screen::Board {
                 let _others = self.history.not_mine(me(&self.board));
             }
+            if !playing(self.board.state.as_deref()) {
+                self.store.tick(
+                    &self.bridge,
+                    true,
+                    (me(&self.board), self.board.waiting.as_deref()),
+                    feed::now_secs(),
+                );
+            }
             if let Some(left) = self.history_due() {
                 if left.is_zero() {
                     self.history.ask(&self.bridge, true, me(&self.board));
@@ -583,7 +597,12 @@ fn board_waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + 'static + use<>
 }
 
 #[cfg(test)]
-pub(crate) fn snapshot_empty(ui: &mut Ui, shown: &Board, recap: &crate::recap::Recap<'_>) {
+pub(crate) fn snapshot_empty(
+    ui: &mut Ui,
+    shown: &Board,
+    recap: &crate::recap::Recap<'_>,
+    store: &crate::store::StoreView<'_>,
+) {
     let board = Board {
         waiting: Some("game".to_owned()),
         you: shown.you.clone(),
@@ -593,7 +612,7 @@ pub(crate) fn snapshot_empty(ui: &mut Ui, shown: &Board, recap: &crate::recap::R
         ui,
         (&overseer_core::Status::Live, &board),
         None,
-        (motion::EFFICIENT, recap),
+        (motion::EFFICIENT, recap, store),
         Some(false),
     );
 }

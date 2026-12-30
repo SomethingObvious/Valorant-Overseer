@@ -1,5 +1,6 @@
 //! What is asked of the backend about lineups, and what its answers change.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::Ui;
@@ -8,7 +9,7 @@ use serde::Deserialize;
 
 use super::clip::uncut;
 use super::draft::{Draft, Measure, in_a_message};
-use super::{Lineups, Mode, View};
+use super::{FoundArchive, FoundImports, Lineups, Mode, View};
 
 /// How long a drawing that couldn't be saved, or a first list that didn't
 /// come, waits before it is asked for again.
@@ -35,6 +36,8 @@ pub(super) enum Job {
     Drawing,
     Share,
     Import,
+    FindImport,
+    ExportZip,
     Confirm,
 }
 
@@ -47,6 +50,9 @@ pub(super) enum Request {
     Share,
     ShareMap,
     Paste,
+    FindImport,
+    ImportZip,
+    ExportZip,
     Confirm,
 }
 
@@ -233,6 +239,14 @@ impl Lineups {
                     view.unsay(&why);
                 }
             }
+            Job::FindImport => finish_find_import(view, value),
+            Job::ExportZip => {
+                let said = value.get("said").and_then(serde_json::Value::as_str);
+                view.said = said.map(|s| (s.to_owned(), false));
+                if let Some(folder) = value.get("folder").and_then(serde_json::Value::as_str) {
+                    view.saved_to = Some(PathBuf::from(folder));
+                }
+            }
             Job::Confirm => {}
         }
         match &mut self.load {
@@ -320,36 +334,8 @@ impl Lineups {
             ));
             return;
         }
-        let map = view.map.clone().unwrap_or_default();
-        let picked = serde_json::json!({ "map": map, "id": view.selected });
-        let (name, params, job) = match (&view.mode, request) {
-            (Mode::Edit(draft), Request::Save) => (
-                "lineup_save",
-                serde_json::json!({
-                    "lineup": draft.sent(),
-                    "clip": draft.clip(),
-                    "small": view.slow,
-                }),
-                Job::Save,
-            ),
-            (_, Request::Delete) => ("lineup_delete", picked, Job::Delete),
-            (_, Request::Confirm) => ("lineup_confirm", picked, Job::Confirm),
-            (_, Request::Share) => (
-                "lineup_export",
-                serde_json::json!({ "ids": [view.selected] }),
-                Job::Share,
-            ),
-            (_, Request::ShareMap) => (
-                "lineup_export",
-                serde_json::json!({ "map": map }),
-                Job::Share,
-            ),
-            (_, Request::Paste) => (
-                "lineup_import",
-                serde_json::json!({ "code": view.pasted.take(), "small": view.slow }),
-                Job::Import,
-            ),
-            _ => return,
+        let Some((name, params, job)) = job_payload(view, request) else {
+            return;
         };
         if matches!(job, Job::Save | Job::Delete) {
             // Ends the player's ffmpeg, which has the clip open, before the
@@ -360,7 +346,12 @@ impl Lineups {
             view.deleting.clone_from(&view.selected);
         }
         view.pending = Some((bridge.ask(name, params), job));
-        view.said = (job == Job::Import).then(|| ("Bringing in the lineups.".to_owned(), false));
+        view.said = match job {
+            Job::Import => Some(("Importing lineups.".to_owned(), false)),
+            Job::FindImport => Some(("Looking for new lineup zips.".to_owned(), false)),
+            Job::ExportZip => Some(("Exporting all lineups.".to_owned(), false)),
+            _ => None,
+        };
         view.confirm = None;
         if job == Job::Save
             && let Mode::Edit(draft) = std::mem::take(&mut view.mode)
@@ -369,6 +360,73 @@ impl Lineups {
             view.saving = Some(draft);
         }
     }
+}
+
+fn finish_find_import(view: &mut View, value: &serde_json::Value) {
+    let found: Vec<FoundArchive> = value
+        .get("candidates")
+        .and_then(|list| serde_json::from_value(list.clone()).ok())
+        .unwrap_or_default();
+    view.said = None;
+    view.found_imports = if found.is_empty() {
+        FoundImports::Browse
+    } else {
+        FoundImports::List(found)
+    };
+}
+
+fn job_payload(
+    view: &mut View,
+    request: Request,
+) -> Option<(&'static str, serde_json::Value, Job)> {
+    let map = view.map.clone().unwrap_or_default();
+    let picked = serde_json::json!({ "map": map, "id": view.selected });
+    let out = match (&view.mode, request) {
+        (Mode::Edit(draft), Request::Save) => (
+            "lineup_save",
+            serde_json::json!({
+                "lineup": draft.sent(),
+                "clip": draft.clip(),
+                "small": view.slow,
+            }),
+            Job::Save,
+        ),
+        (_, Request::Delete) => ("lineup_delete", picked, Job::Delete),
+        (_, Request::Confirm) => ("lineup_confirm", picked, Job::Confirm),
+        (_, Request::Share) => (
+            "lineup_export",
+            serde_json::json!({ "ids": [view.selected] }),
+            Job::Share,
+        ),
+        (_, Request::ShareMap) => (
+            "lineup_export",
+            serde_json::json!({ "map": map }),
+            Job::Share,
+        ),
+        (_, Request::Paste) => (
+            "lineup_import",
+            serde_json::json!({ "code": view.pasted.take(), "small": view.slow }),
+            Job::Import,
+        ),
+        (_, Request::FindImport) => ("lineup_find_import", serde_json::json!({}), Job::FindImport),
+        (_, Request::ImportZip) => (
+            "lineup_import_zip",
+            serde_json::json!({
+                "path": view.import_zip.take().map(|p| p.to_string_lossy().into_owned()),
+                "small": view.slow,
+            }),
+            Job::Import,
+        ),
+        (_, Request::ExportZip) => (
+            "lineup_export_zip",
+            serde_json::json!({
+                "path": view.export_zip.take().map(|p| p.to_string_lossy().into_owned()),
+            }),
+            Job::ExportZip,
+        ),
+        _ => return None,
+    };
+    Some(out)
 }
 
 const POLL: f64 = 2.0;
@@ -504,8 +562,16 @@ fn land(atlas: &mut Atlas, job: Job, value: &serde_json::Value) {
             for lineup in added(value) {
                 replace(&mut atlas.lineups, lineup);
             }
+            if let Some(drawn) = value.get("drawings").and_then(serde_json::Value::as_object) {
+                for (map, raw_shapes) in drawn {
+                    if let Ok(shapes) = serde_json::from_value::<Vec<Drawing>>(raw_shapes.clone()) {
+                        atlas.unread.remove(map);
+                        atlas.drawings.insert(map.clone(), shapes);
+                    }
+                }
+            }
         }
-        Job::Share => {}
+        Job::Share | Job::FindImport | Job::ExportZip => {}
     }
 }
 
@@ -869,5 +935,57 @@ mod tests {
         screen.answered(1, Err("The disk is full.".to_owned()));
         assert!(screen.view.drawings.again.is_some());
         assert!(screen.unfinished().any(), "the drawing was let go of");
+    }
+
+    #[test]
+    fn archive_find_and_import_update_the_screen() {
+        let mut screen = Lineups {
+            load: Load::Have(Box::default()),
+            ..Lineups::default()
+        };
+        screen.view.pending = Some((1, super::Job::FindImport));
+        screen.answered(1, Ok(serde_json::json!({ "candidates": [] })));
+        assert!(matches!(
+            screen.view.found_imports,
+            super::FoundImports::Browse
+        ));
+
+        screen.view.found_imports = super::FoundImports::None;
+        screen.view.pending = Some((2, super::Job::FindImport));
+        screen.answered(
+            2,
+            Ok(serde_json::json!({
+                "candidates": [{
+                    "path": "C:/Downloads/friend.zip",
+                    "name": "friend.zip",
+                    "where": "Downloads",
+                    "newLineups": 2,
+                    "newMedia": 0,
+                    "newDrawings": 1,
+                    "maps": ["Ascent"]
+                }]
+            })),
+        );
+        assert!(matches!(
+            &screen.view.found_imports,
+            super::FoundImports::List(list) if list.len() == 1
+        ));
+
+        screen.view.pending = Some((3, super::Job::Import));
+        screen.answered(
+            3,
+            Ok(serde_json::json!({
+                "added": [{ "id": "b-1", "map": "Ascent", "agent": "Brimstone", "title": "A Default" }],
+                "drawings": {
+                    "Ascent": [{ "kind": "circle", "colour": "#FF4655", "a": [0.4, 0.4], "b": [0.5, 0.5] }]
+                },
+                "said": "Imported 1 lineup from friend.zip."
+            })),
+        );
+        let Load::Have(atlas) = &screen.load else {
+            panic!("atlas should stay loaded");
+        };
+        assert_eq!(atlas.lineups.len(), 1);
+        assert_eq!(atlas.drawings.get("Ascent").map(Vec::len), Some(1));
     }
 }

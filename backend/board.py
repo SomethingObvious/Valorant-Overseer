@@ -32,6 +32,14 @@ HALF_LENGTH = {"competitive": 12, "unrated": 12, "premier": 12, "custom": 12}
 _KD_FULL_DEATHS = 150.0
 _KD_FLOOR_PER_SEAT = 60.0
 _KD_FIGHTS_PER_GAME = 30.0
+_RAW_KD = {"on": False}
+
+
+def set_raw_kd(*, raw: bool) -> bool:
+    """Switch whether team win probability uses the raw or death-weighted team K/D."""
+    changed = _RAW_KD["on"] != raw
+    _RAW_KD["on"] = raw
+    return changed
 
 
 def rank_figures(rank: dict[str, Any]) -> dict[str, Any]:
@@ -233,6 +241,17 @@ def _team_kd(team: list[Any]) -> float | None:
     return round((kills + pad) / (deaths + pad), 2)
 
 
+def _raw_team_kd(team: list[Any]) -> float | None:
+    kds = [
+        float(p["kd"])
+        for p in team
+        if isinstance(p.get("kd"), (int, float))
+        and not isinstance(p.get("kd"), bool)
+        and math.isfinite(p["kd"])
+    ]
+    return round(statistics.fmean(kds), 2) if kds else None
+
+
 def _team_stats(team: list[Any]) -> dict[str, Any]:
     known = [p["rankTier"] for p in team if p.get("rankTier") is not None]
     tiers = [tier for tier in known if tier > 0]
@@ -242,6 +261,7 @@ def _team_stats(team: list[Any]) -> dict[str, Any]:
         "avgRankTier": round(tier, 2),
         "avgRank": rank_from_tier(int(tier + 0.5))["name"] if known else None,
         "avgKd": _team_kd(team),
+        "rawAvgKd": _raw_team_kd(team),
         "avgWinRate": round(statistics.fmean(rates)) if rates else None,
         "size": len(team),
     }
@@ -252,13 +272,16 @@ def _win_prob(ours: dict[str, Any], theirs: dict[str, Any]) -> int | None:
     # A side with no rank read yet averages 0, which isn't Iron, so ranks only
     # count once both sides have some.
     ranks = ours["avgRankTier"] and theirs["avgRankTier"]
-    kds = ours["avgKd"] is not None and theirs["avgKd"] is not None
+    kd_key = (
+        "rawAvgKd" if _RAW_KD["on"] and "rawAvgKd" in ours and "rawAvgKd" in theirs else "avgKd"
+    )
+    kds = ours[kd_key] is not None and theirs[kd_key] is not None
     if not ranks and not kds:
         return None
     if ranks:
         odds += 5 * (ours["avgRankTier"] - theirs["avgRankTier"])
     if kds:
-        odds += 20 * (ours["avgKd"] - theirs["avgKd"])
+        odds += 20 * (ours[kd_key] - theirs[kd_key])
     return min(95, max(5, round(odds)))
 
 
@@ -432,7 +455,9 @@ def _check_teams() -> None:
     check(average == "Gold 2", "a half went down to the even rank")
 
     steady = [{"kd": 1.0, "kdTotals": [300, 300]}] * 4
-    check(_team_stats([*steady, {"kd": 2.5, "kdTotals": [25, 10]}])["avgKd"] == 1.02)
+    skewed = [*steady, {"kd": 2.5, "kdTotals": [25, 10]}]
+    check(_team_stats(skewed)["avgKd"] == 1.02)
+    check(_team_stats(skewed)["rawAvgKd"] == 1.3)
     check(_team_stats([*steady, {"kd": 2.5, "kdTotals": [100, 40]}])["avgKd"] == 1.09)
     check(_team_stats([*steady, {"kd": 10.0, "kdTotals": [10, 0]}])["avgKd"] == 1.02)
     check(_team_stats([*steady, {"kd": 2.0, "kdTotals": [400, 200]}])["avgKd"] == 1.2)

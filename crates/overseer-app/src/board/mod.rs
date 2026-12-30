@@ -59,12 +59,15 @@ pub(crate) struct Scene<'a> {
     pub(crate) notes: &'a Notes,
     pub(crate) hidden: &'a [String],
     pub(crate) enemies_first: bool,
+    pub(crate) team_kd: crate::settings::TeamKd,
     pub(crate) place: Place,
     pub(crate) still: bool,
     pub(crate) since: f32,
     pub(crate) lost: bool,
     /// Your last match, for the room under a lobby with nobody to size up.
     pub(crate) recap: Option<&'a Recap<'a>>,
+    /// Your cached store sections, under Last Match while not in a match.
+    pub(crate) store: Option<&'a crate::store::StoreView<'a>>,
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +80,8 @@ pub(crate) struct Touched {
     pub(crate) waiting: Option<Asked>,
     /// The past game that was clicked.
     pub(crate) game: Option<String>,
+    /// An unopened Night Market offer clicked to reveal locally.
+    pub(crate) flipped: Option<String>,
     /// The order the rows are in, from [`grid::Grid::sorted`].
     pub(crate) sorted: Sort,
 }
@@ -273,7 +278,7 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
         ui.push_id(team, |ui| {
             let plate_id = ui.id().with(("board-plate", phase, team));
             if motion::glide(ui, plate_id, delay, motion::RISE * 0.6, |ui| {
-                heads::team(ui, scene.board, *side, team, scene.place)
+                heads::team(ui, scene.board, *side, team, (scene.place, scene.team_kd))
             }) {
                 touched.worth = Some((*team).to_owned());
             }
@@ -313,6 +318,11 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
     touched.game = drew.game;
     if !drew.session {
         foot::session(ui, scene.board);
+    }
+    if let Some(store) = scene.store.filter(|s| s.visible()) {
+        ui.add_space(space::XXL);
+        touched.flipped = crate::store::draw(ui, store);
+        ui.add_space(space::XL);
     }
 }
 
@@ -501,11 +511,13 @@ mod tests {
                 notes: &notes,
                 hidden: &[],
                 enemies_first: false,
+                team_kd: crate::settings::TeamKd::Weighted,
                 place: super::Place::Window,
                 still: true,
                 since: 0.0,
                 lost: false,
                 recap: None,
+                store: None,
             };
             super::selection_moved(&ctx, &scene)
         };

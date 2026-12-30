@@ -67,8 +67,9 @@ and the other team above. Your session's RR keeps count of the night beneath
 it.
 
 While you wait for a match, the window shows how your last one compares with
-your average, the RR from each game in your session, and about how many wins the
-next rank is away.
+your average, the RR from each game in your session, about how many wins the
+next rank is away, and your cached Accessory Shop, Daily Shop, and Night Market
+(refreshed once per rotation when the Riot Client is signed in).
 
 Your match history shows each game's score, your K/D/A, your ACS, and the RR
 you won or lost, with your last 20 results along the top. Open a game to see
@@ -79,8 +80,9 @@ first bloods for all ten players.
 The lineup planner covers every map. Drag from where you stand to where the
 ability ends up, pick the agent and the ability, and add a clip from a YouTube
 link or a video of your own, trimmed in the app. You can draw on the map,
-measure distances in metres, check a turret's line of sight, and share a map's
-lineups as a code to paste in chat.
+measure distances in metres, check a turret's line of sight, share a map's
+lineups as a code to paste in chat, or export and import your full lineup
+library as a zip archive.
 
 Appear Offline hides you from your friends in Riot chat without changing
 anything in the game. It restarts the Riot Client and VALORANT to do it, so

@@ -269,6 +269,7 @@ impl Overseer {
                 "count": self.settings.games_read,
                 "days": self.settings.games_within,
                 "keep": self.settings.party_kept,
+                "rawKd": self.settings.team_kd == settings::TeamKd::Raw,
             }),
         );
         let _told = self.bridge.ask(
@@ -311,6 +312,9 @@ impl Overseer {
             self.history.open_only(game);
             self.perform(ui.ctx(), super::keys::Hint::History);
         }
+        if let Some(offer_id) = touched.flipped {
+            self.store.flip(&self.bridge, self.link.live(), &offer_id);
+        }
         match touched.waiting {
             Some(Asked::LastStats) => self.empty = Empty::LastStats,
             Some(Asked::Reconnect) => self.reconnect(ui.ctx()),
@@ -335,20 +339,22 @@ impl Overseer {
         let kept;
         let mut said = None;
         let recap = self.history.recap(self.link.live(), now_ms());
+        let store = self.store.view(super::feed::now_secs());
         let shown = if self.board.players.is_empty() {
             let asked = self.showing_kept() && place == Place::Window;
             let Some(you) = self.board.you.as_ref().filter(|_| asked) else {
-                let (waiting, game) = empty(
+                let pressed = empty(
                     ui,
                     (&self.link.status, &self.board),
                     self.reason(),
-                    (self.pace(RESTATE), &recap),
+                    (self.pace(RESTATE), &recap, &store),
                     (place == Place::Window)
                         .then_some(self.link.stopped.is_some() || self.link.broken.is_some()),
                 );
                 return board::Touched {
-                    waiting,
-                    game,
+                    waiting: pressed.asked,
+                    game: pressed.game,
+                    flipped: pressed.flipped,
                     ..board::Touched::default()
                 };
             };
@@ -372,6 +378,7 @@ impl Overseer {
             notes: &self.notes,
             hidden: &self.settings.hidden_columns,
             enemies_first: self.settings.enemies_first,
+            team_kd: self.settings.team_kd,
             place,
             still: self.quality() == Quality::Efficient,
             since: (now - self.picks.roster_at) as f32,
@@ -380,6 +387,7 @@ impl Overseer {
                 && super::feed::in_lobby(shown)
                 && !recap.games.is_empty())
             .then_some(&recap),
+            store: (place == Place::Window && super::feed::in_lobby(shown)).then_some(&store),
         };
         let Some(said) = said else {
             return board::draw(ui, &scene);

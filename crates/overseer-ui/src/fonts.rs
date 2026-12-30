@@ -1,8 +1,8 @@
-//! The five faces, and the Windows ones behind them for scripts they lack.
+//! The six faces, and the Windows ones behind them for scripts they lack.
 
 use egui::{FontFamily, FontId};
 
-/// The five faces, by the job each one does.
+/// The six faces, by the job each one does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Face {
     /// Barlow Condensed Bold, for names, labels and headings set in caps.
@@ -15,6 +15,9 @@ pub enum Face {
     /// Bahnschrift, or Inter on a PC without it, for sentences, the only text
     /// here read word by word.
     Body,
+    /// Bahnschrift Bold, or Inter Bold on a PC without it, for sentences that
+    /// carry emphasis, such as save status notices.
+    Bold,
     /// Anybody at black italic, a little narrow, the website's display face,
     /// for the enemy's plate.
     Cut,
@@ -27,6 +30,7 @@ impl Face {
             Self::Heavy => "overseer-heavy",
             Self::Number => "overseer-number",
             Self::Body => "overseer-body",
+            Self::Bold => "overseer-bold",
             Self::Cut => "overseer-cut",
         }
     }
@@ -43,9 +47,9 @@ impl Face {
                 y_offset_factor: 0.02,
                 ..egui::FontTweak::default()
             },
-            Self::Body => {
+            Self::Body | Self::Bold => {
                 let mut coords = egui::epaint::text::VariationCoords::default();
-                coords.push(*b"wght", 440.0);
+                coords.push(*b"wght", if self == Self::Bold { 700.0 } else { 440.0 });
                 coords.push(*b"opsz", 16.0);
                 egui::FontTweak {
                     coords,
@@ -57,23 +61,22 @@ impl Face {
 }
 
 const SENTENCES: &str = "overseer-sentences";
+const SENTENCES_BOLD: &str = "overseer-sentences-bold";
 
 /// Bahnschrift, the DIN that comes with Windows, whose licence keeps it out of
 /// the binary.
-fn sentences() -> Option<egui::FontData> {
+fn sentences(bytes: Vec<u8>, weight: f32) -> egui::FontData {
     let mut coords = egui::epaint::text::VariationCoords::default();
-    coords.push(*b"wght", 420.0);
-    Some(
-        egui::FontData::from_owned(system_font("bahnschrift.ttf")?).tweak(egui::FontTweak {
-            coords,
-            // As tall as Inter and on the same line, so either fits a layout.
-            scale: 1.077,
-            // egui rounds each letter to a pixel by itself, so a shift that
-            // comes to half of one at some size leaves the letters uneven.
-            y_offset_factor: 0.15,
-            ..egui::FontTweak::default()
-        }),
-    )
+    coords.push(*b"wght", weight);
+    egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+        coords,
+        // As tall as Inter and on the same line, so either fits a layout.
+        scale: 1.077,
+        // egui rounds each letter to a pixel by itself, so a shift that
+        // comes to half of one at some size leaves the letters uneven.
+        y_offset_factor: 0.15,
+        ..egui::FontTweak::default()
+    })
 }
 
 fn system_font(file: &str) -> Option<Vec<u8>> {
@@ -81,7 +84,9 @@ fn system_font(file: &str) -> Option<Vec<u8>> {
     std::fs::read(std::path::Path::new(&root).join("Fonts").join(file)).ok()
 }
 
-const FACES: [(Face, &[u8]); 5] = [
+const INTER: &[u8] = include_bytes!("../assets/Inter[opsz,wght].ttf");
+
+const FACES: [(Face, &[u8]); 6] = [
     (
         Face::Display,
         include_bytes!("../assets/BarlowCondensed-Bold.ttf"),
@@ -94,7 +99,8 @@ const FACES: [(Face, &[u8]); 5] = [
         Face::Number,
         include_bytes!("../assets/BarlowCondensed-SemiBold.ttf"),
     ),
-    (Face::Body, include_bytes!("../assets/Inter[opsz,wght].ttf")),
+    (Face::Body, INTER),
+    (Face::Bold, INTER),
     // Cut from the site's variable Anybody at weight 900 and width 90 with
     // fontTools' instancer, since egui reads one static TrueType file.
     (
@@ -103,7 +109,7 @@ const FACES: [(Face, &[u8]); 5] = [
     ),
 ];
 
-/// Registers the five faces and their fallbacks.
+/// Registers the six faces and their fallbacks.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     // Barlow has no Cyrillic, and egui's own face looks like a caption beside
@@ -113,15 +119,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     bold.push(*b"opsz", 16.0);
     fonts.font_data.insert(
         BOLD_FALLBACK.to_owned(),
-        std::sync::Arc::new(
-            egui::FontData::from_static(include_bytes!("../assets/Inter[opsz,wght].ttf")).tweak(
-                egui::FontTweak {
-                    coords: bold,
-                    ..egui::FontTweak::default()
-                },
-            ),
-        ),
+        std::sync::Arc::new(egui::FontData::from_static(INTER).tweak(egui::FontTweak {
+            coords: bold,
+            ..egui::FontTweak::default()
+        })),
     );
+    let bahnschrift = system_font("bahnschrift.ttf");
     for (face, bytes) in FACES {
         let key = face.key().to_owned();
         fonts.font_data.insert(
@@ -131,13 +134,24 @@ pub fn install_fonts(ctx: &egui::Context) {
         // Inter behind the caps faces, then egui's bundled font, so a glyph
         // the face lacks still draws instead of becoming a box.
         let mut chain = vec![key.clone()];
-        if face != Face::Body {
-            chain.push(BOLD_FALLBACK.to_owned());
-        } else if let Some(data) = sentences() {
-            fonts
-                .font_data
-                .insert(SENTENCES.to_owned(), std::sync::Arc::new(data));
-            chain.insert(0, SENTENCES.to_owned());
+        match face {
+            Face::Body | Face::Bold => {
+                if let Some(raw) = bahnschrift.as_ref() {
+                    let (name, weight) = if face == Face::Bold {
+                        (SENTENCES_BOLD, 700.0)
+                    } else {
+                        (SENTENCES, 420.0)
+                    };
+                    fonts.font_data.insert(
+                        name.to_owned(),
+                        std::sync::Arc::new(sentences(raw.clone(), weight)),
+                    );
+                    chain.insert(0, name.to_owned());
+                }
+            }
+            Face::Display | Face::Heavy | Face::Number | Face::Cut => {
+                chain.push(BOLD_FALLBACK.to_owned());
+            }
         }
         chain.extend(
             fonts
@@ -332,15 +346,21 @@ fn add_system_font(ctx: &egui::Context, file: &str, index: u32) -> bool {
     };
     let mut data = egui::FontData::from_owned(bytes);
     data.index = index;
-    let families = [Face::Display, Face::Heavy, Face::Number, Face::Body]
-        .iter()
-        .map(|face| FontFamily::Name(face.key().into()))
-        .chain([FontFamily::Proportional, FontFamily::Monospace])
-        .map(|family| egui::epaint::text::InsertFontFamily {
-            family,
-            priority: egui::epaint::text::FontPriority::Lowest,
-        })
-        .collect();
+    let families = [
+        Face::Display,
+        Face::Heavy,
+        Face::Number,
+        Face::Body,
+        Face::Bold,
+    ]
+    .iter()
+    .map(|face| FontFamily::Name(face.key().into()))
+    .chain([FontFamily::Proportional, FontFamily::Monospace])
+    .map(|family| egui::epaint::text::InsertFontFamily {
+        family,
+        priority: egui::epaint::text::FontPriority::Lowest,
+    })
+    .collect();
     ctx.add_font(egui::epaint::text::FontInsert::new(file, data, families));
     true
 }
@@ -361,6 +381,7 @@ mod tests {
                 Face::Heavy,
                 Face::Number,
                 Face::Body,
+                Face::Bold,
                 Face::Cut,
             ] {
                 let galley = ctx.fonts_mut(|fonts| {
@@ -395,7 +416,7 @@ mod tests {
                 size::BODY,
                 size::TITLE,
             ] {
-                for face in [Face::Display, Face::Number, Face::Body] {
+                for face in [Face::Display, Face::Number, Face::Body, Face::Bold] {
                     let galley = ctx.fonts_mut(|fonts| {
                         fonts.layout_no_wrap("AHnifrhkmx".to_owned(), face.at(points), colour::TEXT)
                     });
@@ -479,7 +500,7 @@ mod tests {
                 if frame < 3 {
                     return;
                 }
-                for face in [Face::Display, Face::Body] {
+                for face in [Face::Display, Face::Body, Face::Bold] {
                     for c in names.concat().chars() {
                         if !ui.ctx().fonts_mut(|f| f.has_glyph(&face.at(size::BODY), c)) {
                             missing.push(format!("{face:?} U+{:04X}", u32::from(c)));

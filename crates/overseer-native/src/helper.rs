@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows_core::w;
 
-use crate::Area;
+use crate::Placement;
 use crate::video::Clip;
 
 const REPORT: Duration = Duration::from_millis(100);
@@ -35,7 +35,7 @@ const BUSY: u32 = 50;
 
 struct Shown {
     clip: Clip,
-    wanted: Option<(Area, Area)>,
+    wanted: Option<Placement>,
     told: Told,
     reported: Option<Instant>,
     settling: bool,
@@ -165,7 +165,30 @@ fn obey(
     let Some(shown) = clips.get_mut(&id) else {
         return;
     };
-    let numbers: Vec<f64> = parts.filter_map(|p| p.parse().ok()).collect();
+    if kind == "place" {
+        let Some(values) = parts
+            .map(|p| p.parse::<i32>().ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let (boxes, rest) = values.as_chunks::<4>();
+        let [frame, seen, cut @ ..] = boxes else {
+            return;
+        };
+        if !rest.is_empty() || cut.len() > 32 {
+            return;
+        }
+        shown.wanted = Some(Placement {
+            frame: *frame,
+            seen: *seen,
+            cutouts: cut.to_vec(),
+        });
+        return;
+    }
+    let numbers: Vec<f64> = parts
+        .filter_map(|p| p.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect();
     let clip = &shown.clip;
     match (kind, numbers.as_slice()) {
         ("play", []) => clip.play(),
@@ -174,11 +197,6 @@ fn obey(
         ("scrub", [at]) => clip.scrub(*at),
         ("rate", [rate]) => clip.set_rate(*rate),
         ("volume", [share]) => clip.set_volume(*share),
-        ("place", [l, t, r, b, sl, st, sr, sb]) => {
-            let area = |v: [f64; 4]| v.map(|n| n as i32);
-            shown.wanted = Some((area([*l, *t, *r, *b]), area([*sl, *st, *sr, *sb])));
-            return;
-        }
         ("hide", []) => {
             shown.wanted = None;
             return;
@@ -208,7 +226,7 @@ fn report(id: u32, shown: &mut Shown, out: &mut impl Write) {
         say_state(id, &shown.clip, out);
         shown.reported = Some(Instant::now());
     }
-    shown.settling = shown.clip.place(shown.wanted);
+    shown.settling = shown.clip.place(shown.wanted.as_ref());
     let on_screen = shown.clip.on_screen();
     if on_screen != shown.told.on_screen {
         shown.told.on_screen = on_screen;

@@ -36,6 +36,7 @@ fetched_at: dict[str, float] = {}
 _LOCK = threading.Lock()
 _ASKING: dict[str, threading.Thread] = {}
 _ON_DISK: dict[str, Any] = {}
+_SKIN_LEVELS: dict[str, dict[str, Any]] = {}
 
 
 def _stored(path: str) -> str:
@@ -123,22 +124,127 @@ def get(path: str, shape: Callable[[Any], Any] | None = None, *, stale_ok: bool 
 
 
 def _by_id(listed: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    weapons, skins = {}, {}
+    weapons, skins, levels = {}, {}, {}
     for w in listed:
-        if w.get("uuid") and w.get("displayName"):
-            weapons[w["uuid"].lower()] = {"name": w["displayName"], "icon": w.get("displayIcon")}
+        gun = str(w.get("displayName") or "").strip()
+        if w.get("uuid") and gun:
+            weapons[w["uuid"].lower()] = {"name": gun, "icon": w.get("displayIcon")}
         for skin in w.get("skins") or []:
+            skin_name = (skin.get("displayName") or "").strip()
+            skin_icon = skin.get("displayIcon")
+            tier_id = str(skin.get("contentTierUuid") or "").lower() or None
             if skin.get("uuid"):
                 skins[skin["uuid"].lower()] = {
-                    "name": (skin.get("displayName") or "").strip(),
-                    "icon": skin.get("displayIcon"),
+                    "name": skin_name,
+                    "icon": skin_icon,
                 }
+            for level in skin.get("levels") or []:
+                if not isinstance(level, dict) or not level.get("uuid"):
+                    continue
+                levels[str(level["uuid"]).lower()] = {
+                    "name": (level.get("displayName") or skin_name).strip() or skin_name,
+                    "weapon": gun or None,
+                    "icon": level.get("displayIcon") or skin_icon,
+                    "tierId": tier_id,
+                }
+    _SKIN_LEVELS.clear()
+    _SKIN_LEVELS.update(levels)
     return weapons, skins
 
 
 def _guns() -> tuple[dict[str, Any], dict[str, Any]]:
     # The whole answer is a few MB, so only the tables made from it are kept.
     return get("weapons", _by_id) or ({}, {})
+
+
+def skin_level(level_id: str | None) -> dict[str, Any] | None:
+    """Return a weapon skin level's name, weapon, icon and content tier id."""
+    if not level_id:
+        return None
+    _guns()
+    entry = _SKIN_LEVELS.get(level_id.lower())
+    return dict(entry) if entry else None
+
+
+def _tiers(listed: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for tier in listed:
+        uid = str(tier.get("uuid") or "").lower()
+        if not uid:
+            continue
+        raw_name = str(tier.get("displayName") or tier.get("devName") or "").strip()
+        short = raw_name.removesuffix(" Edition").strip() or raw_name
+        raw_hex = str(tier.get("highlightColor") or "").strip().lstrip("#")
+        hex6 = raw_hex[:6]
+        color = (
+            f"#{hex6.upper()}"
+            if len(hex6) == 6 and all(c in "0123456789abcdefABCDEF" for c in hex6)
+            else ""
+        )
+        out[uid] = {"name": short, "color": color}
+    return out
+
+
+def content_tiers() -> dict[str, dict[str, str]]:
+    """Return weapon skin edition tiers keyed by lowercase uuid."""
+    return get("contenttiers", _tiers) or {}
+
+
+def _buddies(listed: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        str(b["uuid"]).lower(): {
+            "name": str(b.get("displayName") or "").strip(),
+            "icon": b.get("displayIcon"),
+        }
+        for b in listed
+        if isinstance(b, dict) and b.get("uuid")
+    }
+
+
+def buddy_level(level_id: str | None) -> dict[str, Any] | None:
+    """Return a gun buddy level's name and icon, by its uuid."""
+    if not level_id:
+        return None
+    entry = (get("buddies/levels", _buddies) or {}).get(level_id.lower())
+    return dict(entry) if entry else None
+
+
+def _sprays(listed: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        str(s["uuid"]).lower(): {
+            "name": str(s.get("displayName") or "").strip(),
+            "icon": s.get("fullTransparentIcon") or s.get("fullIcon") or s.get("displayIcon"),
+        }
+        for s in listed
+        if isinstance(s, dict) and s.get("uuid")
+    }
+
+
+def spray_info(spray_id: str | None) -> dict[str, Any] | None:
+    """Return a spray's name and best icon, by its uuid."""
+    if not spray_id:
+        return None
+    entry = (get("sprays", _sprays) or {}).get(spray_id.lower())
+    return dict(entry) if entry else None
+
+
+def _cards(listed: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        str(c["uuid"]).lower(): {
+            "name": str(c.get("displayName") or "").strip(),
+            "icon": c.get("wideArt") or c.get("displayIcon"),
+        }
+        for c in listed
+        if isinstance(c, dict) and c.get("uuid")
+    }
+
+
+def card_info(card_id: str | None) -> dict[str, Any] | None:
+    """Return a player card's name and wide banner art, by its uuid."""
+    if not card_id:
+        return None
+    entry = (get("playercards", _cards) or {}).get(card_id.lower())
+    return dict(entry) if entry else None
 
 
 def weapons() -> list[dict[str, Any]]:
@@ -362,12 +468,51 @@ def _self_check() -> None:
             "uuid": "G1",
             "displayName": "Vandal",
             "displayIcon": "v.png",
-            "skins": [{"uuid": "S1", "displayName": " Prime Vandal ", "displayIcon": "p.png"}],
+            "skins": [
+                {
+                    "uuid": "S1",
+                    "displayName": " Prime Vandal ",
+                    "displayIcon": "p.png",
+                    "contentTierUuid": "T1",
+                    "levels": [
+                        {"uuid": "L1", "displayName": "Prime Vandal", "displayIcon": "l.png"}
+                    ],
+                }
+            ],
         }
     ]
 
     odd = [{}, {"uuid": "S9", "displayName": None}, *listed[0]["skins"]]
     check(set(_by_id([{**listed[0], "skins": odd}])[1]) == {"s9", "s1"}, "one odd skin cost all")
+    check(
+        _SKIN_LEVELS.get("l1")
+        == {"name": "Prime Vandal", "weapon": "Vandal", "icon": "l.png", "tierId": "t1"}
+    )
+    check(
+        _tiers([{"uuid": "T1", "displayName": "Premium Edition", "highlightColor": "d1548d33"}])
+        == {"t1": {"name": "Premium", "color": "#D1548D"}}
+    )
+    check(
+        _buddies([{"uuid": "B1", "displayName": "Backpack Buddy", "displayIcon": "b.png"}])
+        == {"b1": {"name": "Backpack Buddy", "icon": "b.png"}}
+    )
+    check(
+        _sprays(
+            [
+                {
+                    "uuid": "SP1",
+                    "displayName": "Nice Spray",
+                    "fullTransparentIcon": "st.png",
+                    "displayIcon": "s.png",
+                }
+            ]
+        )
+        == {"sp1": {"name": "Nice Spray", "icon": "st.png"}}
+    )
+    check(
+        _cards([{"uuid": "C1", "displayName": "Port Card", "wideArt": "cw.png"}])
+        == {"c1": {"name": "Port Card", "icon": "cw.png"}}
+    )
     check(_titles([{}, {"uuid": "T", "titleText": "Ace"}]) == {"t": "Ace"})
     acts = [{"displayName": "ACT 1", "type": "EAresSeasonType::Act"}]
     check(_season_labels([*acts, {**acts[0], "uuid": "A"}]) == {"a": "Act 1"})
@@ -402,6 +547,12 @@ def _self_check() -> None:
             names = list(pool.map(weapon_name, ["g1"] * 8))
         check(names == ["Vandal"] * 8 and fetched.call_count == 1, fetched.call_count)
         check(skin_from_id("s1", "Vandal") == {"name": "Prime", "icon": "p.png"})
+        check(
+            skin_level("l1")
+            == {"name": "Prime Vandal", "weapon": "Vandal", "icon": "l.png", "tierId": "t1"}
+        )
+        check(skin_level(None) is None and buddy_level(None) is None)
+        check(spray_info(None) is None and card_info(None) is None)
         check(weapons() == [{"name": "Vandal", "icon": "v.png"}])
         check(fetched.call_count == 1 and cache["weapons"] != listed, "the whole answer was kept")
         check(skins_for_weapon("Vandal") == [{"name": "Prime", "icon": "p.png"}])
@@ -474,6 +625,11 @@ def _self_check() -> None:
         cache["maps"], fetched_at["maps"] = maps, time.time()
         check(map_by_url("/Game/Maps/Newcode/Newcode") == map_by_url("Newcode") == "New Map")
         check(map_by_url("Elsewhere") is None)
+        cache["contenttiers"], fetched_at["contenttiers"] = (
+            {"t1": {"name": "Premium", "color": "#D1548D"}},
+            time.time(),
+        )
+        check(content_tiers()["t1"]["name"] == "Premium")
     shutil.rmtree(kept_in, ignore_errors=True)
     print("valapi self-check OK (one fetch between threads, hourly, a site that hangs, offline)")
 

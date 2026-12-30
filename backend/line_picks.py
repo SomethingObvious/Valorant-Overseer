@@ -198,6 +198,24 @@ def _shield_priority(kind: str, shield: dict[str, Any]) -> int:
     return 2 if kind != "low" and float(shield["share"]) >= 0.75 and _gap(shield) >= 20 else 0
 
 
+def on_map_text(count: int, map_name: str) -> str:
+    """Format an optional map-match count suffix when a map name is known."""
+    return f" · {count} on {map_name}" if map_name else ""
+
+
+def _positional_evidence(row: dict[str, Any], map_name: str) -> str:
+    read = row["read"]
+    parts = []
+    if row.get("value") is not None:
+        val = figure_of(read, float(row["value"]))
+        peers = row.get("peers")
+        parts.append(
+            f"{val} vs peers' {figure_of(read, float(peers))}" if peers is not None else val
+        )
+    parts.append(count_of(int(row.get("contributing") or row.get("count") or 0), "games"))
+    return " · ".join(parts) + on_map_text(int(row.get("on_map") or 0), map_name)
+
+
 def _show_behaviour(row: dict[str, Any], map_name: str) -> None:
     """Write a habit's words for the panel."""
     read = row["read"]
@@ -210,9 +228,7 @@ def _show_behaviour(row: dict[str, Any], map_name: str) -> None:
     if row["kind"] == "tendency" and row.get("peers") is not None:
         row["figure"] = _against_peers(row)
     else:
-        row["figure"] = (
-            f"{count_of(int(row['contributing']), 'games')} · {row.get('on_map', 0)} on {map_name}"
-        )
+        row["figure"] = _positional_evidence(row, map_name)
 
 
 def _against_peers(row: dict[str, Any]) -> str:
@@ -271,14 +287,23 @@ def _headline(row: dict[str, Any], map_name: str) -> tuple[str, str]:
     """Return a line's headline and the evidence under it."""
     kind, read = row["kind"], row["read"]
     if kind == "positional":
-        return label_of(read), f"{count_of(row['count'], 'games')} · {row['on_map']} on {map_name}"
+        return label_of(read), _positional_evidence(row, map_name)
     if kind == "buy":
         return _buy_headline(row)
     if kind == "style":
         way, same = "above", int(row["positive"])
         if float(row["value"]) <= 0:
             way, same = "at or below", int(row["count"]) - same
-        return str(row["words"]), f"{way} peers {same}/{count_of(int(row['count']), 'games')}"
+        base = f"{way} peers {same}/{count_of(int(row['count']), 'games')}"
+        unit_read = row.get("unitRead")
+        if unit_read and row.get("displayValue") is not None and row.get("peers") is not None:
+            own = figure_of(str(unit_read), float(row["displayValue"]))
+            peers = figure_of(str(unit_read), float(row["peers"]))
+            prefix = (
+                f"first fight {own} vs {peers}" if read == "pace" else f"{own} vs peers' {peers}"
+            )
+            base = f"{prefix} · {base}"
+        return str(row["words"]), base
     if read == "carried":
         guns = (f"{weapon_word(o['option'].lower())} {o['share']:.0%}" for o in row["options"])
         return "Recorded weapons: " + ", ".join(guns), count_of(row["count"], "rounds")
@@ -318,8 +343,17 @@ def present_lines(
         headline, evidence = _headline(row, map_name)
         row["headline"], row["evidence"] = headline, evidence[:1].upper() + evidence[1:]
         if row.get("ends"):
-            row["low"], row["high"] = (figure_of(row["read"], v) for v in row["ends"])
-            row["own"] = figure_of(row["read"], float(row["value"]))
+            if row["kind"] == "style":
+                unit_read = row.get("unitRead")
+                if unit_read and row.get("displayValue") is not None:
+                    row["low"], row["high"] = (figure_of(str(unit_read), v) for v in row["ends"])
+                    row["own"] = figure_of(str(unit_read), float(row["displayValue"]))
+                else:
+                    row["low"], row["high"] = (f"{float(v):+.1f} SD" for v in row["ends"])
+                    row["own"] = f"{float(row['value']):+.1f} SD"
+            else:
+                row["low"], row["high"] = (figure_of(row["read"], v) for v in row["ends"])
+                row["own"] = figure_of(row["read"], float(row["value"]))
     order = {"tendency": 0, "positional": 0, "style": 1, "buy": 2, "record": 3}
     rows.sort(
         key=lambda row: (

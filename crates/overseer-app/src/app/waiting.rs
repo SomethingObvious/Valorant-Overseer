@@ -99,14 +99,20 @@ fn stage<'a>(
     }
 }
 
-/// Anything pressed, and the past game that was clicked.
-pub(super) type Pressed = (Option<Asked>, Option<String>);
+/// Anything pressed on the waiting screen: a button, a past game, or an
+/// unopened Night Market offer.
+#[derive(Debug, Default)]
+pub(super) struct Pressed {
+    pub(super) asked: Option<Asked>,
+    pub(super) game: Option<String>,
+    pub(super) flipped: Option<String>,
+}
 
 pub(super) fn empty(
     ui: &mut Ui,
     (status, board): (&Status, &Board),
     trouble: Option<(&str, &str)>,
-    (fade, recap): (f32, &Recap<'_>),
+    (fade, recap, store): (f32, &Recap<'_>, &crate::store::StoreView<'_>),
     stopped: Option<bool>,
 ) -> Pressed {
     let stage = stage(status, board, trouble);
@@ -131,8 +137,13 @@ pub(super) fn empty(
         let top = ui.cursor().top() + space::SM;
         let count = offers.len() as f32;
         let all = (200.0 + space::MD).mul_add(count, -space::MD);
-        return (offer(ui, room.center().x - all / 2.0, top, &offers), None);
+        return Pressed {
+            asked: offer(ui, room.center().x - all / 2.0, top, &offers),
+            ..Pressed::default()
+        };
     }
+    let has_recap = !recap.games.is_empty() || recap.said.is_some();
+    let has_store = store.visible();
     egui::ScrollArea::vertical()
         .id_salt("waiting")
         .auto_shrink([false, false])
@@ -140,13 +151,26 @@ pub(super) fn empty(
             ui.spacing_mut().item_spacing.y = 0.0;
             let asked = hero(ui, &stage, board, (fade, recap), &offers);
             let mut game = None;
-            if !recap.games.is_empty() || recap.said.is_some() {
+            let mut flipped = None;
+            if has_recap || has_store {
                 let margin = egui::Margin::symmetric(GUTTER as i8, space::XL as i8);
                 egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                    game = recap::draw(ui, recap, board, f32::INFINITY).game;
+                    if has_recap {
+                        game = recap::draw(ui, recap, board, f32::INFINITY).game;
+                    }
+                    if has_store {
+                        if has_recap {
+                            ui.add_space(space::XXL);
+                        }
+                        flipped = crate::store::draw(ui, store);
+                    }
                 });
             }
-            (asked, game)
+            Pressed {
+                asked,
+                game,
+                flipped,
+            }
         })
         .inner
 }

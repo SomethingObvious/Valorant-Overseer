@@ -539,6 +539,7 @@ fn lobby() -> Board {
             overseer_core::TeamStats {
                 rank: Some(rank.to_owned()),
                 kd: Some(kd),
+                raw_kd: Some(kd),
                 win_rate: Some(won),
             },
         );

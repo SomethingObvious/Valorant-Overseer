@@ -62,6 +62,7 @@ impl Overseer {
         // An answer still on its way is lost with the connection.
         self.career.reconnected();
         self.history.reconnected();
+        self.store.reconnected();
         if status == Status::Live {
             self.art_lost(ctx.input(|i| i.time));
             self.lineups.reconnected(&self.bridge);

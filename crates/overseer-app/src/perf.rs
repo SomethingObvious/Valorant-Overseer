@@ -32,6 +32,7 @@ fn harness() -> Harness<'static, bool> {
                             notes: &mut crate::notes::Notes::default(),
                             career: &crate::career::Career::default(),
                             recap: &crate::history::History::default().recap(true, 0),
+                            store: &crate::store::Store::default().view(0.0),
                         },
                     );
                 }
@@ -94,6 +95,7 @@ fn a_full_board_stays_inside_its_shape_budget() {
                 notes: &mut crate::notes::Notes::default(),
                 career: &crate::career::Career::default(),
                 recap: &crate::history::History::default().recap(true, 0),
+                store: &crate::store::Store::default().view(0.0),
             },
         );
     });
@@ -140,11 +142,13 @@ fn the_overlay_is_as_tall_as_it_was_placed_for() {
                     notes: &notes,
                     hidden: &[],
                     enemies_first: true,
+                    team_kd: crate::settings::TeamKd::Weighted,
                     place: crate::board::Place::Overlay,
                     still: true,
                     since: 10.0,
                     lost: false,
                     recap: None,
+                    store: None,
                 },
             )
             .drew;

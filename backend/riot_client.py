@@ -276,6 +276,17 @@ class LocalAuth:
         url = self.pd_url + endpoint
         return self._ask(endpoint, lambda h: session().put(url, headers=h, json=payload, timeout=8))
 
+    def storefront(self) -> dict[str, Any]:
+        """Return the player's current storefront (read-only POST with empty body)."""
+        if not self.puuid:
+            self.headers()
+        endpoint = f"/store/v3/storefront/{self.puuid}"
+        if BUDGET.held_secs(endpoint) > 0:
+            return dict(_THROTTLED)
+        BUDGET.throttle(endpoint)
+        url = self.pd_url + endpoint
+        return self._ask(endpoint, lambda h: session().post(url, headers=h, json={}, timeout=8))
+
     def shared_get(self, endpoint: str) -> dict[str, Any]:
         """Return a GET from the shard's shared server, the one that lists the acts."""
         name = f"shared:{endpoint}"
@@ -301,7 +312,7 @@ class RiotClient:
 def _signed_in() -> LocalAuth:
     auth = object.__new__(LocalAuth)
     auth.pd_url, auth.glz_url = "https://pd.eu.a.pvp.net", "https://glz-eu-1.eu.a.pvp.net"
-    auth.kept_headers, auth.req_count = {"Authorization": "Bearer old"}, 0
+    auth.kept_headers, auth.req_count, auth.puuid = {"Authorization": "Bearer old"}, 0, "me"
     return auth
 
 
@@ -359,6 +370,12 @@ def _check_holds(budget: Budget) -> None:
         check(auth.glz_get("/parties/v1/parties/p").get("status") == 429)
         check(auth.glz_get("/parties/v1/parties/p").get("status") == 429)
         check(web.get.call_count == 1, web.get.call_count)
+        budget.holds["other"] = 0.0
+        web.post.return_value = _answer(200, {"AccessoryStore": {}})
+        check(auth.storefront() == {"AccessoryStore": {}})
+        budget.hold(f"/store/v3/storefront/{auth.puuid}", 30.0)
+        check(auth.storefront().get("status") == 429)
+        check(web.post.call_count == 1, web.post.call_count)
     check(29 < budget.held_secs("glz:/x") <= 30, budget.holds)
     for said, held in (("inf", 300.0), ("99999", 300.0), ("nan", 0.0), ("soon", 0.0)):
         check(_retry_after(_answer(429, **{"Retry-After": said})) == held, said)

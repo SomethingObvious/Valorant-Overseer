@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
     IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
@@ -38,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BSTR, Interface, PCWSTR, implement, w};
 
-use crate::Area;
+use crate::Placement;
 
 /// How long a window just shown stays clipped to nothing while the engine
 /// draws into it at its size. Without it the window came up white on every
@@ -100,7 +102,7 @@ pub(crate) struct Clip {
     engine: IMFMediaEngine,
     child: HWND,
     events: Arc<Events>,
-    placed: Option<(Area, Area)>,
+    placed: Option<Placement>,
     fitted: Option<[i32; 2]>,
     shown_at: Option<Instant>,
     blank: bool,
@@ -236,9 +238,9 @@ impl Clip {
             || (self.pictureless() && self.events.broke.get().is_some_and(late))
     }
 
-    pub(crate) fn place(&mut self, shown: Option<(Area, Area)>) -> bool {
+    pub(crate) fn place(&mut self, shown: Option<&Placement>) -> bool {
         let shown = shown.filter(|_| self.events.ready.load(Ordering::Relaxed));
-        let Some(([left, top, right, bottom], [l, t, r, b])) = shown else {
+        let Some(place) = shown else {
             if self.placed.take().is_some() {
                 // SAFETY: `child` is a window this value made and owns.
                 let _was = unsafe { ShowWindow(self.child, SW_HIDE) };
@@ -246,10 +248,13 @@ impl Clip {
             self.shown_at = None;
             return false;
         };
+        let [left, top, right, bottom] = place.frame;
+        let [l, t, r, b] = place.seen;
         let settling = self.shown_at.get_or_insert_with(Instant::now).elapsed() < SETTLE;
-        if shown != self.placed || settling != self.blank {
-            // SAFETY: `child` is a window this value made and owns.
-            // The region is handed to the window, which frees it.
+        if self.placed.as_ref() != Some(place) || settling != self.blank {
+            // SAFETY: `child` is a window this value made and owns. `seen` is
+            // handed to the window, which frees it, and each temporary cutout
+            // region is deleted right after subtracting it.
             unsafe {
                 let _moved = SetWindowPos(
                     self.child,
@@ -267,11 +272,37 @@ impl Clip {
                 let seen = if settling {
                     CreateRectRgn(0, 0, 0, 0)
                 } else {
-                    CreateRectRgn(l - left, t - top, r - left, b - top)
+                    let region = CreateRectRgn(
+                        l.saturating_sub(left),
+                        t.saturating_sub(top),
+                        r.saturating_sub(left),
+                        b.saturating_sub(top),
+                    );
+                    if !region.is_invalid() {
+                        for [cl, ct, cr, cb] in &place.cutouts {
+                            if cl >= cr || ct >= cb {
+                                continue;
+                            }
+                            let cut = CreateRectRgn(
+                                cl.saturating_sub(left),
+                                ct.saturating_sub(top),
+                                cr.saturating_sub(left),
+                                cb.saturating_sub(top),
+                            );
+                            if !cut.is_invalid() {
+                                let _kind =
+                                    CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+                                let _freed = DeleteObject(cut.into());
+                            }
+                        }
+                    }
+                    region
                 };
-                let _clipped = SetWindowRgn(self.child, Some(seen), true);
+                if !seen.is_invalid() && SetWindowRgn(self.child, Some(seen), true) == 0 {
+                    let _freed = DeleteObject(seen.into());
+                }
             }
-            self.placed = shown;
+            self.placed = Some(place.clone());
             self.blank = settling;
         }
         self.fit();
@@ -283,9 +314,10 @@ impl Clip {
     }
 
     fn fit(&mut self) {
-        let Some(([left, top, right, bottom], _)) = self.placed else {
+        let Some(place) = &self.placed else {
             return;
         };
+        let [left, top, right, bottom] = place.frame;
         let size = [right - left, bottom - top];
         if !self.events.loaded.load(Ordering::Relaxed) || self.fitted == Some(size) {
             return;

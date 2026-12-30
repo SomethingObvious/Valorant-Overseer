@@ -32,6 +32,7 @@ import clips
 import drawings
 import encounter_log
 import history
+import lineup_archive
 import lineup_codes
 import lineup_store
 import live_match
@@ -44,6 +45,7 @@ import refresh
 import requests
 import sample_match
 import session_tracker
+import storefront
 import tags
 from agents import AGENTS
 from common import data_path, env_number, read_json, write_atomic
@@ -428,6 +430,12 @@ def _lineup_request(req_type: str, params: dict[str, Any]) -> dict[str, Any]:
             return lineup_codes.export_code(params.get("map"), params.get("ids"))
         if req_type == "lineup_import":
             return lineup_codes.import_code(params.get("code"), small=bool(params.get("small")))
+        if req_type == "lineup_export_zip":
+            return lineup_archive.export_zip(params.get("path"))
+        if req_type == "lineup_find_import":
+            return lineup_archive.find_imports()
+        if req_type == "lineup_import_zip":
+            return lineup_archive.import_zip(params.get("path"), small=bool(params.get("small")))
     except lineups.LineupError as e:
         return {"error": str(e)}
     return {"error": f"The backend has no '{req_type}' request."}
@@ -573,6 +581,11 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
                 )
             except (TypeError, ValueError):
                 return {"error": "games_read needs a count."}
+            if "rawKd" in params:
+                import board as board_mod
+
+                if board_mod.set_raw_kd(raw=bool(params.get("rawKd"))):
+                    refresh.soon()
             return {"ok": True}
 
         if req_type == "discord":
@@ -603,6 +616,18 @@ def handle_data_request(req_type: str, params: dict[str, Any] | None) -> dict[st
 
         if req_type == "newest":
             return {"newest": None if client.source_pref == "demo" else newest.newest()}
+
+        if req_type == "storefront":
+            if client.source_pref == "demo":
+                return sample_match.storefront()
+            hint = str(params.get("puuid") or "").strip() or None
+            return storefront.snapshot(hint, saved_only=bool(params.get("saved")))
+
+        if req_type == "store_flip":
+            if client.source_pref == "demo":
+                return {"ok": True}
+            hint = str(params.get("puuid") or "").strip() or None
+            return storefront.flip(params.get("offerId"), hint)
     except Exception as e:
         LOG.exception("request %r failed with params %r", req_type, params)
         return {
@@ -735,6 +760,8 @@ if __name__ == "__main__" and "--self-check" in sys.argv:
     for _req, _params in (
         ("history", {"count": 5}),
         ("profile", {"puuid": str((_board["players"][0] or {}).get("puuid") or "demo")}),
+        ("storefront", {}),
+        ("store_flip", {"offerId": "demo-nm3"}),
     ):
         _out = handle_data_request(_req, _params)
         check(isinstance(_out, dict) and not _out.get("error"), (_req, _out))

@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod games;
 pub mod lineups;
 pub mod profile;
+pub mod store;
 
 pub use board::{
     AutoTag, Board, BriefLine, Encounter, Evidence, LockProgress, MapWinRate, Meeting, Party,
@@ -18,3 +19,4 @@ pub use bridge::{Bridge, Event, Status};
 pub use games::{AbilityCasts, Game, Line, Recent, Usual};
 pub use lineups::{Ability, Atlas, Clip, Drawing, Kit, Lineup, Plan, Tools};
 pub use profile::{CareerMatch, CoPlayer, Profile};
+pub use store::{AccessoryOffer, NightMarket, StoreSection, Storefront, Wallet, WeaponOffer};

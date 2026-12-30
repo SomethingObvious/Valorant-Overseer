@@ -168,7 +168,9 @@ def _short_title(raw: Any) -> str:
     return lineups.one_line(raw)[: lineups.TEXT_LIMITS["title"]].strip()
 
 
-def _same(lineup: dict[str, Any]) -> str:
+def same_key(lineup: dict[str, Any]) -> str:
+    """Return the deduplication key for a lineup's map, agent, title, and spots."""
+
     def spot(raw: Any) -> Any:
         # Rounded the way a save does it. One that isn't a point stays as it is.
         try:
@@ -181,39 +183,43 @@ def _same(lineup: dict[str, Any]) -> str:
     return json.dumps([str(part).lower() for part in names + places])
 
 
-def _throw(lineup: dict[str, Any]) -> tuple[str, str, str]:
-    return _same(lineup), str(lineup.get("ability") or ""), str(lineup.get("side") or "")
+def throw_key(lineup: dict[str, Any]) -> tuple[str, str, str]:
+    """Return the full matching key including ability and side."""
+    return same_key(lineup), str(lineup.get("ability") or ""), str(lineup.get("side") or "")
 
 
-def _match(
+def match_lineup(
     raw: dict[str, Any], alike: list[dict[str, Any]], taken: set[tuple[str, str, str]]
 ) -> dict[str, Any] | None:
+    """Find an existing lineup in `alike` that matches `raw`, or None if it is new."""
+
     # Two abilities can be thrown from one spot under one title. One of yours
     # that leaves the ability or side out stands for a single one in the code.
     def fits(one: dict[str, Any], key: str) -> bool:
         return not one.get(key) or not raw.get(key) or one[key] == raw[key]
 
-    exact = next((one for one in alike if _throw(one) == _throw(raw)), None)
+    exact = next((one for one in alike if throw_key(one) == throw_key(raw)), None)
     if exact:
         return exact
     could = [one for one in alike if fits(one, "ability") and fits(one, "side")]
     found = max(
-        (one for one in could if _throw(one) not in taken),
+        (one for one in could if throw_key(one) not in taken),
         key=lambda one: sum(one.get(key) == raw.get(key) for key in ("ability", "side")),
         default=None,
     )
     if found:
-        taken.add(_throw(found))
+        taken.add(throw_key(found))
     return found
 
 
-def _arrival(
-    entry: Any, known: dict[str, str], kits: dict[str, Any]
+def arrival(
+    entry: Any, known: dict[str, str], all_kits: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Validate an incoming lineup dictionary against known maps and agent kits."""
     if not isinstance(entry, dict):
         msg = "That isn't a lineup."
         raise LineupError(msg)
-    kit = kits.get(str(entry.get("agent") or "").lower())
+    kit = all_kits.get(str(entry.get("agent") or "").lower())
     map_name = known.get(str(entry.get("map") or "").lower())
     if not kit or not map_name:
         msg = "That lineup is for a map or an agent the game doesn't have."
@@ -238,15 +244,16 @@ def _arrival(
     return raw, {"source": str(clip["source"]).strip(), "from": start, "to": end, "volume": volume}
 
 
-def _kits() -> dict[str, Any]:
+def kits() -> dict[str, Any]:
+    """Return all playable agent kits plus Any Agent, Spike, and Guns."""
     # Every agent by its name, and the three that the window adds to them.
-    kits = {a["name"].lower(): a for a in atlas.agents()}
+    all_kits = {a["name"].lower(): a for a in atlas.agents()}
     guns = [{"name": gun} for gun in _GUN_CLASSES]
-    anything = [ab for kit in kits.values() for ab in kit["abilities"]]
-    if kits:
+    anything = [ab for kit in all_kits.values() for ab in kit["abilities"]]
+    if all_kits:
         for name, abilities in ((_ANYONE, anything), (_PLANT, []), (_WALLBANG, guns)):
-            kits[name.lower()] = {"name": name, "abilities": abilities}
-    return kits
+            all_kits[name.lower()] = {"name": name, "abilities": abilities}
+    return all_kits
 
 
 def _yours(shared: list[Any]) -> dict[str, list[dict[str, Any]]]:
@@ -258,7 +265,7 @@ def _yours(shared: list[Any]) -> dict[str, list[dict[str, Any]]]:
     for path in sorted(lineups.ROOT.glob("*/*.json")):
         mine = _to_share(path) if path.parent.name.lower() in folders else None
         if mine:
-            have.setdefault(_same(mine), []).append(mine)
+            have.setdefault(same_key(mine), []).append(mine)
     return have
 
 
@@ -289,7 +296,7 @@ class _Paste:
     ) -> None:
         """Save a lineup, or give its clip to the one of `alike` that it is."""
         try:
-            saved = _match(raw, alike, taken)
+            saved = match_lineup(raw, alike, taken)
             new = saved is None
             if saved is None:
                 saved = lineup_store.save(raw)
@@ -392,8 +399,8 @@ def import_code(text: Any, *, small: bool = False) -> dict[str, Any]:
     """Save the lineups in a code from `export_code`, and start cutting their clips."""
     shared = _unpack(str(text or ""))
     known = {m["name"].lower(): m["name"] for m in atlas.maps()}
-    kits = _kits()
-    if not known or not kits:
+    all_kits = kits()
+    if not known or not all_kits:
         msg = "Overseer couldn't load the maps and agents to check that code against. Try again."
         raise LineupError(msg)
     have = _yours(shared)
@@ -403,13 +410,13 @@ def import_code(text: Any, *, small: bool = False) -> dict[str, Any]:
     taken = set()
     for entry in shared:
         try:
-            raw, clip = _arrival(entry, known, kits)
-            taken.add(_throw(raw))
+            raw, clip = arrival(entry, known, all_kits)
+            taken.add(throw_key(raw))
             arrivals.append((raw, clip))
         except _UNREADABLE:
             paste.unreadable += 1
     for raw, clip in arrivals:
-        paste.take(raw, clip, have.setdefault(_same(raw), []), taken, small=small)
+        paste.take(raw, clip, have.setdefault(same_key(raw), []), taken, small=small)
     paste.refuse_nothing()
     places = paste.places()
     return {
@@ -629,8 +636,8 @@ def _check_by_hand(_tmp: Path) -> None:
     linked = {**throw, "id": "linked", "clip": "https://localhost/v"}
     (lineups.ROOT / "icebox" / "linked.json").write_text(json.dumps(linked), encoding="utf-8")
     check(export_code("Icebox")["code"], "a clip that's only a link stopped the export")
-    check(len({_same(throw), _same(good), _same({**throw, "stand": [0.1235, 1.0]})}) == 1)
-    check(_same({**throw, "stand": "?"}) != _same(throw), "a point that isn't one")
+    check(len({same_key(throw), same_key(good), same_key({**throw, "stand": [0.1235, 1.0]})}) == 1)
+    check(same_key({**throw, "stand": "?"}) != same_key(throw), "a point that isn't one")
 
 
 _PASTED = {"source": "https://localhost/v", "from": 1.0, "to": 3.0, "volume": 100}

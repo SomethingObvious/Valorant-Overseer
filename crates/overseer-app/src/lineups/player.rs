@@ -968,38 +968,64 @@ fn covered(ctx: &egui::Context) -> bool {
 }
 
 /// Where Windows' engine puts the video for `rect` on screen, in the window's
-/// pixels, with the part of it inside `seen` that can be seen. There is none
-/// while it is out of sight, or while a menu, a tooltip or a dialog on a
-/// layer above it overlaps it, since the engine's window would cover that.
+/// pixels, with the part of it inside `seen` that can be seen. Overlapping
+/// menus and tooltips are punched out of its window region so they draw cleanly
+/// on top without hiding or pausing the clip; the video only hides when it is
+/// scrolled out of sight or completely covered.
 fn placed(
     ctx: &egui::Context,
     rect: Rect,
     seen: Rect,
     layer: egui::LayerId,
-) -> Option<(overseer_native::Area, overseer_native::Area)> {
+) -> Option<overseer_native::Placement> {
     let seen = rect.intersect(seen);
     if seen.width() < 1.0 || seen.height() < 1.0 {
-        return None;
-    }
-    // Every shown area, clickable or not, since a tooltip takes no clicks.
-    // Within one order egui doesn't say which is on top, so another area
-    // there counts as over it.
-    let covered = ctx.memory(|memory| {
-        memory.areas().visible_layer_ids().into_iter().any(|other| {
-            other != layer
-                && other.order >= layer.order
-                && memory
-                    .area_rect(other.id)
-                    .is_some_and(|area| area.intersect(seen).is_positive())
-        })
-    });
-    if covered {
         return None;
     }
     let scale = ctx.pixels_per_point();
     let pixels =
         |r: Rect| [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
-    Some((pixels(rect), pixels(seen)))
+    // Cutouts expand outward to whole physical pixels so a popup border on
+    // fractional DPI scaling never shows a 1px sliver of video.
+    let cutout_pixels = |r: Rect| {
+        [
+            (r.left() * scale).floor() as i32,
+            (r.top() * scale).floor() as i32,
+            (r.right() * scale).ceil() as i32,
+            (r.bottom() * scale).ceil() as i32,
+        ]
+    };
+    // Every shown area, clickable or not, since a tooltip takes no clicks.
+    // Within one order egui doesn't say which is on top, so another area
+    // there counts as over it.
+    let mut cutouts = Vec::new();
+    let covered = ctx.memory(|memory| {
+        for other in memory.areas().visible_layer_ids() {
+            if other == layer || other.order < layer.order {
+                continue;
+            }
+            let Some(area) = memory.area_rect(other.id) else {
+                continue;
+            };
+            let hit = area.intersect(seen);
+            if !hit.is_positive() {
+                continue;
+            }
+            if area.contains_rect(seen) {
+                return true;
+            }
+            cutouts.push(cutout_pixels(hit));
+        }
+        false
+    });
+    if covered {
+        return None;
+    }
+    Some(overseer_native::Placement {
+        frame: pixels(rect),
+        seen: pixels(seen),
+        cutouts,
+    })
 }
 
 /// How much room the controls take under a clip `high` points tall.
@@ -1132,24 +1158,24 @@ mod tests {
     }
 
     /// Windows' engine puts the video where egui drew its box, in the
-    /// window's pixels and cut to the part that can be seen, and hides it
-    /// while it is scrolled away or a menu is over it, even a tooltip that
-    /// takes no clicks.
+    /// window's pixels and cut to the part that can be seen, punches out
+    /// partially overlapping menus or tooltips so the clip keeps playing, and
+    /// hides it when scrolled away or completely covered.
     #[test]
     fn the_engines_video_follows_its_box_and_gives_way() {
         let ctx = egui::Context::default();
         let rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 220.0));
         let seen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(500.0, 100.0));
-        let frame = |menu: bool| {
+        let frame = |menu: Option<(egui::Pos2, egui::Vec2)>| {
             let mut out = None;
             let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| {
-                if menu {
+                if let Some((at, size)) = menu {
                     let _menu = egui::Area::new(egui::Id::new("menu"))
                         .order(egui::Order::Tooltip)
                         .interactable(false)
-                        .fixed_pos(egui::pos2(40.0, 40.0))
+                        .fixed_pos(at)
                         .show(ui.ctx(), |ui| {
-                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click())
+                            ui.allocate_exact_size(size, egui::Sense::click())
                         });
                 }
                 out = placed(ui.ctx(), rect, seen, ui.layer_id());
@@ -1157,11 +1183,27 @@ mod tests {
             drawn.textures_delta.clear();
             out
         };
-        assert_eq!(frame(false), Some(([10, 20, 110, 220], [10, 20, 110, 100])));
-        let _first = frame(true);
-        assert_eq!(frame(true), None);
-        let _closed = frame(false);
-        assert!(frame(false).is_some(), "back once the menu has gone");
+        assert_eq!(
+            frame(None),
+            Some(overseer_native::Placement {
+                frame: [10, 20, 110, 220],
+                seen: [10, 20, 110, 100],
+                cutouts: Vec::new(),
+            })
+        );
+        let partial = Some((egui::pos2(40.0, 40.0), egui::vec2(40.0, 40.0)));
+        let _first = frame(partial);
+        let with_menu = frame(partial).expect("a partial menu cuts out without hiding the clip");
+        assert_eq!(with_menu.cutouts, vec![[40, 40, 80, 80]]);
+        let full = Some((egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0)));
+        let _cover = frame(full);
+        assert_eq!(frame(full), None);
+        let _closed = frame(None);
+        assert_eq!(
+            frame(None).map(|p| p.cutouts),
+            Some(Vec::new()),
+            "cutouts clear once the menu has gone"
+        );
         let away = egui::Rect::from_min_max(egui::pos2(0.0, 300.0), egui::pos2(500.0, 400.0));
         let gone = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(placed(ui.ctx(), rect, away, ui.layer_id()), None);

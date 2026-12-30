@@ -28,7 +28,10 @@ pub use machine::{
     step_back, text_scale,
 };
 pub use once::{Claim, Signal, claim};
-pub use pick::{pick_pictures, take_pictures};
+pub use pick::{
+    pick_lineup_zip, pick_pictures, save_lineup_zip, take_export_zip, take_lineup_zip,
+    take_pictures,
+};
 pub use port::listeners;
 pub use remote::{Video, let_go};
 pub use window::{
@@ -39,3 +42,17 @@ pub use window::{
 /// A box in the window's client area, in physical pixels: left, top, right
 /// and bottom.
 pub type Area = [i32; 4];
+
+/// Where a clip sits in the window's client area, in physical pixels.
+///
+/// Holds the full frame, the visible box, and any overlapping menus or
+/// tooltips subtracted from the window region so egui draws cleanly on top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// The video's full box in the client area.
+    pub frame: Area,
+    /// The part of [`Placement::frame`] currently in sight.
+    pub seen: Area,
+    /// Overlapping egui areas subtracted from [`Placement::seen`].
+    pub cutouts: Vec<Area>,
+}

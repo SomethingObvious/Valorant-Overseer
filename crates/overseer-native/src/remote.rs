@@ -4,6 +4,7 @@
 //! tells it what to do and keeps what it last said.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -12,7 +13,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use crate::Area;
+use crate::Placement;
 
 /// Windows' `CREATE_NO_WINDOW` and `BELOW_NORMAL_PRIORITY_CLASS`, so the
 /// game gets the CPU before the video process does.
@@ -96,7 +97,7 @@ pub struct Video {
     slot: Arc<Slot>,
     say: Sender<String>,
     clips: Clips,
-    placed: Option<(Area, Area)>,
+    placed: Option<Placement>,
     told: bool,
 }
 
@@ -248,19 +249,33 @@ impl Video {
         self.heard().failed
     }
 
-    /// Puts the video at `shown`'s first box in the window's client area,
-    /// showing only the part of it inside the second, or hides it. The video
-    /// process waits for a frame before it shows the window.
-    pub fn place(&mut self, shown: Option<(Area, Area)>) {
+    /// Puts the video at `shown`'s frame in the window's client area, showing
+    /// only the part inside `seen` minus any overlapping `cutouts`, or hides
+    /// it. The video process waits for a frame before it shows the window.
+    pub fn place(&mut self, shown: Option<Placement>) {
         if self.told && self.placed == shown {
             return;
         }
-        (self.placed, self.told) = (shown, true);
-        match shown {
-            Some((a, s)) => self.order(&format!(
+        let line = shown.as_ref().map(|place| {
+            let mut order = format!(
                 "place\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                a[0], a[1], a[2], a[3], s[0], s[1], s[2], s[3]
-            )),
+                place.frame[0],
+                place.frame[1],
+                place.frame[2],
+                place.frame[3],
+                place.seen[0],
+                place.seen[1],
+                place.seen[2],
+                place.seen[3],
+            );
+            for [l, t, r, b] in &place.cutouts {
+                let _written = write!(order, "\t{l}\t{t}\t{r}\t{b}");
+            }
+            order
+        });
+        (self.placed, self.told) = (shown, true);
+        match line {
+            Some(order) => self.order(&order),
             None => self.order("hide"),
         }
     }

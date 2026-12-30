@@ -88,7 +88,7 @@ pub(crate) fn overlay(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2])
             continue;
         }
         ui.add_space(BETWEEN);
-        let _worth = heads::team(ui, scene.board, *side, team, scene.place);
+        let _worth = heads::team(ui, scene.board, *side, team, (scene.place, scene.team_kd));
         let mut placed = Vec::with_capacity(players.len());
         for player in &players {
             let look = look(scene, player, *side);
@@ -492,11 +492,13 @@ mod tests {
                     notes: &crate::notes::Notes::default(),
                     hidden: &[],
                     enemies_first: true,
+                    team_kd: crate::settings::TeamKd::Weighted,
                     place: Place::Overlay,
                     still: true,
                     since: 10.0,
                     lost: false,
                     recap: None,
+                    store: None,
                 };
                 drew = draw(ui, &scene).drew;
             });

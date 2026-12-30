@@ -1,4 +1,4 @@
-use egui::{CentralPanel, Panel, Rect, Ui};
+use egui::{CentralPanel, Panel, Rect, Ui, vec2};
 use overseer_ui::{self, colour, motion, space};
 
 use super::split::panel_width;
@@ -27,45 +27,47 @@ impl Overseer {
                     all.y_range(),
                     (1.0, colour::TEXT_STRONG.gamma_multiply(0.07)),
                 );
-                let kept = self.kept();
-                let board = kept.as_ref().unwrap_or(&self.board);
-                let wanted = kept
-                    .as_ref()
-                    .map_or_else(|| self.current(), |kept| kept.players.first())
-                    .and_then(|p| p.puuid.clone());
-                let over = self.pace(motion::QUICK) / 2.0;
-                let mut settled = ui.ctx().animate_value_with_time(
-                    egui::Id::new("panel-subject"),
-                    f32::from(wanted == self.picks.panel_showing),
-                    over,
-                );
-                if settled <= 0.02 && wanted != self.picks.panel_showing {
-                    self.picks.panel_showing = wanted;
-                    ui.ctx().request_repaint();
-                    if over <= 0.0 {
-                        settled = 1.0;
+                let from = vec2(motion::RISE * 2.0, 0.0);
+                motion::slide(ui, egui::Id::new("detail-open"), 0.0, from, |ui| {
+                    let kept = self.kept();
+                    let board = kept.as_ref().unwrap_or(&self.board);
+                    let wanted = kept
+                        .as_ref()
+                        .map_or_else(|| self.current(), |kept| kept.players.first())
+                        .and_then(|p| p.puuid.clone());
+                    let over = self.pace(motion::QUICK) / 2.0;
+                    let mut settled = ui.ctx().animate_value_with_time(
+                        egui::Id::new("panel-subject"),
+                        f32::from(wanted == self.picks.panel_showing),
+                        over,
+                    );
+                    if settled <= 0.02 && wanted != self.picks.panel_showing {
+                        self.picks.panel_showing = wanted;
+                        ui.ctx().request_repaint();
+                        if over <= 0.0 {
+                            settled = 1.0;
+                        }
                     }
-                }
-                let open = motion::enter(ui.ctx(), egui::Id::new("detail-open"), 0.0);
-                ui.multiply_opacity(0.92f32.mul_add(settled, 0.08) * open);
-                ui.add_space((motion::RISE * 0.6).mul_add(1.0 - open, space::MD));
-                let showing = kept.as_ref().map_or_else(
-                    || {
-                        let id = self.picks.panel_showing.as_ref()?;
-                        board.players.iter().find(|p| p.puuid.as_ref() == Some(id))
-                    },
-                    |kept| kept.players.first(),
-                );
-                let side = showing.map_or(Side::Enemy, |p| board::side_of(board, p));
-                let still = self.quality() == Quality::Efficient;
-                // Lent and not taken, since a panic in here is survived and
-                // the next save would write whatever was left.
-                let seen = (board.match_id.as_deref(), still, &self.settings.tendencies);
-                if panel::show(ui, showing, side, &mut self.notes, &self.career, seen)
-                    && !notes::save(&self.root, notes::About::Players, &self.notes)
-                {
-                    self.save_all(ui.ctx());
-                }
+                    ui.multiply_opacity(0.92f32.mul_add(settled, 0.08));
+                    ui.add_space(space::MD);
+                    let showing = kept.as_ref().map_or_else(
+                        || {
+                            let id = self.picks.panel_showing.as_ref()?;
+                            board.players.iter().find(|p| p.puuid.as_ref() == Some(id))
+                        },
+                        |kept| kept.players.first(),
+                    );
+                    let side = showing.map_or(Side::Enemy, |p| board::side_of(board, p));
+                    let still = self.quality() == Quality::Efficient;
+                    // Lent and not taken, since a panic in here is survived and
+                    // the next save would write whatever was left.
+                    let seen = (board.match_id.as_deref(), still, &self.settings.tendencies);
+                    if panel::show(ui, showing, side, &mut self.notes, &self.career, seen)
+                        && !notes::save(&self.root, notes::About::Players, &self.notes)
+                    {
+                        self.save_all(ui.ctx());
+                    }
+                });
             })
             .response
             .rect
@@ -339,7 +341,9 @@ impl Overseer {
         let kept;
         let mut said = None;
         let recap = self.history.recap(self.link.live(), now_ms());
-        let store = self.store.view(super::feed::now_secs());
+        let store = self
+            .store
+            .view(super::feed::now_secs(), super::feed::yours(&self.board));
         let shown = if self.board.players.is_empty() {
             let asked = self.showing_kept() && place == Place::Window;
             let Some(you) = self.board.you.as_ref().filter(|_| asked) else {
@@ -385,8 +389,8 @@ impl Overseer {
             lost: self.link.lost_at.is_some(),
             recap: (place == Place::Window
                 && super::feed::in_lobby(shown)
-                && !recap.games.is_empty())
-            .then_some(&recap),
+                && (!recap.games.is_empty() || recap.loading))
+                .then_some(&recap),
             store: (place == Place::Window && super::feed::in_lobby(shown)).then_some(&store),
         };
         let Some(said) = said else {

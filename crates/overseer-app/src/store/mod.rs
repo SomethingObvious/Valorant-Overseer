@@ -4,9 +4,9 @@ mod draw;
 
 use std::time::{Duration, Instant};
 
-use overseer_core::{Bridge, Storefront};
+use overseer_core::{Bridge, Player, Storefront};
 
-pub(crate) use draw::{StoreView, draw};
+pub(crate) use draw::{APART, StoreView, draw, tall};
 
 /// How long to wait before retrying after a bridge/storefront error or
 /// unresolved stale check while signed in.
@@ -75,7 +75,7 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn view(&self, now_secs: f64) -> StoreView<'_> {
+    pub(crate) fn view<'a>(&'a self, now_secs: f64, you: Option<&'a Player>) -> StoreView<'a> {
         let retry_after = match &self.state {
             State::Failed { at, .. } => Some(
                 RETRY
@@ -97,6 +97,7 @@ impl Store {
             },
             now_secs,
             retry_after,
+            you,
         }
     }
 
@@ -112,6 +113,19 @@ impl Store {
     pub(crate) fn waiting_on(&self, id: u64) -> bool {
         self.flip_asks.contains(&id)
             || matches!(self.state, State::Asking { id: ask, .. } if ask == id)
+    }
+
+    /// Whether the first cached disk read of the storefront has not landed yet.
+    pub(crate) const fn initial_loading(&self) -> bool {
+        matches!(
+            self.state,
+            State::Idle
+                | State::Asking {
+                    kept: None,
+                    saved_only: true,
+                    ..
+                }
+        )
     }
 
     pub(crate) fn answered(
@@ -378,7 +392,7 @@ mod tests {
         );
         assert!(
             store
-                .view(1100.0)
+                .view(1100.0, None)
                 .front
                 .and_then(|f| f.night_market.items.first())
                 .is_some_and(|i| i.seen),
@@ -403,7 +417,7 @@ mod tests {
         let bridge = overseer_core::Bridge::start(std::path::Path::new("."), || {});
         assert!(
             !store
-                .view(1100.0)
+                .view(1100.0, None)
                 .front
                 .and_then(|f| f.night_market.items.first())
                 .is_some_and(|i| i.seen)
@@ -411,7 +425,7 @@ mod tests {
         store.flip(&bridge, false, "nm-1");
         assert!(
             store
-                .view(1100.0)
+                .view(1100.0, None)
                 .front
                 .and_then(|f| f.night_market.items.first())
                 .is_some_and(|i| i.seen)

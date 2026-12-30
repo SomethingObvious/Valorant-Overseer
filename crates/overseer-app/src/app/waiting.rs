@@ -14,7 +14,7 @@ use overseer_ui::{self, colour, motion, size, space};
 use crate::board::paint;
 use crate::board::{self, Asked, GUTTER};
 use crate::controls::{self, Tone};
-use crate::recap::{self, Recap, rank_name};
+use crate::recap::{self, Recap, Room, rank_name};
 
 const STEPS: [&str; 4] = ["Overseer", "Riot Client", "VALORANT", "Match"];
 
@@ -142,13 +142,15 @@ pub(super) fn empty(
             ..Pressed::default()
         };
     }
-    let has_recap = !recap.games.is_empty() || recap.said.is_some();
+    let has_recap = !recap.games.is_empty() || recap.said.is_some() || recap.loading;
     let has_store = store.visible();
+    let tall = room.height();
     egui::ScrollArea::vertical()
         .id_salt("waiting")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            let top = ui.cursor().top();
             let asked = hero(ui, &stage, board, (fade, recap), &offers);
             let mut game = None;
             let mut flipped = None;
@@ -156,11 +158,14 @@ pub(super) fn empty(
                 let margin = egui::Margin::symmetric(GUTTER as i8, space::XL as i8);
                 egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
                     if has_recap {
-                        game = recap::draw(ui, recap, board, f32::INFINITY).game;
+                        let used = ui.cursor().top() - top + space::XL;
+                        let under = crate::store::tall(ui.available_width());
+                        let spare = Room::Spare(tall - used - under);
+                        game = recap::draw(ui, recap, board, spare).game;
                     }
                     if has_store {
                         if has_recap {
-                            ui.add_space(space::XXL);
+                            ui.add_space(crate::store::APART);
                         }
                         flipped = crate::store::draw(ui, store);
                     }
@@ -330,7 +335,9 @@ fn progress(ui: &Ui, stage: &Stage<'_>, at: egui::Pos2, (words, fade, since): (f
     // first, unless something is moving.
     let fading = fade > 0.0 && since < f64::from(fade);
     let step = tick(since, fade == 0.0);
-    let next = if moving || fading {
+    let next = if fading {
+        Duration::ZERO
+    } else if moving {
         Duration::from_secs_f64(TICK)
     } else {
         motion::turn_over(step - since.rem_euclid(step))
@@ -487,6 +494,19 @@ pub(crate) fn kept(root: &Path) -> Option<Saved> {
         .filter(|you| you.player.puuid.is_some())
 }
 
+/// Whether the Riot Client's lockfile is on disk, signalling a live client
+/// session whose first board will land on the lobby layout.
+pub(crate) fn riot_client_running() -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+        std::path::PathBuf::from(local)
+            .join("Riot Games")
+            .join("Riot Client")
+            .join("Config")
+            .join("lockfile")
+            .is_file()
+    })
+}
+
 pub(crate) fn kept_board(you: &Saved, tags: &crate::settings::TagSettings) -> Board {
     let mut player = you.player.clone();
     player.auto_tags = tags.applied(&player.auto_tags);
@@ -498,6 +518,18 @@ pub(crate) fn kept_board(you: &Saved, tags: &crate::settings::TagSettings) -> Bo
         players: vec![player],
         ..Board::default()
     }
+}
+
+/// Seeds the opening lobby board from `you.json` so your row and the right-side
+/// detail panel start in their final positions before the first live Riot poll
+/// finishes.
+pub(crate) fn startup_board(you: Saved, tags: &crate::settings::TagSettings) -> Board {
+    let mut board = kept_board(&you, tags);
+    board.state_label = Some("Signed In".to_owned());
+    board.self_puuid.clone_from(&you.player.puuid);
+    board.waiting = Some("game".to_owned());
+    board.you = Some(you);
+    board
 }
 
 const STEP: f32 = 16.0;
@@ -628,6 +660,13 @@ mod tests {
         let you = kept(&root).expect("the row reads");
         assert_eq!(you.player.puuid.as_deref(), Some("me"));
         assert_eq!(you.at, Some(5.0));
+        let seeded = super::startup_board(you, &crate::settings::TagSettings::default());
+        assert_eq!(seeded.state.as_deref(), Some("MENUS"));
+        assert_eq!(seeded.state_label.as_deref(), Some("Signed In"));
+        assert_eq!(seeded.waiting.as_deref(), Some("game"));
+        assert_eq!(seeded.self_puuid.as_deref(), Some("me"));
+        assert_eq!(seeded.players.len(), 1);
+        assert!(seeded.you.is_some());
         let _gone = std::fs::remove_dir_all(&root);
     }
 }

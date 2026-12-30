@@ -125,6 +125,12 @@ impl Overseer {
         if self.link.lost_at.is_some() {
             self.board.reading = None;
         }
+        if self.link.broken.is_some()
+            || self.link.stopped.is_some()
+            || matches!(self.link.status, Status::Lost(_))
+        {
+            self.clear_seeded();
+        }
         self.overlay_unseen(ctx, now);
         if self.link.live() || self.link.stopped.is_some() || self.link.broken.is_some() {
             return;

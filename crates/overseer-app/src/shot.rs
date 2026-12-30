@@ -553,7 +553,8 @@ fn plain() -> Vec<Player> {
 }
 
 fn draw(ui: &mut Ui, scene: &mut Scene) {
-    let store = scene.store.view(NOW_MS as f64 / 1000.0);
+    let you = app::snapshot_you(&scene.board);
+    let store = scene.store.view(NOW_MS as f64 / 1000.0, you);
     view::snapshot(
         ui,
         view::Shown {
@@ -756,8 +757,19 @@ fn store_scenes() -> Vec<(&'static str, egui::Vec2, Scene)> {
                 .played(an_evening())
                 .stocked(live_store()),
         ),
+        (
+            "home-lobby-store-shut",
+            FULL_SCREEN,
+            Scene::of(None)
+                .with(alone())
+                .played(an_evening())
+                .stocked(shut_store()),
+        ),
     ]
 }
+
+/// A 2560 by 1600 laptop at 150%, less the taskbar.
+const FULL_SCREEN: egui::Vec2 = vec2(1707.0, 1019.0);
 
 /// Waiting for the Riot Client with your row and your games kept.
 fn home(past: History) -> Scene {
@@ -801,13 +813,28 @@ fn asset_path(rel: &str) -> String {
 }
 
 fn live_store() -> Store {
+    Store::showing(offers())
+}
+
+/// The same shops with no Night Market on.
+fn shut_store() -> Store {
+    let mut raw = offers();
+    if let Some(all) = raw.as_object_mut() {
+        let next = NOW_MS as f64 / 1000.0 + 3600.0;
+        let shut = serde_json::json!({ "active": false, "known": true, "expiresAt": next });
+        all.insert("nightMarket".to_owned(), shut);
+    }
+    Store::showing(raw)
+}
+
+fn offers() -> serde_json::Value {
     let now = NOW_MS as f64 / 1000.0;
     let vandal = asset_path("guns/vandal.png");
     let operator = asset_path("guns/operator.png");
     let odin = asset_path("guns/odin.png");
     let card = asset_path("default-card.png");
     let emblem = asset_path("ranks/21.png");
-    Store::showing(serde_json::json!({
+    serde_json::json!({
         "puuid": "me",
         "fetchedAt": now - 600.0,
         "signedIn": true,
@@ -853,7 +880,7 @@ fn live_store() -> Store {
                 { "offerId": "nm6", "itemId": "nm6", "name": "Smite Knife", "weapon": "Melee", "tier": "Select", "tierColor": "#5A9FE2", "price": 1015, "basePrice": 1750, "discountPct": 42, "seen": false }
             ]
         }
-    }))
+    })
 }
 
 fn offline_store() -> Store {
@@ -996,6 +1023,47 @@ fn every_layout_is_unchanged() {
     results.extend(harness.take_snapshot_results());
     if let Err(failed) = results.into_result() {
         panic!("{failed}");
+    }
+}
+
+/// The shut Night Market is the last thing on the page, so it says both
+/// whether the page fits and whether anything over it moved.
+#[test]
+fn a_shut_night_market_needs_no_scrolling_and_nothing_moves_it() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let lobby = Scene::of(None).with(alone()).played(an_evening());
+    for scene in [home(an_evening()), lobby] {
+        let mut harness = Harness::builder()
+            .with_size(FULL_SCREEN)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, scene: &mut Scene| {
+                    if scene.ready {
+                        design::motion::set_still(ui.ctx(), false);
+                        draw(ui, scene);
+                    }
+                },
+                Scene {
+                    ready: false,
+                    ..Scene::of(None)
+                },
+            );
+        design::fonts::install_fonts(&harness.ctx);
+        harness.ctx.set_style_of(egui::Theme::Dark, design::style());
+        harness.step();
+        *harness.state_mut() = scene.stocked(shut_store());
+        harness.step();
+        let place = |harness: &Harness<'_, Scene>| {
+            harness.get_by_label_contains("Night Market. Closed").rect()
+        };
+        let first = place(&harness);
+        let footer = FULL_SCREEN.y - design::space::XXL;
+        assert!(first.bottom() + design::space::MD <= footer, "{first:?}");
+        for _ in 0..40 {
+            harness.step();
+            assert_eq!(place(&harness), first, "it moved as the page came in");
+        }
     }
 }
 

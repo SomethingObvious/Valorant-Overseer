@@ -4,13 +4,13 @@
 use std::time::Duration;
 
 use egui::{Align2, Color32, FontId, Mesh, Rect, Sense, Stroke, Ui, pos2, vec2};
-use overseer_core::{AccessoryOffer, NightMarket, StoreSection, Storefront, WeaponOffer};
+use overseer_core::{AccessoryOffer, NightMarket, Player, StoreSection, Storefront, WeaponOffer};
 use overseer_ui::fonts::Face;
 use overseer_ui::text::{caps_text, caps_width};
-use overseer_ui::{art, colour, hex, motion, size, space};
+use overseer_ui::{art, colour, hex, motion, shape, size, space};
 
 use super::{CLOCK_SLACK, expired};
-use crate::board::paint;
+use crate::board::{self, paint};
 
 /// Matches `recap::ABREAST` so three-column Night Market aligns with Last Match.
 const ABREAST: f32 = 700.0;
@@ -18,10 +18,41 @@ const ABREAST: f32 = 700.0;
 /// even when the right detail panel is open.
 const FOUR_UP: f32 = 820.0;
 const HEAD: f32 = 24.0;
-const ACCESSORY_CARD: f32 = 136.0;
-const DAILY_CARD: f32 = 132.0;
+const ACCESSORY_CARD: f32 = 124.0;
+const DAILY_CARD: f32 = 120.0;
 const NIGHT_CARD: f32 = 138.0;
 const NOTICE_TALL: f32 = 48.0;
+/// Riot sells four at a time in both shops.
+const SHELF: usize = 4;
+/// The one line a Night Market with nothing to show takes.
+const SHUT: f32 = 34.0;
+/// Between two sections, and between the store and what is over it.
+pub(crate) const APART: f32 = 20.0;
+const UNDER_HEAD: f32 = space::MD;
+/// How long the cover takes to leave a card you reveal, in seconds.
+const REVEAL: f32 = 0.55;
+
+/// The columns of a shelf `width` wide, and the gap between them.
+fn columns(width: f32) -> (usize, f32) {
+    if width >= FOUR_UP {
+        (4, space::LG)
+    } else {
+        (2, space::MD)
+    }
+}
+
+fn shelf(width: f32, card: f32) -> f32 {
+    let (cols, gap) = columns(width);
+    let rows = SHELF.div_ceil(cols) as f32;
+    rows.mul_add(card + gap, -gap)
+}
+
+/// The height of the store and the gap over it while the Night Market is shut.
+pub(crate) fn tall(width: f32) -> f32 {
+    let heads = 2.0 * (HEAD + UNDER_HEAD);
+    let shelves = shelf(width, ACCESSORY_CARD) + shelf(width, DAILY_CARD);
+    3.0f32.mul_add(APART, heads + shelves + SHUT)
+}
 
 /// What `store::draw` needs for one frame.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +62,8 @@ pub(crate) struct StoreView<'a> {
     pub(crate) error: Option<&'a str>,
     pub(crate) now_secs: f64,
     pub(crate) retry_after: Option<Duration>,
+    /// Whose card and name a title is tried on with.
+    pub(crate) you: Option<&'a Player>,
 }
 
 impl StoreView<'_> {
@@ -67,17 +100,31 @@ pub(crate) fn draw(ui: &mut Ui, view: &StoreView<'_>) -> Option<String> {
 
     schedule_countdown(ui.ctx(), front, view.now_secs, view.retry_after);
 
-    accessory_section(ui, front, view.now_secs);
+    // The gaps are the store's own, so it's as tall wherever it is drawn.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        sections(ui, front, view)
+    })
+    .inner
+}
 
-    ui.add_space(space::XXL);
-    daily_section(ui, front, view.now_secs);
-
-    ui.add_space(space::XXL);
-    let flipped = night_market_section(ui, front, view.now_secs);
-
+fn sections(ui: &mut Ui, front: &Storefront, view: &StoreView<'_>) -> Option<String> {
+    let rise = motion::RISE * 0.5;
+    let now = view.now_secs;
+    motion::glide(ui, ui.id().with("store-acc"), 0.02, rise, |ui| {
+        accessory_section(ui, front, now, view.you);
+    });
+    ui.add_space(APART);
+    motion::glide(ui, ui.id().with("store-daily"), 0.06, rise, |ui| {
+        daily_section(ui, front, now);
+    });
+    ui.add_space(APART);
+    let flipped = motion::glide(ui, ui.id().with("store-nm"), 0.10, rise, |ui| {
+        night_market_section(ui, front, now)
+    });
     if let Some(note) = front.note.as_deref() {
         ui.add_space(space::MD);
-        notice_slab(ui, note);
+        notice_slab(ui, note, NOTICE_TALL);
     }
     flipped
 }
@@ -136,7 +183,7 @@ fn next_tick(left_secs: f64) -> Duration {
     motion::turn_over(gap)
 }
 
-fn accessory_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
+fn accessory_section(ui: &mut Ui, front: &Storefront, now_secs: f64, you: Option<&Player>) {
     let sec = &front.accessory;
     let stale = expired(sec.expires_at, now_secs);
     let balance = front.wallet.kc.map(|kc| format!("{} KC", commas(kc)));
@@ -147,7 +194,7 @@ fn accessory_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
         section_timing(sec, now_secs, stale, "Refreshes in"),
     );
     section_head(ui, "Accessory Shop", &meta);
-    ui.add_space(space::LG);
+    ui.add_space(UNDER_HEAD);
     if stale || sec.items.is_empty() {
         let when = refreshed_when(sec, stale);
         let msg = if front.signed_in {
@@ -157,16 +204,10 @@ fn accessory_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
                 "Your accessory shop refreshed {when}. Sign in to the Riot Client to load this week's items."
             )
         };
-        notice_slab(ui, &msg);
+        notice_slab(ui, &msg, shelf(ui.available_width(), ACCESSORY_CARD));
         return;
     }
-    let width = ui.available_width();
-    let cols = if width >= FOUR_UP { 4 } else { 2 };
-    let gap = if width >= FOUR_UP {
-        space::LG
-    } else {
-        space::MD
-    };
+    let (cols, gap) = columns(ui.available_width());
     grid(
         ui,
         sec.items.len(),
@@ -174,7 +215,7 @@ fn accessory_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
         (gap, ACCESSORY_CARD),
         |ui, idx, rect| {
             if let Some(offer) = sec.items.get(idx) {
-                accessory_card(ui, rect, offer);
+                accessory_card(ui, rect, offer, you);
             }
         },
     );
@@ -191,7 +232,7 @@ fn daily_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
         section_timing(sec, now_secs, stale, "Refreshes in"),
     );
     section_head(ui, "Daily Shop", &meta);
-    ui.add_space(space::LG);
+    ui.add_space(UNDER_HEAD);
     if stale || sec.items.is_empty() {
         let when = refreshed_when(sec, stale);
         let msg = if front.signed_in {
@@ -201,16 +242,10 @@ fn daily_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
                 "Your daily shop refreshed {when}. Sign in to the Riot Client to load today's four skins."
             )
         };
-        notice_slab(ui, &msg);
+        notice_slab(ui, &msg, shelf(ui.available_width(), DAILY_CARD));
         return;
     }
-    let width = ui.available_width();
-    let cols = if width >= FOUR_UP { 4 } else { 2 };
-    let gap = if width >= FOUR_UP {
-        space::LG
-    } else {
-        space::MD
-    };
+    let (cols, gap) = columns(ui.available_width());
     grid(
         ui,
         sec.items.len(),
@@ -227,35 +262,13 @@ fn daily_section(ui: &mut Ui, front: &Storefront, now_secs: f64) {
 fn night_market_section(ui: &mut Ui, front: &Storefront, now_secs: f64) -> Option<String> {
     let nm = &front.night_market;
     let stale = expired(nm.expires_at, now_secs);
-    let meta = night_market_meta(ui, nm, now_secs, stale);
+    if !nm.active || stale || nm.items.is_empty() {
+        shut(ui, nm, stale, front.signed_in);
+        return None;
+    }
+    let meta = night_market_meta(ui, nm, now_secs);
     section_head(ui, "Night Market", &meta);
-    ui.add_space(space::LG);
-    if !nm.active {
-        let msg = if !stale && nm.known {
-            "Night Market is closed right now. Your six discounted skins show up here once Riot opens the next one."
-                .to_owned()
-        } else if front.signed_in {
-            "Checking whether Night Market is open...".to_owned()
-        } else {
-            "Sign in to the Riot Client to check if Night Market is open.".to_owned()
-        };
-        notice_slab(ui, &msg);
-        return None;
-    }
-    if stale || nm.items.is_empty() {
-        let when = nm
-            .expires_long
-            .as_deref()
-            .or(nm.refreshed_long.as_deref())
-            .unwrap_or("recently");
-        let msg = if front.signed_in {
-            format!("Night Market ended {when}. Checking Riot for the current store...")
-        } else {
-            format!("Night Market ended {when}. Sign in to the Riot Client to check the store.")
-        };
-        notice_slab(ui, &msg);
-        return None;
-    }
+    ui.add_space(UNDER_HEAD);
     let width = ui.available_width();
     let cols = if width >= ABREAST { 3 } else { 2 };
     let gap = if width >= ABREAST {
@@ -280,21 +293,72 @@ fn night_market_section(ui: &mut Ui, front: &Storefront, now_secs: f64) -> Optio
     flipped
 }
 
-fn night_market_meta(ui: &Ui, nm: &NightMarket, now_secs: f64, stale: bool) -> String {
-    if !nm.active {
-        return if !stale && nm.known {
-            "Not Active".to_owned()
-        } else {
-            "Sign In to Check".to_owned()
-        };
+/// A Night Market with nothing to show, in one line.
+fn shut(ui: &mut Ui, nm: &NightMarket, stale: bool, signed_in: bool) {
+    let (short, long) = match (nm.active, !stale && nm.known, signed_in) {
+        (true, ..) => {
+            let when = nm.expires_long.as_deref().or(nm.refreshed_long.as_deref());
+            let when = when.unwrap_or("recently");
+            ("Ended", format!("It ended {when}."))
+        }
+        (false, true, _) => (
+            "Closed",
+            "Closed right now. Your six discounted skins show up here when the next one opens."
+                .to_owned(),
+        ),
+        (false, false, true) => ("Checking", "Checking whether it's open...".to_owned()),
+        (false, false, false) => (
+            "Sign In to Check",
+            "Sign in to the Riot Client to check whether it's open.".to_owned(),
+        ),
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), SHUT), Sense::hover());
+    resp.widget_info(|| {
+        let said = format!("Night Market. {long}");
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, said)
+    });
+    if !ui.is_rect_visible(rect) {
+        return;
     }
-    if stale {
-        return nm
-            .expires_short
-            .as_deref()
-            .map_or_else(|| "Ended".to_owned(), |at| format!("Ended {at}"));
+    let painter = ui.painter();
+    paint::slab(painter, rect, colour::BG_RAISED, 0.0, true);
+    let middle = rect.center().y;
+    let mark = Rect::from_center_size(
+        pos2(rect.left() + space::LG + 9.0, middle),
+        vec2(18.0, 12.0),
+    );
+    emblem(painter, mark, colour::TEXT_FAINT, 0.4);
+    let title = caps_text(
+        painter,
+        pos2(mark.right() + space::LG, middle),
+        Align2::LEFT_CENTER,
+        "Night Market",
+        Face::Heavy.at(size::TITLE),
+        colour::TEXT_DIM,
+    );
+    let from = title.right() + space::XL;
+    let body = |words: String| {
+        let font = Face::Body.at(size::BODY);
+        painter.layout_no_wrap(words, font, colour::TEXT_DIM)
+    };
+    let room = rect.right() - space::LG - from;
+    let mut words = body(long);
+    if words.size().x > room {
+        words = body(short.to_owned());
     }
-    let count = format!("{} offers", nm.items.len());
+    if words.size().x <= room {
+        let top = middle - words.size().y / 2.0;
+        painter.galley(pos2(from, top), words, colour::TEXT_DIM);
+    }
+}
+
+fn night_market_meta(ui: &Ui, nm: &NightMarket, now_secs: f64) -> String {
+    let all = nm.items.len();
+    let count = match nm.items.iter().filter(|offer| !offer.seen).count() {
+        0 => format!("{all} offers"),
+        left if left == all => format!("{all} unopened"),
+        left => format!("{left} of {all} unopened"),
+    };
     let timing = nm.expires_at.map(|exp| {
         let cd = countdown((exp - now_secs).max(0.0));
         let short = nm.expires_short.as_deref();
@@ -386,11 +450,11 @@ fn section_head(ui: &mut Ui, title: &str, right: &str) {
 
 fn notice_section(ui: &mut Ui, title: &str, right: &str, message: &str) {
     section_head(ui, title, right);
-    ui.add_space(space::LG);
-    notice_slab(ui, message);
+    ui.add_space(UNDER_HEAD);
+    notice_slab(ui, message, NOTICE_TALL);
 }
 
-fn notice_slab(ui: &mut Ui, message: &str) {
+fn notice_slab(ui: &mut Ui, message: &str, least: f32) {
     let width = ui.available_width();
     let wrap = space::LG.mul_add(-2.0, width).max(120.0);
     let galley = ui.painter().layout(
@@ -399,7 +463,7 @@ fn notice_slab(ui: &mut Ui, message: &str) {
         colour::TEXT_DIM,
         wrap,
     );
-    let tall = space::XL.mul_add(2.0, galley.size().y).max(NOTICE_TALL);
+    let tall = space::XL.mul_add(2.0, galley.size().y).max(least);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, tall), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, message));
     if !ui.is_rect_visible(rect) {
@@ -439,7 +503,7 @@ fn grid(
     }
 }
 
-fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer) {
+fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer, you: Option<&Player>) {
     let id = ui.id().with((
         "store-acc",
         offer.offer_id.as_deref(),
@@ -459,10 +523,10 @@ fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer) {
     });
     let raise = hover_lift(ui.ctx(), id, resp.hovered());
     let still = motion::is_still(ui.ctx());
-    let painter = ui.painter();
-    paint::slab(painter, rect, colour::BG_RAISED, raise, still);
+    paint::slab(ui.painter(), rect, colour::BG_RAISED, raise, still);
+    let painter = &landing(ui, id);
 
-    let stage_h = 78.0;
+    let stage_h = 74.0;
     let stage = Rect::from_min_size(rect.min, vec2(rect.width(), stage_h));
     painter.rect_filled(stage, 0, colour::BG_INSET);
     painter.hline(rect.x_range(), stage.bottom() - 0.5, (1.0, colour::LINE));
@@ -476,7 +540,10 @@ fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer) {
     );
 
     if let Some(title) = offer.title_text.as_deref() {
-        title_plate(painter, stage, title);
+        match you {
+            Some(you) => title_worn(painter, stage, title, you),
+            None => title_plate(painter, stage, title),
+        }
     } else if let Some(path) = offer.art.as_deref()
         && let Some(tex) = art::file(ui.ctx(), path)
     {
@@ -485,7 +552,7 @@ fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer) {
         } else {
             vec2(space::LG, space::MD)
         };
-        draw_texture_fit(painter, &tex, stage.shrink2(pad));
+        draw_texture_fit(&developing(painter, path), &tex, stage.shrink2(pad));
     } else {
         art_placeholder(painter, stage, kind);
     }
@@ -494,7 +561,7 @@ fn accessory_card(ui: &Ui, rect: Rect, offer: &AccessoryOffer) {
     let right = rect.right() - space::LG;
     let _kind = caps_text(
         painter,
-        pos2(left, stage.bottom() + 14.0),
+        pos2(left, stage.bottom() + 13.0),
         Align2::LEFT_CENTER,
         kind,
         Face::Display.at(size::MICRO),
@@ -536,8 +603,8 @@ fn daily_card(ui: &Ui, rect: Rect, offer: &WeaponOffer) {
     });
     let raise = hover_lift(ui.ctx(), id, resp.hovered());
     let still = motion::is_still(ui.ctx());
-    let painter = ui.painter();
-    paint::slab(painter, rect, colour::BG_RAISED, raise, still);
+    paint::slab(ui.painter(), rect, colour::BG_RAISED, raise, still);
+    let painter = &landing(ui, id);
 
     let left = rect.left() + space::LG;
     let right = rect.right() - space::LG;
@@ -545,8 +612,8 @@ fn daily_card(ui: &Ui, rect: Rect, offer: &WeaponOffer) {
     draw_tier_label(painter, pos2(left, rect.top() + 14.0), tier, tier_tint);
 
     let stage = Rect::from_min_max(
-        pos2(rect.left() + space::LG, rect.top() + 26.0),
-        pos2(rect.right() - space::LG, rect.bottom() - 32.0),
+        pos2(rect.left() + space::LG, rect.top() + 23.0),
+        pos2(rect.right() - space::LG, rect.bottom() - 29.0),
     );
     draw_weapon_art(ui.ctx(), painter, stage, offer);
 
@@ -570,6 +637,13 @@ fn night_market_card(ui: &Ui, rect: Rect, offer: &WeaponOffer, idx: usize) -> Op
     let id = ui.id().with(("store-nm", offer.offer_id.as_deref(), idx));
     let tier = offer.tier.as_deref().unwrap_or("Standard");
     let tier_tint = hex(offer.tier_color.as_deref()).unwrap_or(colour::TEXT_FAINT);
+    // An offer that is open when it's first drawn has nothing to uncover.
+    let opened = ui.ctx().animate_bool_with_time_and_easing(
+        id.with("opened"),
+        offer.seen,
+        motion::lasting(ui.ctx(), REVEAL),
+        egui::emath::easing::cubic_in_out,
+    );
     if !offer.seen {
         return unopened_night_card(ui, rect, id, offer, (tier, tier_tint));
     }
@@ -584,8 +658,8 @@ fn night_market_card(ui: &Ui, rect: Rect, offer: &WeaponOffer, idx: usize) -> Op
     });
     let raise = hover_lift(ui.ctx(), id, resp.hovered());
     let still = motion::is_still(ui.ctx());
-    let painter = ui.painter();
-    paint::slab(painter, rect, colour::BG_RAISED, raise, still);
+    paint::slab(ui.painter(), rect, colour::BG_RAISED, raise, still);
+    let painter = &landing(ui, id);
 
     let left = rect.left() + space::LG;
     let right = rect.right() - space::LG;
@@ -628,6 +702,9 @@ fn night_market_card(ui: &Ui, rect: Rect, offer: &WeaponOffer, idx: usize) -> Op
         colour::TEXT_STRONG,
         max_name,
     );
+    if opened < 1.0 {
+        uncover(painter, rect, opened, (tier, tier_tint));
+    }
     if clipped {
         let _tip = resp.on_hover_text(format!("{name} ({tier}, -{pct}%)"));
     }
@@ -653,56 +730,106 @@ fn unopened_night_card(
     });
     let lift = hover_lift(ui.ctx(), id, resp.hovered() || resp.has_focus());
     let still = motion::is_still(ui.ctx());
-    let painter = ui.painter();
-    paint::slab(painter, rect, colour::BG_RAISED, lift, still);
-    // Thin top tier bar hints at the edition before flipping, matching the game.
-    painter.rect_filled(
-        Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
-        0,
-        tier_tint.gamma_multiply(0.75f32.mul_add(1.0, 0.25 * lift)),
-    );
-    let inner = rect.shrink2(vec2(space::SM, space::SM));
-    painter.rect_filled(inner, 0, colour::BG_INSET.gamma_multiply(0.55));
-    draw_tier_label(
-        painter,
-        pos2(rect.left() + space::LG, rect.top() + 16.0),
-        tier,
-        tier_tint,
-    );
-
-    let mid = pos2(rect.center().x, rect.center().y + 4.0);
-    let badge = Rect::from_center_size(pos2(mid.x, mid.y - 12.0), vec2(26.0, 18.0));
-    paint::outline(
-        painter,
-        paint::slanted(badge, true, true),
-        Stroke::new(
-            1.5,
-            tier_tint.gamma_multiply(0.55f32.mul_add(1.0, 0.4 * lift)),
-        ),
-    );
-    let inner_badge = Rect::from_center_size(badge.center(), vec2(12.0, 8.0));
-    painter.add(paint::slant(
-        inner_badge,
-        true,
-        true,
-        tier_tint.gamma_multiply(0.35f32.mul_add(1.0, 0.4 * lift)),
-    ));
-    let _cta = caps_text(
-        painter,
-        pos2(mid.x, mid.y + 12.0),
-        Align2::CENTER_CENTER,
-        "Click to Reveal",
-        Face::Display.at(13.0),
-        colour::TEXT_STRONG,
-    );
-    painter.text(
-        pos2(mid.x, mid.y + 29.0),
-        Align2::CENTER_CENTER,
-        "Local preview only",
-        Face::Body.at(size::LABEL),
-        colour::TEXT_FAINT,
-    );
+    paint::slab(ui.painter(), rect, colour::BG_RAISED, lift, still);
+    face_down(&landing(ui, id), rect, (tier, tier_tint), lift);
+    let resp = resp.on_hover_text("Shows it here only. The card stays unopened in VALORANT.");
     resp.clicked().then(|| offer.offer_id.clone()).flatten()
+}
+
+/// The back of a Night Market card. The tier, the words, and the emblem sit
+/// where the tier, the name, and the skin are on its face, so nothing on it
+/// moves when it's revealed.
+fn face_down(painter: &egui::Painter, rect: Rect, (tier, tint): (&str, Color32), lift: f32) {
+    let glow = 0.12f32.mul_add(lift, 0.24);
+    painter.add(egui::Shape::gradient_rect(
+        rect,
+        egui::Direction::TopDown,
+        [colour::VOID, shape::blend(colour::BG, tint, glow)],
+    ));
+    let inside = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let run = rect.height() * paint::LEAN;
+    let hatch = Stroke::new(1.0, tint.gamma_multiply(0.05f32.mul_add(lift, 0.06)));
+    let lines = ((rect.width() + run) / 14.0).ceil() as usize;
+    for at in 0..lines {
+        let x = 14.0f32.mul_add(at as f32, rect.left());
+        inside.line_segment([pos2(x, rect.top()), pos2(x - run, rect.bottom())], hatch);
+    }
+    painter.rect_filled(
+        rect.with_max_y(rect.top() + 2.0),
+        0,
+        tint.gamma_multiply(0.25f32.mul_add(lift, 0.75)),
+    );
+    let start = rect.left() + space::LG;
+    draw_tier_label(painter, pos2(start, rect.top() + 15.0), tier, tint);
+    let mark = vec2(78.0, 52.0) * 0.06f32.mul_add(lift, 1.0);
+    let mark = Rect::from_center_size(rect.center() - vec2(0.0, 1.0), mark);
+    emblem(painter, mark, tint, 0.25f32.mul_add(lift, 0.75));
+    let foot = rect.bottom() - 16.0;
+    let _state = caps_text(
+        painter,
+        pos2(start, foot),
+        Align2::LEFT_CENTER,
+        "Unopened",
+        Face::Display.at(14.0),
+        colour::TEXT_DIM,
+    );
+    let _action = caps_text(
+        painter,
+        pos2(rect.right() - space::LG, foot),
+        Align2::RIGHT_CENTER,
+        "Click to Reveal",
+        Face::Display.at(size::BODY),
+        shape::blend(colour::TEXT, colour::TEXT_STRONG, lift),
+    );
+}
+
+/// The Night Market's mark: slanted frames one inside the other.
+fn emblem(painter: &egui::Painter, rect: Rect, tint: Color32, strength: f32) {
+    let frame = |share: f32| {
+        let part = Rect::from_center_size(rect.center(), rect.size() * share);
+        paint::slanted(part, true, true)
+    };
+    let wide = (rect.height() * 0.05).max(1.0);
+    for (share, light) in [(1.0, 0.45), (0.68, 0.75)] {
+        let stroke = Stroke::new(wide, tint.gamma_multiply(light * strength));
+        paint::outline(painter, frame(share), stroke);
+    }
+    painter.add(egui::Shape::convex_polygon(
+        frame(0.34),
+        tint.gamma_multiply(strength),
+        Stroke::NONE,
+    ));
+}
+
+/// The back of the card leaving to the right behind a slanted edge, `opened`
+/// of the way through.
+fn uncover(painter: &egui::Painter, rect: Rect, opened: f32, (tier, tint): (&str, Color32)) {
+    let run = rect.height() * paint::LEAN;
+    // The cover can only be cut off straight, so the blade is wide enough to
+    // hide that edge from its top to its bottom.
+    let wide = 2.0f32.mul_add(run, 12.0);
+    let at = egui::lerp((rect.left() - wide)..=rect.right(), opened);
+    let within = |area: Rect| painter.with_clip_rect(area.intersect(painter.clip_rect()));
+    let covered = rect.with_min_x((at + wide / 2.0).max(rect.left()));
+    if covered.width() > 0.0 {
+        face_down(&within(covered), rect, (tier, tint), 1.0);
+    }
+    let card = within(rect);
+    let blade = Rect::from_min_size(pos2(at, rect.top()), vec2(wide, rect.height()));
+    let body = shape::blend(colour::VOID, tint, 0.45);
+    card.add(paint::slant(blade, true, true, body));
+    for left in [blade.left(), blade.right() - run - 3.0] {
+        let edge = Rect::from_min_size(pos2(left, rect.top()), vec2(run + 3.0, rect.height()));
+        card.add(paint::slant(edge, true, true, tint));
+    }
+}
+
+/// A painter for what is on card `id`, which fades in on a slab that is
+/// already there, so an offer replacing another doesn't blink.
+fn landing(ui: &Ui, id: egui::Id) -> egui::Painter {
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(motion::enter(ui.ctx(), id.with("landing"), 0.0));
+    painter
 }
 
 fn draw_tier_label(painter: &egui::Painter, at: egui::Pos2, tier: &str, tint: Color32) {
@@ -748,11 +875,56 @@ fn draw_weapon_art(ctx: &egui::Context, painter: &egui::Painter, stage: Rect, of
     if let Some(path) = offer.art.as_deref()
         && let Some(tex) = art::file(ctx, path)
     {
-        draw_texture_fit(painter, &tex, stage);
+        draw_texture_fit(&developing(painter, path), &tex, stage);
         return;
     }
     let label = offer.weapon.as_deref().unwrap_or("Weapon");
     art_placeholder(painter, stage, label);
+}
+
+/// A painter for the picture at `path`, which fades in when its file turns
+/// up after the card does.
+fn developing(painter: &egui::Painter, path: &str) -> egui::Painter {
+    let mut painter = painter.clone();
+    let id = egui::Id::new(("store-picture", path));
+    let t = motion::enter(painter.ctx(), id, 0.0);
+    painter.multiply_opacity(t);
+    painter
+}
+
+/// The title on your own card under your name, the way VALORANT previews
+/// one. The banner fills the stage from its middle, and loses what doesn't
+/// fit.
+fn title_worn(painter: &egui::Painter, stage: Rect, title: &str, you: &Player) {
+    if let Some(card) = paint::banner(painter.ctx(), you) {
+        let size = card.size_vec2();
+        let fit = (stage.width() / size.x.max(1.0)).max(stage.height() / size.y.max(1.0));
+        let part = stage.size() / (size * fit).max(vec2(1.0, 1.0));
+        let mut mesh = Mesh::with_texture(card.id());
+        mesh.add_rect_with_uv(
+            stage,
+            Rect::from_center_size(pos2(0.5, 0.5), part),
+            Color32::WHITE,
+        );
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    painter.add(egui::Shape::gradient_rect(
+        stage,
+        egui::Direction::TopDown,
+        [
+            colour::VOID.gamma_multiply(0.0),
+            colour::VOID.gamma_multiply(0.94),
+        ],
+    ));
+    let room = 2.0f32.mul_add(-space::MD, stage.width());
+    let line = |up: f32, words: &str, font: FontId, tint: Color32| {
+        let words = board::fit(painter, words, &font, room);
+        let at = pos2(stage.center().x, stage.bottom() - up);
+        let _drawn = caps_text(painter, at, Align2::CENTER_CENTER, &words, font, tint);
+    };
+    let name = board::shown_name(you).0;
+    line(29.0, name, Face::Heavy.at(20.0), colour::TEXT_STRONG);
+    line(12.0, title, Face::Display.at(size::BODY), colour::TEXT);
 }
 
 fn title_plate(painter: &egui::Painter, stage: Rect, title: &str) {
@@ -885,7 +1057,7 @@ fn fit_caps(painter: &egui::Painter, text: &str, font: &FontId, max_width: f32) 
 }
 
 fn hover_lift(ctx: &egui::Context, id: egui::Id, hovered: bool) -> f32 {
-    ctx.animate_bool_with_time(id, hovered, motion::lasting(ctx, motion::INSTANT))
+    motion::eased(ctx.animate_bool_with_time(id, hovered, motion::lasting(ctx, motion::INSTANT)))
 }
 
 fn countdown(left_secs: f64) -> String {

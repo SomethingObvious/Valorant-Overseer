@@ -17,7 +17,9 @@ const FAST_STREAK: u32 = 600;
 const WARMUP: f64 = 1.5;
 const APPEAR: f32 = 0.45;
 const STEADY: f64 = 0.15;
-const STEADY_AT_MOST: f64 = 1.0;
+/// Most we hold the opening curtain while cached Last Match and Store finish
+/// reading from disk so the whole layout fades in together without popping.
+const INTRO_AT_MOST: f64 = 1.4;
 
 /// How the frames are keeping to their budget, behind the automatic quality
 /// drop and the frame trace.
@@ -60,6 +62,8 @@ pub(super) enum Calm {
 #[derive(Debug, Default)]
 pub(super) struct Opening {
     at: Option<f64>,
+    /// Whether a frame has been drawn since `at`.
+    fading: bool,
     settling: Option<((egui::Vec2, f32), f64, f64)>,
 }
 
@@ -145,14 +149,29 @@ impl Overseer {
                 *seen = shape;
                 *changed = now;
             }
-            if now - *changed < STEADY && now - *first < STEADY_AT_MOST {
+            let steady = now - *changed >= STEADY;
+            let elapsed = now - *first;
+            if !steady && elapsed < INTRO_AT_MOST {
                 ui.multiply_opacity(0.0);
                 ui.ctx().request_repaint();
                 return;
             }
+            if !self.intro_ready() && elapsed < INTRO_AT_MOST {
+                ui.multiply_opacity(0.0);
+                let left = (INTRO_AT_MOST - elapsed).max(0.05);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(left));
+                return;
+            }
         }
-        let opened = *self.opening.at.get_or_insert(now);
-        let open = (now - opened) as f32;
+        let opened = self.opening.at.get_or_insert(now);
+        // The first frame decodes every picture in it, and counting that time
+        // would skip the start of the fade.
+        if !self.opening.fading && now > *opened {
+            self.opening.fading = true;
+            *opened = opened.max(now - 1.0 / 60.0);
+        }
+        let open = (now - *opened) as f32;
         if open < appear {
             ui.multiply_opacity(motion::eased(open / appear));
             ui.ctx().request_repaint();

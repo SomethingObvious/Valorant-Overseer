@@ -32,7 +32,7 @@ fn harness() -> Harness<'static, bool> {
                             notes: &mut crate::notes::Notes::default(),
                             career: &crate::career::Career::default(),
                             recap: &crate::history::History::default().recap(true, 0),
-                            store: &crate::store::Store::default().view(0.0),
+                            store: &crate::store::Store::default().view(0.0, None),
                         },
                     );
                 }
@@ -95,7 +95,7 @@ fn a_full_board_stays_inside_its_shape_budget() {
                 notes: &mut crate::notes::Notes::default(),
                 career: &crate::career::Career::default(),
                 recap: &crate::history::History::default().recap(true, 0),
-                store: &crate::store::Store::default().view(0.0),
+                store: &crate::store::Store::default().view(0.0, None),
             },
         );
     });

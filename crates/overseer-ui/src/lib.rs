@@ -125,6 +125,16 @@ pub mod motion {
         if is_still(ctx) { 0.0 } else { seconds }
     }
 
+    /// The most of an entrance that its second frame can be into it.
+    const FIRST_STEP: f64 = 1.0 / 60.0;
+
+    #[derive(Clone, Copy)]
+    struct Entrance {
+        since: f64,
+        pass: u64,
+        moving: bool,
+    }
+
     /// How far `id` has come in, eased from 0 to 1, starting `delay` seconds
     /// after the first frame it was drawn. One that stops being drawn starts
     /// over when it comes back.
@@ -137,13 +147,24 @@ pub mod motion {
         let pass = ctx.cumulative_pass_nr();
         let key = id.with("motion-enter");
         let since = ctx.data_mut(|store| {
-            let seen = store.get_temp_mut_or_insert_with(key, || (now, pass));
+            let fresh = Entrance {
+                since: now,
+                pass,
+                moving: false,
+            };
+            let seen = store.get_temp_mut_or_insert_with(key, || fresh);
             // Two passes of slack, since egui sometimes runs a frame twice.
-            if seen.1.saturating_add(2) < pass {
-                *seen = (now, pass);
+            if seen.pass.saturating_add(2) < pass {
+                *seen = fresh;
             }
-            seen.1 = pass;
-            seen.0
+            // The first frame decodes the pictures it shows, and counting that
+            // time would skip the start of the entrance.
+            if !seen.moving && now > seen.since {
+                seen.moving = true;
+                seen.since = seen.since.max(now - FIRST_STEP);
+            }
+            seen.pass = pass;
+            seen.since
         });
         let t = (((now - since) as f32 - delay) / ENTER).clamp(0.0, 1.0);
         if t < 1.0 {
@@ -160,29 +181,62 @@ pub mod motion {
         index as f32 * step
     }
 
-    /// Draws `add` coming in: faded and a little below its place on the
-    /// frames after `id` is first drawn, then just as it is.
+    /// Moves a shape without copying its text, which `Shape::transform` does.
+    fn moved(shape: &mut egui::Shape, by: egui::Vec2) {
+        match shape {
+            egui::Shape::Text(text) => text.pos += by,
+            egui::Shape::Vec(all) => all.iter_mut().for_each(|one| moved(one, by)),
+            other => other.translate(by),
+        }
+    }
+
+    /// Draws `add` faded and `from` away from its place on the frames after
+    /// `id` is first drawn. Only the paint moves, so what is laid out after it
+    /// is in its final place from the first frame.
+    pub fn slide<R>(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        delay: f32,
+        from: egui::Vec2,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let t = enter(ui.ctx(), id, delay);
+        if t >= 1.0 {
+            return add(ui);
+        }
+        let layer = ui.layer_id();
+        let next = |ctx: &egui::Context| {
+            ctx.graphics(|all| all.get(layer).map_or(0, |list| list.next_idx().0))
+        };
+        let strong = ui.opacity();
+        let start = next(ui.ctx());
+        ui.set_opacity(strong * t);
+        let out = add(ui);
+        ui.set_opacity(strong);
+        let end = next(ui.ctx());
+        ui.ctx().graphics_mut(|all| {
+            let list = all.entry(layer);
+            for at in start..end {
+                list.mutate_shape(egui::layers::ShapeIdx(at), |drawn| {
+                    moved(&mut drawn.shape, from * (1.0 - t));
+                });
+            }
+        });
+        out
+    }
+
+    /// Draws `add` rising into place from [`RISE`] below it.
     pub fn arrive<R>(
         ui: &mut egui::Ui,
         id: egui::Id,
         delay: f32,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> R {
-        let t = enter(ui.ctx(), id, delay);
-        // Always in a scope, even once it has arrived, so the ids of what is
-        // inside stay the same and a nested arrival doesn't play twice.
-        ui.scope(|ui| {
-            if t < 1.0 {
-                ui.multiply_opacity(t);
-                ui.add_space(RISE * (1.0 - t));
-            }
-            add(ui)
-        })
-        .inner
+        ui.scope(|ui| glide(ui, id, delay, RISE, add)).inner
     }
 
-    /// Draws `add` fading in and rising by `rise` points without adding a
-    /// layout scope, so resting spacing stays unchanged.
+    /// Draws `add` rising into place from `rise` points below it, with no
+    /// scope of its own, so the spacing round it stays as it was.
     pub fn glide<R>(
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -190,17 +244,7 @@ pub mod motion {
         rise: f32,
         add: impl FnOnce(&mut egui::Ui) -> R,
     ) -> R {
-        let t = enter(ui.ctx(), id, delay);
-        let prev = ui.opacity();
-        if t < 1.0 {
-            ui.set_opacity(prev * t);
-            ui.add_space(rise * (1.0 - t));
-        }
-        let out = add(ui);
-        if t < 1.0 {
-            ui.set_opacity(prev);
-        }
-        out
+        slide(ui, id, delay, egui::vec2(0.0, rise), add)
     }
 }
 

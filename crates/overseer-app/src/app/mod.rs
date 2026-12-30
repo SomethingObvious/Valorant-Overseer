@@ -166,8 +166,14 @@ impl Overseer {
         let settings = settings::load(root);
         let key = settings.overlay.key;
         cover_kept(&cc.egui_ctx, root);
+        let kept_you = waiting::kept(root);
+        let seeded = kept_you
+            .as_ref()
+            .filter(|_| broken.is_none() && waiting::riot_client_running())
+            .cloned()
+            .map(|you| waiting::startup_board(you, &settings.tags));
         let board = Board {
-            you: waiting::kept(root),
+            you: kept_you,
             ..Board::default()
         };
         let budget = Budget::starting(software);
@@ -180,6 +186,9 @@ impl Overseer {
         let gone = Self::watch_driver(cc, root);
         let machine = crate::machine::Machine::detect();
         let mut this = Self::blank(bridge, (settings, board), tray, machine);
+        if let Some(seeded) = seeded {
+            this.seed(seeded);
+        }
         this.link.stopped.clone_from(&broken);
         this.link.broken = broken;
         this.link.backend = backend;
@@ -307,6 +316,7 @@ impl Overseer {
             .board
             .players
             .iter()
+            .chain(self.board.you.as_ref().map(|you| &you.player))
             .filter_map(|p| p.card_art.as_deref())
             .chain(self.store.art_paths())
             .collect();
@@ -379,6 +389,21 @@ impl Overseer {
                 edge,
             },
         )
+    }
+
+    /// Whether the opening frame has its cached layout in place and is ready
+    /// to fade in smoothly without sections popping in after reveal.
+    pub(super) fn intro_ready(&self) -> bool {
+        if self.link.broken.is_some()
+            || self.link.stopped.is_some()
+            || matches!(self.link.status, overseer_core::Status::Lost(_))
+        {
+            return true;
+        }
+        self.link.live()
+            && !self.history.initial_loading()
+            && !self.store.initial_loading()
+            && (!self.board.players.is_empty() || self.feed.boards > 0)
     }
 
     /// How long until your games are asked for again, for History or for the
@@ -618,6 +643,11 @@ pub(crate) fn snapshot_empty(
 }
 
 #[cfg(test)]
+pub(crate) fn snapshot_you(board: &Board) -> Option<&overseer_core::Player> {
+    feed::yours(board)
+}
+
+#[cfg(test)]
 pub(crate) fn snapshot_in_lobby(board: &Board) -> bool {
     feed::in_lobby(board)
 }
@@ -698,6 +728,46 @@ pub(crate) fn snapshot_chrome(ui: &mut Ui, board: &Board, boards: u64, settings:
 mod tests {
     use super::{drawn, in_match};
     use overseer_core::Status;
+
+    #[test]
+    fn intro_waits_for_cached_history_and_store_and_clears_seeded_on_failure() {
+        let mut app = super::testing(
+            &super::Board::default(),
+            0,
+            &crate::settings::Settings::default(),
+        );
+        let saved: overseer_core::Saved = serde_json::from_value(serde_json::json!({
+            "player": { "puuid": "me", "name": "Me#NA1", "team": "Blue" },
+            "at": 100.0
+        }))
+        .expect("saved you");
+        app.seed(super::waiting::startup_board(
+            saved,
+            &crate::settings::TagSettings::default(),
+        ));
+        assert_eq!(app.picks.selected.as_deref(), Some("me"));
+        assert_eq!(app.picks.panel_showing.as_deref(), Some("me"));
+        assert!(
+            !app.intro_ready(),
+            "still waiting on initial history and store"
+        );
+
+        app.history = crate::history::History::showing(serde_json::json!({ "games": [] }));
+        assert!(!app.intro_ready(), "still waiting on initial store");
+        app.store = crate::store::Store::showing(serde_json::json!({ "fetchedAt": 100.0 }));
+        assert!(
+            app.intro_ready(),
+            "ready once cached history and store land"
+        );
+
+        app.link.broken = Some("backend failed".to_owned());
+        app.mark_lost(&egui::Context::default());
+        assert!(
+            app.board.players.is_empty(),
+            "seeded row clears on startup error"
+        );
+        assert!(app.intro_ready(), "startup errors never wait to reveal");
+    }
 
     #[test]
     fn history_asks_for_nothing_during_a_match() {

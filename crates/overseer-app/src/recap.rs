@@ -17,6 +17,8 @@ pub(crate) struct Recap<'a> {
     /// Why there are no games, when there are none.
     pub(crate) said: Option<String>,
     pub(crate) now_ms: i64,
+    /// The first read of your games hasn't come back.
+    pub(crate) loading: bool,
 }
 
 #[derive(Debug, Default)]
@@ -40,68 +42,149 @@ const BARS: f32 = 96.0;
 const CLIMB: f32 = 56.0;
 const SESSION: f32 = HEAD + space::MD + NET + BARS + space::LG + CLIMB;
 
-/// Draws what fits in `room`, which is nothing when the match itself doesn't.
-pub(crate) fn draw(ui: &mut Ui, recap: &Recap<'_>, board: &Board, room: f32) -> Drew {
-    let mut drew = Drew::default();
-    let width = ui.available_width();
+/// How much height the recap may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Room {
+    /// It draws nothing when the match itself doesn't fit.
+    Most(f32),
+    /// It's always drawn, and leaves out a game under the match only when
+    /// that makes it fit in this much.
+    Spare(f32),
+}
+
+/// What gets drawn, and how tall it is.
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    left: f32,
+    abreast: bool,
+    session: bool,
+    /// The height of the match without the games under it.
+    last: f32,
+    strips: usize,
+    match_tall: f32,
+    tall: f32,
+}
+
+/// The words are `words` tall, and `games` is none when there is no match.
+fn plan(width: f32, room: Room, (words, games): (f32, usize)) -> Option<Plan> {
     let abreast = width >= ABREAST;
-    let left = if abreast {
-        (width - BETWEEN) * 5.0 / 9.0
-    } else {
-        width
-    };
-    let words = headline(ui, recap, left);
-    let last = HEAD
-        + space::LG
-        + words.size().y
-        + if averaged(recap).is_some() { OVER } else { 0.0 }
-        + if recap.games.is_empty() {
-            0.0
-        } else {
-            space::MD + MEASURES
-        };
-    if room < if abreast { last.max(SESSION) } else { last } {
-        return drew;
-    }
+    let left = left(width);
+    let any = games > 0;
+    let last = HEAD + space::LG + words + if any { space::MD + MEASURES } else { 0.0 };
     let under = last + space::XXL + SESSION;
-    drew.session = !recap.games.is_empty() && (abreast || room >= under);
-    let taken = if abreast || !drew.session {
-        last
-    } else {
-        under
+    let (room, always) = match room {
+        Room::Most(room) => (room, false),
+        Room::Spare(room) if abreast => (room, true),
+        Room::Spare(_) => (f32::INFINITY, true),
     };
+    let alone = if abreast { last.max(SESSION) } else { last };
+    if room < alone && !always {
+        return None;
+    }
+    let session = any && (abreast || room >= under);
+    let taken = if abreast || !session { last } else { under };
     let strips = ((room - taken - space::MD) / (STRIP + space::MD)).max(0.0) as usize;
-    let strips = strips.min(STRIPS).min(recap.games.len());
+    let strips = if room < alone {
+        // The page has to scroll either way, so nothing is left out.
+        STRIPS
+    } else {
+        strips.min(STRIPS)
+    };
+    let strips = strips.min(games);
     let match_tall = if strips == 0 {
         last
     } else {
         (STRIP + space::MD).mul_add(strips as f32, last + space::MD)
     };
-    let tall = match (drew.session, abreast) {
+    let tall = match (session, abreast) {
         (true, true) => match_tall.max(SESSION),
         (true, false) => match_tall + space::XXL + SESSION,
         (false, _) => match_tall,
     };
-    let (rect, _response) = ui.allocate_exact_size(vec2(width, tall), Sense::hover());
+    Some(Plan {
+        left,
+        abreast,
+        session,
+        last,
+        strips,
+        match_tall,
+        tall,
+    })
+}
+
+/// How wide the match is, beside the session or over it.
+fn left(width: f32) -> f32 {
+    if width >= ABREAST {
+        (width - BETWEEN) * 5.0 / 9.0
+    } else {
+        width
+    }
+}
+
+pub(crate) fn draw(ui: &mut Ui, recap: &Recap<'_>, board: &Board, room: Room) -> Drew {
+    let width = ui.available_width();
+    if recap.loading {
+        return loading(ui, room);
+    }
+    let words = headline(ui, recap, left(width));
+    let over = averaged(recap).map_or(0.0, |_| OVER);
+    let sizes = (words.size().y + over, recap.games.len());
+    let Some(plan) = plan(width, room, sizes) else {
+        return Drew::default();
+    };
+    let mut drew = Drew {
+        session: plan.session,
+        game: None,
+    };
+    let (rect, _response) = ui.allocate_exact_size(vec2(width, plan.tall), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return drew;
     }
-    let area = Rect::from_min_size(rect.min, vec2(left, match_tall));
-    drew.game = last_match(ui, recap, (area, last), words, strips);
-    if drew.session {
-        let top = if abreast {
-            pos2(area.right() + BETWEEN, rect.top())
-        } else {
-            pos2(rect.left(), rect.bottom() - SESSION)
-        };
-        session(
-            ui,
-            recap,
-            board,
-            Rect::from_min_max(top, pos2(rect.right(), top.y + SESSION)),
-        );
+    let area = Rect::from_min_size(rect.min, vec2(plan.left, plan.match_tall));
+    drew.game = last_match(ui, recap, (area, plan.last), words, plan.strips);
+    if plan.session {
+        session(ui, recap, board, beside(rect, &plan));
     }
     drew
+}
+
+/// Where the session goes: right of the match, or under it.
+fn beside(rect: Rect, plan: &Plan) -> Rect {
+    let top = if plan.abreast {
+        pos2(rect.left() + plan.left + BETWEEN, rect.top())
+    } else {
+        pos2(rect.left(), rect.bottom() - SESSION)
+    };
+    Rect::from_min_max(top, pos2(rect.right(), top.y + SESSION))
+}
+
+/// The place your games take once they're read, so the store under them
+/// doesn't move when they are.
+fn loading(ui: &mut Ui, room: Room) -> Drew {
+    let width = ui.available_width();
+    let words = history::headline(ui.painter(), "Loading", 26.0, left(width));
+    let Some(plan) = plan(width, room, (words.size().y + OVER, STRIPS)) else {
+        return Drew::default();
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, plan.tall), Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Loading your games")
+    });
+    let area = Rect::from_min_size(rect.min, vec2(plan.left, plan.match_tall));
+    let mut blocks = vec![(area, "Last Match", "Loading")];
+    if plan.session {
+        blocks.push((beside(rect, &plan), "Last Session", ""));
+    }
+    for (area, title, right) in blocks {
+        let head = Rect::from_min_size(area.min, vec2(area.width(), HEAD));
+        paint::heading(ui.painter(), head, title, right, 17.0);
+        let body = area.with_min_y(head.bottom() + space::LG);
+        paint::slab(ui.painter(), body, colour::BG_RAISED, 0.0, true);
+    }
+    Drew {
+        session: plan.session,
+        game: None,
+    }
 }
 
 const fn newest<'a>(recap: &Recap<'a>) -> Option<&'a Game> {
@@ -712,7 +795,7 @@ fn rung(painter: &egui::Painter, slab: Rect, recap: &Recap<'_>, (first, second):
 
 #[cfg(test)]
 mod tests {
-    use super::{Climb, Recap, climb, draw, rank_name, sitting, standing};
+    use super::{Climb, Recap, Room, climb, draw, rank_name, sitting, standing};
     use egui::{Rect, pos2, vec2};
     use overseer_core::{Board, Game, Player, Saved};
     use overseer_ui::motion;
@@ -806,6 +889,7 @@ mod tests {
             games: &games,
             said: None,
             now_ms: 0,
+            loading: false,
         };
         let board = Board::default();
         let mut progress = Vec::new();
@@ -817,7 +901,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 motion::set_still(ui.ctx(), false);
-                let _drew = draw(ui, &recap, &board, 600.0);
+                let _drew = draw(ui, &recap, &board, Room::Most(600.0));
                 progress.push(motion::enter(
                     ui.ctx(),
                     egui::Id::new(("recap-head", "")),
@@ -829,5 +913,35 @@ mod tests {
         assert!(progress.first().is_some_and(|&t| t <= 0.01));
         assert!(progress.get(1).is_some_and(|&t| t > 0.1 && t < 0.99));
         assert!(progress.get(2).is_some_and(|&t| (t - 1.0).abs() < 1e-4));
+
+        let loading = Recap {
+            games: &[],
+            said: None,
+            now_ms: 0,
+            loading: true,
+        };
+        let heights = [&loading, &recap].map(|recap| {
+            let mut used = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(1.0),
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0))),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    let before = ui.cursor().top();
+                    assert!(draw(ui, recap, &board, Room::Spare(600.0)).session);
+                    used = ui.cursor().top() - before;
+                },
+            );
+            out.textures_delta.clear();
+            used
+        });
+        let [held, landed] = heights;
+        // This game has no averages, and the place held is for one that does.
+        assert!(
+            (held - landed - super::OVER).abs() < 1.0,
+            "the place held is {held} tall and the games are {landed}"
+        );
     }
 }

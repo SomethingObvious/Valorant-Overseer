@@ -151,6 +151,23 @@ impl Overseer {
         self.board = gone(self.board.you.take());
     }
 
+    pub(super) fn seed(&mut self, board: Board) {
+        self.feed.given = board.players.iter().map(|p| p.auto_tags.clone()).collect();
+        self.picks.selected.clone_from(&board.self_puuid);
+        self.picks.panel_showing.clone_from(&board.self_puuid);
+        self.board = board;
+        self.retag();
+    }
+
+    pub(super) fn clear_seeded(&mut self) {
+        if self.feed.boards == 0 && !self.board.players.is_empty() {
+            self.board.players.clear();
+            self.feed.given.clear();
+            self.picks.selected = None;
+            self.picks.panel_showing = None;
+        }
+    }
+
     pub(super) fn retag(&mut self) {
         for (player, given) in self.board.players.iter_mut().zip(&self.feed.given) {
             player.auto_tags = self.settings.tags.applied(given);
@@ -181,6 +198,12 @@ pub(super) fn me(board: &Board) -> Option<&str> {
             .puuid
             .as_deref()
     })
+}
+
+/// Your row on the board, or the last one kept.
+pub(super) fn yours(board: &Board) -> Option<&overseer_core::Player> {
+    let row = board.players.iter().find(|p| p.is_self);
+    row.or_else(|| board.you.as_ref().map(|you| &you.player))
 }
 
 pub(super) fn playing(state: Option<&str>) -> bool {

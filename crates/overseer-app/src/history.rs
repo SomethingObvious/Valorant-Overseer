@@ -238,6 +238,19 @@ impl History {
         matches!(self.past, Past::Asking { id: waiting, .. } if waiting == id)
     }
 
+    /// Whether the first cached disk read of recent matches has not landed yet.
+    pub(crate) const fn initial_loading(&self) -> bool {
+        matches!(
+            self.past,
+            Past::Idle
+                | Past::Asking {
+                    kept: None,
+                    saved_only: true,
+                    ..
+                }
+        )
+    }
+
     pub(crate) fn answered(&mut self, result: Result<serde_json::Value, String>) {
         let read = result.and_then(|value| {
             serde_json::from_value::<Recent>(value)
@@ -327,6 +340,7 @@ impl History {
                 .then(|| self.status(live, now_ms))
                 .flatten(),
             now_ms,
+            loading: matches!(self.past, Past::Asking { kept: None, .. }),
         }
     }
 

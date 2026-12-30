@@ -16,7 +16,7 @@ use overseer_core::Board;
 use overseer_ui::{colour, motion, space};
 
 use crate::notes::Notes;
-use crate::recap::{self, Recap};
+use crate::recap::{self, Recap, Room};
 use crate::sort::{self, Sort};
 use rows::{ALLY, ENEMY, Look, Metrics, SMALL};
 
@@ -244,6 +244,7 @@ pub(crate) fn draw(ui: &mut Ui, scene: &Scene<'_>) -> Touched {
 }
 
 fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &mut Touched) {
+    let top = ui.cursor().top();
     ui.add_space(space::LG);
     let narrow = ui.available_width() < NARROW;
     let identity = identity(narrow);
@@ -310,7 +311,19 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
         ladder::draw(ui, scene.board, order);
     });
     foot::notice(ui, scene.board);
-    let room = ui.clip_rect().bottom() - ui.cursor().top() - space::MD;
+    out_of_game(ui, scene, top, touched);
+}
+
+/// Your last game and the store, under a lobby that starts at `top`.
+fn out_of_game(ui: &mut Ui, scene: &Scene<'_>, top: f32, touched: &mut Touched) {
+    // Measured from the top of the list and not of the window, or scrolling
+    // would change how much of the recap is drawn.
+    let room = ui.clip_rect().height() - (ui.cursor().top() - top) - space::MD;
+    let room = if scene.store.is_some() {
+        Room::Spare(room - crate::store::tall(ui.available_width()) - space::XL)
+    } else {
+        Room::Most(room)
+    };
     let drew = scene
         .recap
         .map(|recap| recap::draw(ui, recap, scene.board, room))
@@ -320,9 +333,9 @@ fn content(ui: &mut Ui, scene: &Scene<'_>, order: &[(Side, &str); 2], touched: &
         foot::session(ui, scene.board);
     }
     if let Some(store) = scene.store.filter(|s| s.visible()) {
-        ui.add_space(space::XXL);
+        ui.add_space(crate::store::APART);
         touched.flipped = crate::store::draw(ui, store);
-        ui.add_space(space::XL);
+        ui.add_space(space::MD);
     }
 }
 

@@ -90,7 +90,10 @@ impl Overseer {
         if self.other_screen(ui, chrome, turning) {
             return;
         }
+        self.board_layout(ui, turning, noted);
+    }
 
+    fn board_layout(&mut self, ui: &mut Ui, turning: f32, noted: bool) {
         let width = ui.available_width();
         let was = self.panel_visible;
         self.panel_visible = width >= COMPACT
